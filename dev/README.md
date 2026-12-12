@@ -37,3 +37,17 @@ ssh -p 2222 test@127.0.0.1 'echo ok'
 
 - 2026-12-12（T003）：文件已写好，本机尚未安装 Docker，**未实际启动验证**［待安装 Docker 后验证］。
 - 端口被本机已有服务占用时，先停掉本机服务，不要改成非本机地址。
+
+## 在远程 Docker 主机上运行
+
+本机没有 Docker 时，可以在自己的另一台 Linux 主机上运行这套环境（端口依然只绑定该主机的 127.0.0.1），再用 SSH 本地转发把端口带回本机：
+
+```bash
+scp dev/docker-compose.yml <docker-host>:~/opsward-dev/
+ssh <docker-host> 'cd ~/opsward-dev && docker compose up -d --wait'
+ssh -N -L 3306:127.0.0.1:3306 -L 5432:127.0.0.1:5432 -L 6379:127.0.0.1:6379 -L 2222:127.0.0.1:2222 <docker-host>
+```
+
+- `<docker-host>` 用你本机 `~/.ssh/config` 里的别名，**不要把真实主机名或内网地址写进仓库**。
+- 远程主机拉镜像需要代理时，配置该主机 Docker 守护进程的 `HTTP(S)_PROXY`，不要写进 compose 文件。
+- 用完执行 `docker compose down -v` 清理数据卷。

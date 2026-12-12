@@ -2,7 +2,7 @@
 id: T003
 title: Tauri 2 + Rust 工程骨架与本地测试环境
 owner: claude-subagent
-status: review
+status: done
 write_scope:
   - Cargo.toml
   - Cargo.lock
@@ -27,7 +27,7 @@ reviewer: 用户
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [x] `cargo fmt --check`、`cargo clippy`、`cargo test` 全部通过（附实跑输出摘要）
 - [x] Tauri 客户端可在本机启动并显示空白主窗口（附截图路径）
-- [ ] `dev/` 本地测试环境可一键启动，凭据均为占位值，不含任何真实地址
+- [x] `dev/` 本地测试环境可一键启动，凭据均为占位值，不含任何真实地址
 - [x] 新增依赖逐个列出必要性、协议与体积，并已获用户确认
 - [x] 不修改 `write_scope` 以外的已有文件；需要更新的常用命令以留言形式交 Lead 写入 `AGENTS.md`
 - [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
@@ -100,3 +100,4 @@ reviewer: 用户
 - 复查人：用户（2026-12-12 口头确认，由 claude-code 代为记录）｜Lead 独立核验：重跑 cargo test（20 个测试通过）、clippy -D warnings、check-deps、前端构建；查看截图 `outputs/T003/app-window.png`；核对 71 个改动文件均在 write_scope 内、无构建产物与敏感文件入库。
 - 结论：**除 Docker 项外通过**。`dev/` 一键启动因本机无 Docker 未验证，该项不勾；待安装 Docker 验证后置 `done`。依赖清单与 MPL-2.0 传递依赖经用户确认接受；xtask 作为第 13 个成员接受。
 - 2026-12-12｜claude-code（Lead）｜已合并到 main（8014bd3），DoD 三项由 Lead 完成：AGENTS.md 目录树与常用命令、契约第 2 节登记 xtask 与 vault 依赖规则、HANDOFF 更新；`.gitignore` 的 `build/` 改为 `/build/`。剩余未勾项：Docker 测试环境一键启动。
+- 2026-12-12｜claude-code（Lead）｜Docker 项补验：在用户的局域网 Linux Docker 主机（Docker 29.1.3、Compose 2.40.3，经已配置的守护进程代理拉镜像）执行 `docker compose up -d --wait`，四个服务均 healthy，仅监听 127.0.0.1；用占位凭据实测 MySQL 8.4.13、PostgreSQL 16.16 查询成功，Redis SET/GET 成功，sshd 返回 OpenSSH 横幅；随后 `down -v` 并删除临时目录。全部验收项通过，置 done。

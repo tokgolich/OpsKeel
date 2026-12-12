@@ -42,3 +42,11 @@
 - **未验证 / 风险**：`dev/docker-compose.yml` 未启动过（无 Docker）；只在 macOS 构建过
 - **下一步**：用户选择 Docker 方案；拆 MVP 第一批实现任务
 - **需 Lead 决策**：Docker 方案（OrbStack / Colima / Docker Desktop）
+
+## 13:10 会话 6
+- **任务**：T003 Docker 项补验，T003 置 done
+- **改动文件**：`dev/README.md`（追加远程 Docker 主机用法，不含任何地址）、`tasks/T003-project-scaffold.md`、`HANDOFF.md`
+- **已验证**：用户局域网 Linux 主机上 `docker compose up -d --wait` 四服务 healthy；MySQL / PG 查询、Redis SET/GET、sshd 横幅均实测成功；仅监听 127.0.0.1；已 `down -v` 并清理临时目录，无残留容器与数据卷
+- **未验证 / 风险**：从本机经 SSH 转发连接的链路未实测（README 已写用法）
+- **下一步**：拆 MVP 第一批实现任务
+- **需 Lead 决策**：无
