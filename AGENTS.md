@@ -47,11 +47,13 @@ opsward/
 ├── samples/                  # 脱敏测试样本、回归评测集（Golden Cases）
 ├── tmp/                      # 临时文件（被忽略，不入库，用后清理）
 ├── .worktrees/               # 并行任务 worktree（被忽略，合并后即删）
-├── crates/                   # [规划] Rust 核心：连接层、能力注册、策略引擎、Agent、MCP
-├── app/                      # [规划] Tauri 2 桌面客户端
-└── cli/                      # [规划] 命令行工具
+├── outputs/                  # 任务正式产出（验收记录、截图），按任务号分子目录，入库
+├── crates/                   # Rust 核心：12 个 opsward-* crate（划分见契约第 2 节）+ xtask（工程自检，不发布）
+├── app/                      # Tauri 2 桌面客户端：React 前端 + src-tauri/ Rust 端
+├── cli/                      # 命令行工具（二进制名 opsward）
+└── dev/                      # 本地测试环境（docker compose：MySQL / PG / Redis / sshd，仅绑定 127.0.0.1）
 ```
-- 规划目录由对应任务创建，禁止在根目录擅自新建 `test/`、`output/` 等未登记目录。
+- 新目录须由任务卡登记后创建，禁止在根目录擅自新建 `test/`、`output/` 等未登记目录。
 - 需要交付或复查的产物不得只放在 `tmp/`。
 
 ## 3. 工具链、工程规范与高危红线
@@ -61,7 +63,13 @@ opsward/
 - 前端：React + TypeScript + Vite；状态 Zustand、数据请求 TanStack Query、组件 shadcn/ui + Tailwind。
 - 开源协议：Apache-2.0（`LICENSE` + `NOTICE`）；新增依赖须与之兼容。
 - 计划依赖（以 T001 实测选型为准）：Rust 侧 `sqlx`、`redis`、`russh`、`portable-pty`、`rmcp`；前端侧 CodeMirror 6、xterm.js、Glide Data Grid 或 TanStack Table/Virtual、AI 对话组件。
-- 常用命令：[待工程骨架落地后补充 dev / test / lint / build]。
+- 常用命令（仓库根执行；若找不到 cargo，先 `export PATH="$HOME/.cargo/bin:$PATH"`）：
+  - 安装前端依赖：`npm --prefix app ci`；桌面端开发：`cd app && cargo tauri dev`；只跑前端：`npm --prefix app run dev`
+  - 格式与 Lint：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`npm --prefix app run typecheck`
+  - 测试：`cargo test --workspace`；依赖方向检查：`cargo run -p xtask -- check-deps`（提交前必跑）
+  - 构建：`cargo build --workspace`、`npm --prefix app run build`；桌面端调试构建：`cd app && cargo tauri build --debug --no-bundle`
+  - 本地测试环境：`docker compose -f dev/docker-compose.yml up -d` / `down`（需 Docker）
+- npm 锁文件统一使用官方源 `registry.npmjs.org`；本机可用 npm 配置走镜像，但不得把镜像地址写进锁文件。
 
 ### 3.2 Git 与改动纪律（Profile A）
 - 功能开发在独立分支，禁止直接在 `main` 裸改；多 Agent 并行一任务一 worktree（`.worktrees/<任务号>/`）。

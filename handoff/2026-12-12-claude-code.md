@@ -34,3 +34,11 @@
 - **未验证 / 风险**：本机未安装 Rust 工具链与 Docker，T003 无法完成构建和本地测试环境验收
 - **下一步**：确认安装工具链后，派子代理认领 T003
 - **需 Lead 决策**：是否安装 rustup（用户目录）与 Docker 运行时
+
+## 12:55 会话 5
+- **任务**：T003 复查记录、修正、合并与收尾（代 Lead）；T001、T002 置 done
+- **改动文件**：任务分支 `e5466ca`（xtask 白名单、npm 锁文件官方源、复查结论）；合并 `8014bd3`；main 上更新 `.gitignore`、`AGENTS.md`、契约第 2 节、`HANDOFF.md`、三张任务卡
+- **已验证**：合并前在 worktree 重跑 fmt / clippy -D warnings / test（20 个测试）/ check-deps / 前端 build 全部通过；`npm ci` 使用官方源校验通过；worktree 与分支已清理，`git worktree list` 只剩主工作区
+- **未验证 / 风险**：`dev/docker-compose.yml` 未启动过（无 Docker）；只在 macOS 构建过
+- **下一步**：用户选择 Docker 方案；拆 MVP 第一批实现任务
+- **需 Lead 决策**：Docker 方案（OrbStack / Colima / Docker Desktop）

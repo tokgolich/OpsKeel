@@ -9,7 +9,7 @@
 **/target/
 node_modules/
 dist/
-build/
+/build/
 app/src-tauri/gen/
 
 # 日志与临时文件

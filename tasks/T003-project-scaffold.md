@@ -30,7 +30,7 @@ reviewer: 用户
 - [ ] `dev/` 本地测试环境可一键启动，凭据均为占位值，不含任何真实地址
 - [x] 新增依赖逐个列出必要性、协议与体积，并已获用户确认
 - [x] 不修改 `write_scope` 以外的已有文件；需要更新的常用命令以留言形式交 Lead 写入 `AGENTS.md`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
 
@@ -99,3 +99,4 @@ reviewer: 用户
 ## 复查结论（Reviewer 填写）
 - 复查人：用户（2026-12-12 口头确认，由 claude-code 代为记录）｜Lead 独立核验：重跑 cargo test（20 个测试通过）、clippy -D warnings、check-deps、前端构建；查看截图 `outputs/T003/app-window.png`；核对 71 个改动文件均在 write_scope 内、无构建产物与敏感文件入库。
 - 结论：**除 Docker 项外通过**。`dev/` 一键启动因本机无 Docker 未验证，该项不勾；待安装 Docker 验证后置 `done`。依赖清单与 MPL-2.0 传递依赖经用户确认接受；xtask 作为第 13 个成员接受。
+- 2026-12-12｜claude-code（Lead）｜已合并到 main（8014bd3），DoD 三项由 Lead 完成：AGENTS.md 目录树与常用命令、契约第 2 节登记 xtask 与 vault 依赖规则、HANDOFF 更新；`.gitignore` 的 `build/` 改为 `/build/`。剩余未勾项：Docker 测试环境一键启动。

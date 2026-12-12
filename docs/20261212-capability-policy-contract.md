@@ -30,11 +30,12 @@ crates/
 ├── opsward-agent     # 内置 Agent 运行时：模型适配、工具循环、步数与预算上限
 ├── opsward-mcp       # MCP Server（对外）与 MCP Client（对内）
 └── opsward-acp       # ACP Client：把外部编程 Agent 当作大脑
+├── xtask             # 工程自检（依赖方向检查），不发布（2026-12-12 补登记）
 app/                  # Tauri 2 + React 前端
 cli/                  # opsward 命令行
 ```
 
-依赖方向：`core` ← 其余所有；`dispatch` 依赖 `policy / risk / audit / redact / caps / vault`；入口（`app / cli / agent / mcp / acp`）**只依赖 `dispatch` 与 `core`**，不得直接依赖 `caps` 或 `conn`。T003 用 cargo 依赖关系保证这一点。
+依赖方向：`core` ← 其余所有；`conn` 可依赖 `vault`（明文凭据只在连接层组装）；`caps` 只依赖 `core / conn`，**不得依赖 `vault`**（2026-12-12 用户确认）；`dispatch` 依赖 `policy / risk / audit / redact / caps / vault`；入口（`app / cli / agent / mcp / acp`）**只依赖 `dispatch` 与 `core`**，不得直接依赖 `caps` 或 `conn`。由 `cargo run -p xtask -- check-deps` 与对应测试强制检查。
 
 ## 3. 核心类型
 
