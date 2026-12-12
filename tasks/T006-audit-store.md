@@ -2,7 +2,7 @@
 id: T006
 title: opsward-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
-status: in-progress
+status: review
 write_scope:
   - crates/opsward-audit/
   - Cargo.lock
@@ -39,7 +39,34 @@ reviewer: 用户
 
 ## 进度记录（owner 追加）
 - 2026-12-12｜claude-code（Lead）｜由 Lead 分配给 claude-subagent 并代为提交认领、创建 worktree（两个子代理并行，避免同时在 main 提交认领）。
+- 2026-12-12｜claude-subagent｜实现完成，交 review。
+  - 自检：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 告警）、`cargo test --workspace`（75 个通过，其中 opsward-audit 27 个）、`cargo run -p xtask -- check-deps`（15 个成员通过），全部实跑退出码 0；验收项与测试名对照见 `outputs/T006/acceptance-run.txt`。
+  - 交付：`crates/opsward-audit/`（`migrations/20261212000001_audit_events.sql`、`src/{lib,chain,event,store,error}.rs`、`tests/audit_store.rs`）、`Cargo.lock`、`outputs/T006/acceptance-run.txt`。
+  - 新增直接依赖（均在允许清单内，声明于 `crates/opsward-audit/Cargo.toml`）：
+    | 名称 | 版本 | 协议 | 用途 |
+    |---|---|---|---|
+    | sqlx | 0.9.1（`default-features = false`，features：sqlite、runtime-tokio、migrate） | MIT OR Apache-2.0 | SQLite 存储与嵌入迁移；**未启用 macros** |
+    | tokio | 1.54.2（sync；dev 另加 macros、rt-multi-thread） | MIT | 进程内写锁、测试运行时 |
+    | sha2 | 0.11.3 | MIT OR Apache-2.0 | 哈希链 |
+    | time | 0.3.55（formatting、parsing、macros） | MIT OR Apache-2.0 | UTC RFC 3339 固定宽度时间戳（`macros` 仅为编译期格式描述，不涉数据库） |
+    | serde / serde_json | 1.0.230 / 1.0.157 | MIT OR Apache-2.0 | 判定枚举序列化、`risk_reasons` JSON |
+    - uuid 未直接声明，复用 `opsward_core::Uuid` 再导出。
+    - 传递依赖新增约 40 个（libsqlite3-sys 0.40.0 MIT 内置 SQLite、flume、hashlink、whoami 等），协议均为 MIT / Apache-2.0 / Zlib / BSL-1.0 / Unicode-3.0 宽松协议，无 GPL 类。Cargo.lock 中列出了 sqlx-mysql、sqlx-postgres、sqlx-macros 条目，但 `cargo tree -i` 确认未被编译启用。
+  - 设计取舍：
+    1. 哈希规范化：`hash = hex(sha256(prev_hash 的 64 位小写十六进制 ASCII || canonical))`；canonical = 版本标签 `opsward-audit/v1` + `seq` + 18 个内容列按契约列顺序的（列名, 值）对；值编码为类型标签（N/I/T）+ 8 字节大端长度或整数。写入与校验都从数据库实际存储值计算，与 Rust 字段顺序无关；创世值为 64 个 `0`。`seq` 由事务内显式写入（链头 + 1），纳入哈希。
+    2. 并发：`BEGIN IMMEDIATE` 事务串行化“读链头 → 算哈希 → 插入”，可跨进程（桌面端与 CLI 写同一库）；进程内另加 `tokio::sync::Mutex` 减少忙等；`prev_hash` 唯一索引作为数据库层防分叉第三道防线（契约表结构之外新增的索引）。
+    3. 迁移不使用 `sqlx::migrate!`（需 macros），改为 `include_str!` + `Migrator::with_migrations` 嵌入，不依赖外部 CLI。
+    4. 只追加：BEFORE UPDATE / DELETE 触发器 `RAISE(ABORT)`；不提供更新删除接口。WAL + `synchronous = FULL`。
+    5. `params_hash` 类型为 `[u8; 32]`，从类型上杜绝把参数原文写进该列；`rows_affected` / `duration_ms` 超出 i64 时报错而非截断。
+    6. `AuditDecision` 为审计专用枚举（allow / approved / denied / expired / failed），与 core 的 `Decision` 区分“判定”与“最终结局”。
+    7. 局限：哈希链无法发现“截掉末尾若干行”，需要外部锚点（导出 / 展示链头哈希），留待后续任务。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+- 2026-12-12｜claude-subagent｜请 Lead 决策 / 确认：
+  1. `principal_label` 规则由本 crate 的 `principal_label()` 定义：Human → `human:<device>`，BuiltinAgent → `builtin:<model>`，AcpAgent → `<agent>`，McpClient → `mcp:<client>`，Cli → `cli:tty` / `cli:notty`。是否认可，或应移入 core？
+  2. McpClient 的 `grant` id 目前不落审计（`Principal::session()` 对其返回 None，契约表无对应列）。是否需要记录（例如放入 `session_id` 或新增列）？
+  3. 契约第 4 节第 1 步“能力不存在 → Deny”也要审计，但 `capability` 字段用的是 `CapabilityId`，非法 id 无法构造。dispatch 届时应如何记录（例如记为固定占位 id，原文脱敏后放 payload）？
+  4. 新增 `prev_hash` 唯一索引（契约第 9 节外）作为防分叉兜底，是否需要回写契约？
+  5. 末尾截断无法由哈希链自身发现，是否另开任务做链头锚点（导出 / 界面展示）？
 
 ## 复查结论（Reviewer 填写）
