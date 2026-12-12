@@ -1,0 +1,265 @@
+//! OpsWard 工程自检工具。
+//!
+//! 用法：`cargo run -p xtask -- check-deps`
+//!
+//! `check-deps` 守护 `docs/20261212-capability-policy-contract.md` 第 2 节的 crate 依赖方向：
+//! 用 `cargo tree` 读取每个 workspace 成员的**直接**依赖（normal / build / dev，全部目标平台），
+//! 再与下方白名单比对。重点约束：入口（opsward-agent / opsward-mcp / opsward-acp /
+//! opsward-cli / opsward-app）只依赖 opsward-core 与 opsward-dispatch，不得直接依赖
+//! opsward-caps 或 opsward-conn。新增 workspace 成员必须先在白名单登记，否则检查失败。
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+use std::process::{Command, ExitCode};
+
+/// 入口 crate：只允许经 Dispatcher 调用能力。
+const ENTRY_CRATES: &[&str] = &[
+    "opsward-agent",
+    "opsward-mcp",
+    "opsward-acp",
+    "opsward-cli",
+    "opsward-app",
+];
+
+/// 入口 crate 明令禁止直接依赖的内部 crate。
+const ENTRY_FORBIDDEN: &[&str] = &["opsward-caps", "opsward-conn"];
+
+/// 每个内部 crate 允许直接依赖的内部 crate（白名单）。
+fn allowed_internal_deps() -> BTreeMap<&'static str, &'static [&'static str]> {
+    const CORE: &[&str] = &["opsward-core"];
+    const ENTRY: &[&str] = &["opsward-core", "opsward-dispatch"];
+    BTreeMap::from([
+        ("opsward-core", &[] as &[&str]),
+        ("opsward-vault", CORE),
+        ("opsward-conn", &["opsward-core", "opsward-vault"]),
+        ("opsward-risk", CORE),
+        ("opsward-policy", CORE),
+        ("opsward-audit", CORE),
+        ("opsward-redact", CORE),
+        (
+            "opsward-caps",
+            &["opsward-core", "opsward-conn", "opsward-vault"],
+        ),
+        (
+            "opsward-dispatch",
+            &[
+                "opsward-core",
+                "opsward-vault",
+                "opsward-risk",
+                "opsward-policy",
+                "opsward-audit",
+                "opsward-redact",
+                "opsward-caps",
+            ],
+        ),
+        ("opsward-agent", ENTRY),
+        ("opsward-mcp", ENTRY),
+        ("opsward-acp", ENTRY),
+        ("opsward-cli", ENTRY),
+        ("opsward-app", ENTRY),
+        ("xtask", &[]),
+    ])
+}
+
+fn is_internal(name: &str) -> bool {
+    name.starts_with("opsward-") || name == "xtask"
+}
+
+/// 解析 `cargo tree --prefix depth --depth 1` 的输出：成员名 → 直接依赖包名集合。
+fn parse_tree(text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current: Option<String> = None;
+    for line in text.lines() {
+        let digits = line.chars().take_while(char::is_ascii_digit).count();
+        if digits == 0 {
+            continue;
+        }
+        let Ok(depth) = line[..digits].parse::<u32>() else {
+            continue;
+        };
+        let Some(name) = line[digits..].split_whitespace().next() else {
+            continue;
+        };
+        match depth {
+            0 => {
+                graph.entry(name.to_string()).or_default();
+                current = Some(name.to_string());
+            }
+            1 => {
+                if let Some(root) = &current {
+                    graph
+                        .entry(root.clone())
+                        .or_default()
+                        .insert(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    graph
+}
+
+/// 比对依赖图与白名单，返回全部违规描述（为空即通过）。
+fn check(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
+    let allowed = allowed_internal_deps();
+    let mut violations = Vec::new();
+    for (krate, deps) in graph {
+        let Some(allow) = allowed.get(krate.as_str()) else {
+            violations.push(format!(
+                "{krate}：未在 xtask 白名单登记，请先按契约第 2 节补充其允许的内部依赖"
+            ));
+            continue;
+        };
+        for dep in deps.iter().filter(|d| is_internal(d)) {
+            if ENTRY_CRATES.contains(&krate.as_str()) && ENTRY_FORBIDDEN.contains(&dep.as_str()) {
+                violations.push(format!(
+                    "{krate} → {dep}：入口不得直接依赖能力实现或连接层，只能经 opsward-dispatch"
+                ));
+            } else if !allow.contains(&dep.as_str()) {
+                violations.push(format!(
+                    "{krate} → {dep}：不在允许的依赖方向内（允许：{allow:?}）"
+                ));
+            }
+        }
+    }
+    violations
+}
+
+/// 对指定 workspace 运行 `cargo tree` 并返回依赖图。
+fn load_workspace_graph(manifest: &Path) -> Result<BTreeMap<String, BTreeSet<String>>, String> {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let output = Command::new(cargo)
+        .arg("tree")
+        .arg("--manifest-path")
+        .arg(manifest)
+        .args([
+            "--workspace",
+            "--locked",
+            "--edges",
+            "normal,build,dev",
+            "--target",
+            "all",
+            "--depth",
+            "1",
+            "--prefix",
+            "depth",
+        ])
+        .output()
+        .map_err(|e| format!("无法运行 cargo tree：{e}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "cargo tree 失败：{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let text = String::from_utf8(output.stdout).map_err(|e| format!("输出不是 UTF-8：{e}"))?;
+    Ok(parse_tree(&text))
+}
+
+fn workspace_manifest() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml")
+}
+
+fn check_deps() -> ExitCode {
+    let graph = match load_workspace_graph(&workspace_manifest()) {
+        Ok(graph) => graph,
+        Err(err) => {
+            eprintln!("check-deps 出错：{err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let violations = check(&graph);
+    if violations.is_empty() {
+        println!(
+            "check-deps 通过：{} 个 workspace 成员的依赖方向符合契约",
+            graph.len()
+        );
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("check-deps 发现 {} 处违规：", violations.len());
+        for v in &violations {
+            eprintln!("  - {v}");
+        }
+        ExitCode::FAILURE
+    }
+}
+
+fn main() -> ExitCode {
+    match std::env::args().nth(1).as_deref() {
+        Some("check-deps") => check_deps(),
+        _ => {
+            eprintln!("用法：cargo run -p xtask -- check-deps");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "\
+0opsward-agent v0.1.0 (/ws/crates/opsward-agent)
+1opsward-core v0.1.0 (/ws/crates/opsward-core)
+1opsward-dispatch v0.1.0 (/ws/crates/opsward-dispatch)
+
+0opsward-core v0.1.0 (/ws/crates/opsward-core)
+";
+
+    fn graph_of(edges: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
+        edges
+            .iter()
+            .map(|(k, deps)| (k.to_string(), deps.iter().map(|d| d.to_string()).collect()))
+            .collect()
+    }
+
+    #[test]
+    fn parses_cargo_tree_depth_prefix() {
+        let graph = parse_tree(SAMPLE);
+        assert_eq!(
+            graph,
+            graph_of(&[
+                ("opsward-agent", &["opsward-core", "opsward-dispatch"]),
+                ("opsward-core", &[]),
+            ])
+        );
+    }
+
+    #[test]
+    fn entry_depending_on_caps_or_conn_is_rejected() {
+        for entry in ENTRY_CRATES {
+            for forbidden in ENTRY_FORBIDDEN {
+                let graph = graph_of(&[(entry, &["opsward-core", forbidden])]);
+                let violations = check(&graph);
+                assert_eq!(violations.len(), 1, "{entry} → {forbidden} 应被拒绝");
+                assert!(violations[0].contains("入口不得直接依赖"));
+            }
+        }
+    }
+
+    #[test]
+    fn reverse_or_unknown_edges_are_rejected() {
+        let graph = graph_of(&[
+            ("opsward-core", &["opsward-dispatch"]),
+            ("opsward-new", &[]),
+        ]);
+        assert_eq!(check(&graph).len(), 2);
+    }
+
+    #[test]
+    fn third_party_deps_are_ignored() {
+        let graph = graph_of(&[("opsward-cli", &["clap", "opsward-core"])]);
+        assert!(check(&graph).is_empty());
+    }
+
+    /// 真实 workspace 必须符合契约第 2 节的依赖方向。
+    #[test]
+    fn workspace_follows_contract_dependency_direction() {
+        let graph = load_workspace_graph(&workspace_manifest()).expect("读取 workspace 依赖图失败");
+        for krate in allowed_internal_deps().keys() {
+            assert!(graph.contains_key(*krate), "workspace 缺少成员 {krate}");
+        }
+        let violations = check(&graph);
+        assert!(violations.is_empty(), "依赖方向违规：{violations:#?}");
+    }
+}

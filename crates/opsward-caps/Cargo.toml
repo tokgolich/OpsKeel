@@ -1,0 +1,13 @@
+[package]
+name = "opsward-caps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+opsward-core.workspace = true
+opsward-conn.workspace = true
+
+[lints]
+workspace = true

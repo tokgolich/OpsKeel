@@ -1,0 +1,18 @@
+[package]
+name = "opsward-dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+opsward-core.workspace = true
+opsward-vault.workspace = true
+opsward-risk.workspace = true
+opsward-policy.workspace = true
+opsward-audit.workspace = true
+opsward-redact.workspace = true
+opsward-caps.workspace = true
+
+[lints]
+workspace = true
