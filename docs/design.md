@@ -78,6 +78,8 @@ Xboard 值得借鉴的点：体积小（Tauri，约 20 MB）、本地优先、BY
 
 ## 6. MVP（约 3 个月）
 
+新增功能的建议顺序、版本依赖与验收场景见[产品规划与优先级](product-roadmap.md)。下列范围保持不变，候选扩展需单独确认。
+
 只做三件事：
 1. **数据库**：MySQL、PostgreSQL、SQLite、Redis——结构浏览、查询、编辑、导入导出。
 2. **服务器**：SSH、SFTP、端口转发、日志查看（tail / grep + AI 分析）。
