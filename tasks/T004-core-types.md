@@ -69,6 +69,6 @@ reviewer: 用户
   6. `CapabilityId` 校验规则：≥2 段、每段 `[a-z][a-z0-9_]*`（第 14 节有 `db.list_connections` 等带下划线的 id，所以允许下划线）。提醒：MCP 工具名把 `.` 换成 `_`，`a.b_c` 与 `a_b.c` 会映射到同一工具名，注册中心需做冲突检查（建议由后续注册中心任务处理）。`CapabilitySpec.domain` 与 id 首段是否必须一致，契约未规定，未做校验。
   7. `CapabilitySpec.params_schema` 的类型 `JsonSchema` 实现为 `schemars::Schema`（schemars 1.x）；`default_timeout: Duration` 序列化为 serde 默认的 `{secs, nanos}`。
   8. T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留（其他 crate 引用了 `opsward_core::CRATE_NAME`）。
+- 2026-12-12｜claude-code（Lead）｜答复：第 1 条（私有字段 + getter）接受；第 2 条改为理由码 + 说明；第 4 条 CLI 一律按自动；第 5 条类型层面强制（InvokeRequest）；第 3 条 Stream 输出结构留待引入异步流时再定；第 6 条 MCP 工具名冲突检查放到注册中心任务；第 7 条 Duration 序列化格式接受。均已同步契约。
 
 ## 复查结论（Reviewer 填写）
-- 2026-12-12｜claude-code（Lead）｜答复：第 1 条（私有字段 + getter）接受；第 2 条改为理由码 + 说明；第 4 条 CLI 一律按自动；第 5 条类型层面强制（InvokeRequest）；第 3 条 Stream 输出结构留待引入异步流时再定；第 6 条 MCP 工具名冲突检查放到注册中心任务；第 7 条 Duration 序列化格式接受。均已同步契约。
