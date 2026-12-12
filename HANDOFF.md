@@ -18,6 +18,7 @@
 8. **新增依赖**（用户 2026-12-12 确认）：sqlparser、tree-sitter + tree-sitter-bash、keyring、schemars、jsonschema。
 9. **定位修正**（用户 2026-12-12 确认）：竞品已覆盖部分能力，差异化落在本地桌面 + 双领域深度 + 细粒度策略引擎 + ACP，见 `docs/design.md` 第 9 节。
 10. **复查人**：T001、T002 及后续任务默认由用户复查。
+13. **新增基础依赖与 ID 类型**（用户 2026-12-12 确认）：serde、serde_json、thiserror、async-trait、tokio、sha2、time、uuid；契约中 ID 由 ULID 改为 UUID v7。
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
 
@@ -37,6 +38,11 @@
 | T001-contract-design | done | claude-code | `docs/20261212-capability-policy-contract.md` |
 | T002-oss-landscape | done | claude-code | `docs/20261212-oss-landscape.md` |
 | T003-project-scaffold | done | claude-subagent | `Cargo.toml`、`Cargo.lock`、`crates/`、`app/`、`cli/`、`dev/`、`rust-toolchain.toml` |
+| T004-core-types | todo | — | `crates/opsward-core/`、`Cargo.lock`、`outputs/T004/` |
+| T005-risk-classify | todo（依赖 T004） | — | `crates/opsward-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
+| T006-audit-store | todo（依赖 T004） | — | `crates/opsward-audit/`、`Cargo.lock`、`outputs/T006/` |
+
+> `Cargo.lock` 为自动生成文件，T004～T006 共享；合并冲突时由 Lead 取 main 版本后重新生成，不视为写入边界重叠。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
 - 2026-12-12｜claude-code｜Lead 修正 T003、合并到 main、清理 worktree、完成 DoD → `handoff/2026-12-12-claude-code.md`

@@ -4,6 +4,7 @@
 - **状态**：`已锁定`（2026-12-12 用户确认第 16 节 6 项决策均按推荐）。本文件为共享契约，修改须在任务卡提议，由 Lead 统一修订并通知相关任务。
 - **目标**：在写任何代码之前，定下“一份能力，四个入口 + 统一策略引擎与审计”的接口形状，让 T003 及之后的并行任务有共同的边界。
 - **依据**：`docs/design.md` 第 3、5 节；`docs/20261212-oss-landscape.md`（竞品与依赖数据）。
+- **修订记录**：2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
 - **约定**：下文 Rust 代码是**类型草案**，表达字段与职责，不是最终实现；名称可在实现时微调，但语义变更须走契约修订。
 
 ## 1. 设计原则
@@ -82,26 +83,26 @@ pub trait Capability: Send + Sync {
 
 ```rust
 pub struct InvokeCtx {
-    pub invocation_id: Ulid,
+    pub invocation_id: Uuid,
     pub principal: Principal,
     pub target: Option<ConnectionRef>,   // Meta 类能力可无目标
     pub environment: Environment,        // 由 target 的连接配置解析而来，调用方不能自填
-    pub parent: Option<Ulid>,            // Agent 多步调用时指向会话 / 上一步
+    pub parent: Option<Uuid>,            // Agent 多步调用时指向会话 / 上一步
     pub deadline: Instant,
 }
 
 /// 谁在调用
 pub enum Principal {
     Human { device: String },                          // 桌面端的人工操作
-    BuiltinAgent { session: Ulid, model: String },     // 内置 Agent
-    AcpAgent { session: Ulid, agent: String },         // 经 ACP 接入的外部 Agent（如 claude-code）
-    McpClient { client: String, grant: Ulid },         // 外部 MCP 客户端，grant 为授权记录
+    BuiltinAgent { session: Uuid, model: String },     // 内置 Agent
+    AcpAgent { session: Uuid, agent: String },         // 经 ACP 接入的外部 Agent（如 claude-code）
+    McpClient { client: String, grant: Uuid },         // 外部 MCP 客户端，grant 为授权记录
     Cli { tty: bool },                                 // 命令行；tty=false 视为脚本 / CI
 }
 
 pub enum Environment { Dev, Test, Staging, Prod, Unknown }   // Unknown 一律按 Prod 判定
 
-pub struct ConnectionRef { pub id: Ulid }   // 只是引用，不含任何凭据
+pub struct ConnectionRef { pub id: Uuid }   // 只是引用，不含任何凭据
 ```
 
 ### 3.3 风险评估与判定
@@ -257,7 +258,7 @@ decision = "allow"
 
 ```rust
 pub struct ApprovalRequest {
-    pub invocation_id: Ulid,
+    pub invocation_id: Uuid,
     pub principal: Principal,
     pub capability: CapabilityId,
     pub connection_name: String,
@@ -376,6 +377,18 @@ CREATE INDEX idx_audit_session ON audit_events(session_id);
 | keyring（open-source-cooperative/keyring-rs） | 系统钥匙串 | 790 / 2026-12-10 | 4.2.0 | Apache-2.0 [协议细节待验证] |
 | schemars | 从参数结构体生成 JSON Schema | 1,443 / 2026-10-12 | 1.2.3 | MIT |
 | jsonschema | 参数校验 | 843 / 2026-12-12 | 0.65.0 | MIT |
+
+2026-12-12 用户追加确认的基础依赖（GitHub Star / 最近推送 / crates.io 版本 / 协议，均为当日实测）：
+
+| 依赖 | 用途 | Star / 最近推送 | 版本 | 协议 |
+|---|---|---|---|---|
+| serde、serde_json | 序列化 | 11,180 / 2026-12-08；5,844 / 2026-12-07 | 1.0.230；1.0.157 | MIT OR Apache-2.0 |
+| thiserror | 错误类型 | 5,779 / 2026-11-23 | 2.0.21 | MIT OR Apache-2.0 |
+| async-trait | 异步 trait（`Capability`） | 2,214 / 2026-11-16 | 0.1.92 | MIT OR Apache-2.0 |
+| tokio | 异步运行时 | 34,032 / 2026-12-11 | 1.54.2 | MIT |
+| sha2（RustCrypto/hashes） | 审计哈希链、参数哈希 | 2,456 / 2026-12-10 | 0.11.3 | MIT OR Apache-2.0 |
+| time | RFC 3339 时间戳 | 1,523 / 2026-10-16 | 0.3.55 | MIT OR Apache-2.0 |
+| uuid（v7） | 调用、会话、连接 ID | 1,433 / 2026-11-22 | 1.29.3 | MIT OR Apache-2.0 |
 
 风险提示：tree-sitter-bash、keyring、jsonschema 的 Star 数偏低，但都是各自细分领域的主流实现，且近期活跃（crates.io 下载量分别约 3,029 万、4,841 万、1.46 亿）。shell 语法极其灵活，tree-sitter-bash 解析只作为风险判断的依据之一，**解析不确定时一律按高风险处理**，不依赖它的完整性。
 

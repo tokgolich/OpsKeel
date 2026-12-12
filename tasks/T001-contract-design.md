@@ -36,6 +36,8 @@ reviewer: 用户
 - 2026-12-12 11:40｜claude-code｜认领（未提交，见 workspace 说明）。产出 `docs/20261212-capability-policy-contract.md`：crate 划分、核心类型草案、调用流水线、策略矩阵、SQL/Shell/Redis 风险分级示例 34 条、预览、审批、审计表结构与哈希链、脱敏、凭据、四入口映射、Agent 上限、MVP 能力清单、新依赖申请、6 项待决问题、12 条验收用例。
 - 2026-12-12 11:40｜claude-code｜自检：覆盖背景中全部条目；新依赖 Star 与最近推送均经 GitHub / crates.io API 实测；仅写入 write_scope 内文件。交 review，复查人待 Lead 指定（须非 claude-code）。注意：本任务是 A 档，**文档须经用户确认后才能锁定为共享契约**。
 
+- 2026-12-12 13:30｜claude-code｜更正：上文“风险分级示例 34 条”计数有误，契约第 6 节实际为 29 条（SQL 12、Shell 12、Redis 5），文档内容本身无误。
+
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 - 2026-12-12｜claude-code（代 Lead）｜用户确认第 16 节 6 项决策全部按推荐，契约已标为“已锁定”；复查人为用户。
 
