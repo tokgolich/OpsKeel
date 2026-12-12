@@ -112,7 +112,7 @@ opsward/
 ### 4.1 docs/ 归档
 - 9 类：调研、设计、方案、复盘、评测、排错 Runbook、合规风控、路线图、ADR。
 - 命名优先 `YYYYMMDD-主题简称.md` 或稳定主题名；文首写日期、目标与信源；前期保持扁平，超过约 15~20 篇再分子目录。
-- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）。
+- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）。
 - 排除：常驻规范留本文件，进度留 `HANDOFF.md`，代码留源码目录，任何密钥严禁入仓。
 
 ### 4.2 文档先行门禁（A/B/C 三挡）
