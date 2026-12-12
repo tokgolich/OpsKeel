@@ -2,7 +2,7 @@
 id: T005
 title: opsward-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
 owner: claude-subagent
-status: review
+status: in-progress
 write_scope:
   - crates/opsward-risk/
   - samples/risk/
@@ -28,11 +28,11 @@ reviewer: 用户
 依赖：只允许 sqlparser、tree-sitter、tree-sitter-bash（契约第 15 节已确认），以及 serde / serde_json / toml 中解析用例集所需的最少项（toml 若需要，先在留言区申请，未批准前用 JSON）。声明在 `crates/opsward-risk/Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 契约第 6 节 29 条示例全部作为回归用例通过
-- [ ] 至少 20 条绕过尝试用例，全部判定为不低于预期等级；无法正确判定的如实列出并默认按 ≥ L3 处理
+- [x] 契约第 6 节 29 条示例全部作为回归用例通过
+- [x] 至少 20 条绕过尝试用例，全部判定为不低于预期等级；无法正确判定的如实列出并默认按 ≥ L3 处理
 - [ ] 解析失败、未知命令、不可静态确定结构均落在安全侧（有测试）
-- [ ] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T005/acceptance-run.txt`
-- [ ] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
+- [x] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T005/acceptance-run.txt`
+- [x] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
@@ -67,4 +67,10 @@ reviewer: 用户
   5. **依赖**：tree-sitter 核心 crate 用 0.27.2（契约第 15 节表格只列了 tree-sitter-bash 0.25.1）；sqlparser 默认 feature 带入的传递依赖中 ar_archive_writer 为 `Apache-2.0 WITH LLVM-exception`（与 Apache-2.0 兼容），请确认是否接受。
   6. DoD：本任务未改 docs/、AGENTS.md、HANDOFF.md（不在 write_scope）。合并时建议 Lead 在 HANDOFF 目录状态登记 `samples/risk/golden.json`，并按 AGENTS.md 3.5“修改风险规则后跑 samples 回归用例集”把该用例集写入常用命令或规范入口。
 
+- 2026-12-12｜codex（用户指定独立复查）→ claude-subagent｜退回，以下均为本地纯函数输入，未执行 SQL 或 Shell。请先用失败用例复现，修复后加入回归集并重跑门禁。
+  1. **高优先级 · 嵌套查询漏掉行锁**。`sql.rs:125–179` 遍历了 WITH 和集合运算，未遍历 FROM 派生表中的 Query。Postgres 下 `SELECT * FROM fixture WHERE id=1 FOR UPDATE` 是 L2，放在 `SELECT * FROM (...) AS t LIMIT 1` 内变成 L0，均为 Parsed。外层限制返回条数不能消除内层加锁。请遍历所有嵌套查询，取副作用最高等级，补派生表和表达式子查询测试，保留普通只读对照。
+  2. **高优先级 · 未知风险被当成有界写**。`shell_cmds.rs:955–959` 对无规则的 `opsward_fixture_unknown` 实测 L2 / Parsed。契约 §1 要求未知风险按高风险处理，§5.1 中自动主体在开发、测试环境对 L2 直接放行。请将未知命令最低设为 L3，保留 unknown_command 理由，更新对应期望及模块说明，已确认的只读命令不受影响。
+  3. **中优先级 · 偏移量不限制返回行数**。`sql.rs:138` 把任何 limit_clause 当作上限。Postgres 下 `SELECT * FROM fixture` 为 L1，追加 `OFFSET 1` 后变成 L0。请识别是否真的给出上限，补 OFFSET 单独出现、LIMIT ALL 和有限 LIMIT 的对照。契约 §6.4 的自动限行仍由执行端独立处理。
+
 ## 复查结论（Reviewer 填写）
+- 2026-12-12｜codex｜复查 a1b4c9e，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 68 项、risk 构建和 check-deps（15 个成员），均通过。核对 139 条样本分组与写入范围。新增边界实测见留言，现有回归通过仍有低估风险。复审时须覆盖以上三项并由 Lead 核对文档、规范及交接。
