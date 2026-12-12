@@ -105,18 +105,11 @@ impl Outcome {
     }
 }
 
-/// 审计用的主体标签（契约第 9 节 `principal_label`，示例 `"claude-code"`、`"mcp:cursor"`）。
-///
-/// 规则：`Human` → `human:<device>`；`BuiltinAgent` → `builtin:<model>`；
-/// `AcpAgent` → `<agent>`；`McpClient` → `mcp:<client>`；`Cli` → `cli:tty` / `cli:notty`。
-pub fn principal_label(principal: &Principal) -> String {
+/// MCP 授权记录 id：仅 [`Principal::McpClient`] 有值，用于审计 `grant_id`。
+fn grant_of(principal: &Principal) -> Option<Uuid> {
     match principal {
-        Principal::Human { device } => format!("human:{device}"),
-        Principal::BuiltinAgent { model, .. } => format!("builtin:{model}"),
-        Principal::AcpAgent { agent, .. } => agent.clone(),
-        Principal::McpClient { client, .. } => format!("mcp:{client}"),
-        Principal::Cli { tty: true } => "cli:tty".to_owned(),
-        Principal::Cli { tty: false } => "cli:notty".to_owned(),
+        Principal::McpClient { grant, .. } => Some(*grant),
+        _ => None,
     }
 }
 
@@ -132,10 +125,12 @@ pub struct AuditEvent {
     pub ts: OffsetDateTime,
     /// 主体类别，取值同 [`Principal::kind`]。
     pub principal_kind: String,
-    /// 主体标签，见 [`principal_label`]。
+    /// 主体标签，见 [`Principal::label`]。
     pub principal_label: String,
     /// 会话 id（Agent 类主体）。
     pub session_id: Option<Uuid>,
+    /// MCP 授权记录 id（仅 `mcp_client` 主体有值）。
+    pub grant_id: Option<Uuid>,
     /// 能力 id。
     pub capability: CapabilityId,
     /// 目标连接 id。
@@ -165,7 +160,7 @@ pub struct AuditEvent {
 }
 
 impl AuditEvent {
-    /// 从调用上下文构造事件：自动填入调用 id、主体类别与标签、会话、连接、环境与当前 UTC 时间；
+    /// 从调用上下文构造事件：自动填入调用 id、主体类别与标签、会话、MCP 授权 id、连接、环境与当前 UTC 时间；
     /// `risk_reasons` 为空，`approver` / `outcome` / `rows_affected` / `duration_ms` / `error` 为 `None`，
     /// 调用方按需再设置公开字段。
     pub fn from_ctx(
@@ -181,8 +176,9 @@ impl AuditEvent {
             invocation_id: ctx.invocation_id(),
             ts: OffsetDateTime::now_utc(),
             principal_kind: principal.kind().to_owned(),
-            principal_label: principal_label(principal),
+            principal_label: principal.label(),
             session_id: principal.session(),
+            grant_id: grant_of(principal),
             capability,
             connection_id: ctx.target().map(|t| t.id),
             environment: ctx.environment(),
@@ -200,7 +196,7 @@ impl AuditEvent {
     }
 
     /// 转为按 [`crate::chain::CONTENT_COLUMNS`] 顺序排列的单元格（写库与哈希共用）。
-    pub(crate) fn to_cells(&self) -> Result<[Cell; 18], AuditError> {
+    pub(crate) fn to_cells(&self) -> Result<[Cell; 19], AuditError> {
         let opt_text = |v: Option<String>| v.map_or(Cell::Null, Cell::Text);
         let opt_int = |v: Option<u64>, name: &str| -> Result<Cell, AuditError> {
             match v {
@@ -218,6 +214,7 @@ impl AuditEvent {
             Cell::Text(self.principal_kind.clone()),
             Cell::Text(self.principal_label.clone()),
             opt_text(self.session_id.map(|u| u.to_string())),
+            opt_text(self.grant_id.map(|u| u.to_string())),
             Cell::Text(self.capability.as_str().to_owned()),
             opt_text(self.connection_id.map(|u| u.to_string())),
             Cell::Text(environment_str(self.environment)?),
@@ -235,7 +232,7 @@ impl AuditEvent {
     }
 
     /// 由单元格还原事件；任何一列不符合预期格式都返回 [`AuditError::Corrupt`]。
-    pub(crate) fn from_cells(seq: i64, cells: [Cell; 18]) -> Result<Self, AuditError> {
+    pub(crate) fn from_cells(seq: i64, cells: [Cell; 19]) -> Result<Self, AuditError> {
         let corrupt = |col: &str, why: &str| AuditError::Corrupt {
             seq,
             detail: format!("列 {col}：{why}"),
@@ -246,6 +243,7 @@ impl AuditEvent {
             principal_kind,
             principal_label,
             session_id,
+            grant_id,
             capability,
             connection_id,
             environment,
@@ -292,6 +290,9 @@ impl AuditEvent {
             principal_label: text(principal_label, "principal_label")?,
             session_id: opt_text(session_id, "session_id")?
                 .map(|s| uuid(s, "session_id"))
+                .transpose()?,
+            grant_id: opt_text(grant_id, "grant_id")?
+                .map(|s| uuid(s, "grant_id"))
                 .transpose()?,
             capability: CapabilityId::new(text(capability, "capability")?)
                 .map_err(|_| corrupt("capability", "非法能力 id"))?,
@@ -359,23 +360,23 @@ mod tests {
     }
 
     #[test]
-    fn principal_labels_follow_contract_examples() {
-        let s = Uuid::now_v7();
+    fn grant_id_only_for_mcp_client() {
+        let g = Uuid::now_v7();
         assert_eq!(
-            principal_label(&Principal::AcpAgent {
-                session: s,
+            grant_of(&Principal::McpClient {
+                client: "cursor".into(),
+                grant: g
+            }),
+            Some(g)
+        );
+        assert_eq!(grant_of(&Principal::Cli { tty: true }), None);
+        assert_eq!(
+            grant_of(&Principal::AcpAgent {
+                session: g,
                 agent: "claude-code".into()
             }),
-            "claude-code"
+            None
         );
-        assert_eq!(
-            principal_label(&Principal::McpClient {
-                client: "cursor".into(),
-                grant: s
-            }),
-            "mcp:cursor"
-        );
-        assert_eq!(principal_label(&Principal::Cli { tty: false }), "cli:notty");
     }
 
     #[test]

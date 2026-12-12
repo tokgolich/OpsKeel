@@ -13,7 +13,7 @@
 //! - `canonical`：按**固定顺序**对以下字段逐个编码后拼接：
 //!   1. 版本标签 `"opsward-audit/v1"`（文本）；
 //!   2. `seq`（整数）；
-//!   3. 内容列，顺序见 [`CONTENT_COLUMNS`]（与契约第 9 节列顺序一致，不含 `seq`、`prev_hash`、`hash`）。
+//!   3. 内容列，顺序见 [`CONTENT_COLUMNS`]（与迁移中表的列顺序一致，不含 `seq`、`prev_hash`、`hash`）。
 //!      每列先编码列名（文本），再编码列值。
 //! - 单个值的编码（类型标签 + 长度前缀，杜绝 `("ab","c")` 与 `("a","bc")`、`NULL` 与空串之类的歧义）：
 //!   - `NULL`    → `0x4E`（`'N'`）
@@ -34,13 +34,15 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 /// 规范化格式版本标签，格式变化时必须换新标签并新增迁移。
 pub const CANONICAL_VERSION: &str = "opsward-audit/v1";
 
-/// 参与哈希的内容列，按固定顺序（契约第 9 节列顺序，去掉 `seq`、`prev_hash`、`hash`）。
-pub const CONTENT_COLUMNS: [&str; 18] = [
+/// 参与哈希的内容列，按固定顺序（契约第 9 节列顺序，去掉 `seq`、`prev_hash`、`hash`；
+/// `grant_id` 为 T006 返工按用户确认新增，紧随 `session_id`）。
+pub const CONTENT_COLUMNS: [&str; 19] = [
     "invocation_id",
     "ts",
     "principal_kind",
     "principal_label",
     "session_id",
+    "grant_id",
     "capability",
     "connection_id",
     "environment",
@@ -82,7 +84,7 @@ fn encode_cell(buf: &mut Vec<u8>, cell: &Cell) {
 }
 
 /// 生成某行的规范化内容（不含 prev_hash 前缀）。
-pub(crate) fn canonical(seq: i64, cells: &[Cell; 18]) -> Vec<u8> {
+pub(crate) fn canonical(seq: i64, cells: &[Cell; 19]) -> Vec<u8> {
     let mut buf = Vec::with_capacity(512);
     encode_text(&mut buf, CANONICAL_VERSION);
     encode_cell(&mut buf, &Cell::Int(seq));
@@ -94,7 +96,7 @@ pub(crate) fn canonical(seq: i64, cells: &[Cell; 18]) -> Vec<u8> {
 }
 
 /// 计算行哈希：`sha256(prev_hash || canonical)`，返回 64 位小写十六进制。
-pub(crate) fn row_hash(prev_hash: &str, seq: i64, cells: &[Cell; 18]) -> String {
+pub(crate) fn row_hash(prev_hash: &str, seq: i64, cells: &[Cell; 19]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(prev_hash.as_bytes());
     hasher.update(canonical(seq, cells));
@@ -136,7 +138,7 @@ pub(crate) fn from_hex32(s: &str) -> Option<[u8; 32]> {
 mod tests {
     use super::*;
 
-    fn sample() -> [Cell; 18] {
+    fn sample() -> [Cell; 19] {
         std::array::from_fn(|i| match i % 3 {
             0 => Cell::Null,
             1 => Cell::Int(i as i64),
@@ -166,7 +168,7 @@ mod tests {
         let base = row_hash(GENESIS_HASH, 1, &cells);
         assert_ne!(base, row_hash(&"1".repeat(64), 1, &cells));
         assert_ne!(base, row_hash(GENESIS_HASH, 2, &cells));
-        for i in 0..18 {
+        for i in 0..19 {
             let mut changed = cells.clone();
             changed[i] = Cell::Text("changed".into());
             assert_ne!(
@@ -179,7 +181,7 @@ mod tests {
 
     #[test]
     fn encoding_has_no_boundary_or_type_ambiguity() {
-        let mut a: [Cell; 18] = std::array::from_fn(|_| Cell::Null);
+        let mut a: [Cell; 19] = std::array::from_fn(|_| Cell::Null);
         let mut b = a.clone();
         a[0] = Cell::Text("ab".into());
         a[1] = Cell::Text("c".into());
@@ -197,7 +199,7 @@ mod tests {
         let encoded: Vec<Vec<u8>> = variants
             .iter()
             .map(|v| {
-                let mut c: [Cell; 18] = std::array::from_fn(|_| Cell::Null);
+                let mut c: [Cell; 19] = std::array::from_fn(|_| Cell::Null);
                 c[5] = v.clone();
                 canonical(1, &c)
             })

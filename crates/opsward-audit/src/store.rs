@@ -45,14 +45,14 @@ fn migrator() -> Migrator {
 
 /// 全部列（`seq` + 内容列 + `prev_hash` + `hash`），读取时按此顺序 SELECT。
 const SELECT_COLUMNS: &str = "seq, invocation_id, ts, principal_kind, principal_label, session_id, \
-     capability, connection_id, environment, payload_redacted, params_hash, risk_level, \
+     grant_id, capability, connection_id, environment, payload_redacted, params_hash, risk_level, \
      risk_reasons, decision, approver, outcome, rows_affected, duration_ms, error, prev_hash, hash";
 
 const INSERT_SQL: &str = "INSERT INTO audit_events (seq, invocation_id, ts, principal_kind, \
-     principal_label, session_id, capability, connection_id, environment, payload_redacted, \
+     principal_label, session_id, grant_id, capability, connection_id, environment, payload_redacted, \
      params_hash, risk_level, risk_reasons, decision, approver, outcome, rows_affected, \
      duration_ms, error, prev_hash, hash) \
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
 
 /// `verify_chain` 每批读取的行数。
 const VERIFY_BATCH: i64 = 1000;
@@ -200,7 +200,7 @@ fn read_raw(row: &SqliteRow) -> Result<RawRow, &'static str> {
         Cell::Int(n) => n,
         _ => return Err("seq"),
     };
-    let mut cells: [Cell; 18] = std::array::from_fn(|_| Cell::Null);
+    let mut cells: [Cell; 19] = std::array::from_fn(|_| Cell::Null);
     for (i, name) in CONTENT_COLUMNS.iter().enumerate() {
         cells[i] = cell(row, i + 1, name)?;
     }
@@ -208,8 +208,8 @@ fn read_raw(row: &SqliteRow) -> Result<RawRow, &'static str> {
         Cell::Text(s) => Ok(s),
         _ => Err(name),
     };
-    let prev_hash = text(cell(row, 19, "prev_hash")?, "prev_hash")?;
-    let hash = text(cell(row, 20, "hash")?, "hash")?;
+    let prev_hash = text(cell(row, 20, "prev_hash")?, "prev_hash")?;
+    let hash = text(cell(row, 21, "hash")?, "hash")?;
     Ok(RawRow {
         seq,
         cells,
@@ -220,7 +220,7 @@ fn read_raw(row: &SqliteRow) -> Result<RawRow, &'static str> {
 
 struct RawRow {
     seq: i64,
-    cells: [Cell; 18],
+    cells: [Cell; 19],
     prev_hash: String,
     hash: String,
 }

@@ -335,8 +335,17 @@ async fn tamper_fixture() -> (TempDir, AuditStore, SqliteConnection) {
         session: Uuid::now_v7(),
         model: "example-model".into(),
     };
+    let mcp = Principal::McpClient {
+        client: "cursor".into(),
+        grant: Uuid::now_v7(),
+    };
+    // 第 3 行（TARGET）为 MCP 客户端，使 grant_id 在被篡改行上非空；偶数行为 Agent（session_id 非空）
     for n in 1..=ROWS {
-        let p = if n % 2 == 0 { agent.clone() } else { human() };
+        let p = match n {
+            3 => mcp.clone(),
+            n if n % 2 == 0 => agent.clone(),
+            _ => human(),
+        };
         store
             .append(&event(p, "db.exec", AuditDecision::Approved, n))
             .await
@@ -386,6 +395,7 @@ async fn tampering_any_content_column_is_located() {
 async fn nulling_a_nullable_column_is_located() {
     for column in [
         "session_id",
+        "grant_id",
         "connection_id",
         "approver",
         "outcome",
@@ -545,6 +555,45 @@ async fn concurrent_appends_from_two_store_instances_keep_chain_intact() {
 
 // ---------------------------------------------------------------- 检索
 
+/// MCP 客户端调用的授权记录 id 落库、可检索、往返一致；其他主体为 NULL。
+#[tokio::test]
+async fn mcp_grant_id_is_recorded_and_roundtrips() {
+    let dir = TempDir::new();
+    let store = AuditStore::open(dir.db()).await.unwrap();
+    let grant = Uuid::now_v7();
+    let mcp = Principal::McpClient {
+        client: "cursor".into(),
+        grant,
+    };
+    let ev = event(mcp, "sftp.write", AuditDecision::Denied, 1);
+    assert_eq!(ev.grant_id, Some(grant), "from_ctx 应自动填入 grant_id");
+    assert_eq!(ev.principal_label, "mcp:cursor");
+    let rec = store.append(&ev).await.unwrap();
+    assert_eq!(rec.event.grant_id, Some(grant));
+    store
+        .append(&event(human(), "db.query", AuditDecision::Allow, 2))
+        .await
+        .unwrap();
+
+    let page = store
+        .search(&AuditFilter {
+            principal_kind: Some("mcp_client".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records, vec![rec]);
+
+    let mut conn = raw_conn(&dir.db()).await;
+    let rows: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT seq, grant_id FROM audit_events ORDER BY seq")
+            .fetch_all(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(rows, vec![(1, Some(grant.to_string())), (2, None)]);
+    assert!(store.verify_chain().await.unwrap().is_intact());
+}
+
 #[tokio::test]
 async fn search_filters_and_paginates() {
     let store = AuditStore::open_in_memory().await.unwrap();
@@ -595,6 +644,7 @@ async fn search_filters_and_paginates() {
     .await;
     assert_eq!(r.len(), 10);
     assert!(r.iter().all(|x| x.event.principal_label == "mcp:cursor"));
+    assert!(r.iter().all(|x| x.event.grant_id.is_some()));
 
     let r = only(AuditFilter {
         capability: Some(CapabilityId::new("db.query").unwrap()),

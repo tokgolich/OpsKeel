@@ -11,6 +11,7 @@ CREATE TABLE audit_events (
   principal_kind  TEXT NOT NULL,            -- human / builtin_agent / acp_agent / mcp_client / cli
   principal_label TEXT NOT NULL,            -- 例如 "claude-code"、"mcp:cursor"
   session_id      TEXT,
+  grant_id        TEXT,                     -- MCP 授权记录 id（仅 mcp_client 主体有值）
   capability      TEXT NOT NULL,
   connection_id   TEXT,
   environment     TEXT NOT NULL,

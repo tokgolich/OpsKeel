@@ -18,7 +18,7 @@ mod store;
 
 pub use chain::{CANONICAL_VERSION, CONTENT_COLUMNS, GENESIS_HASH};
 pub use error::AuditError;
-pub use event::{AuditDecision, AuditEvent, AuditRecord, Outcome, format_ts, principal_label};
+pub use event::{AuditDecision, AuditEvent, AuditRecord, Outcome, format_ts};
 pub use store::{
     AuditFilter, AuditPage, AuditStore, AuditStoreOptions, BreakKind, ChainBreak,
     ChainVerification, MAX_PAGE_SIZE,
