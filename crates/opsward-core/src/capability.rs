@@ -325,4 +325,94 @@ mod tests {
         let p: QueryParams = serde_json::from_str(r#"{"sql":"select 1","limit":10}"#).unwrap();
         assert_eq!((p.sql.as_str(), p.limit), ("select 1", Some(10)));
     }
+
+    /// 用于验证 trait 形状的最小能力：不做任何 I/O。
+    struct EchoCap {
+        spec: CapabilitySpec,
+    }
+
+    #[async_trait]
+    impl Capability for EchoCap {
+        fn spec(&self) -> &CapabilitySpec {
+            &self.spec
+        }
+        async fn assess(&self, _ctx: &InvokeCtx, params: &Value) -> RiskAssessment {
+            let parsed = if params.get("text").is_some() {
+                crate::ParseOutcome::Parsed
+            } else {
+                crate::ParseOutcome::Failed
+            };
+            RiskAssessment::new(crate::RiskLevel::L0, vec![], parsed, None)
+        }
+        async fn preview(&self, _ctx: &InvokeCtx, _params: &Value) -> Option<Preview> {
+            None
+        }
+        async fn execute(&self, _ctx: &InvokeCtx, params: Value) -> Result<Output, CapError> {
+            let text = params
+                .get("text")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CapError::InvalidParams("缺少 text".into()))?;
+            Ok(Output {
+                body: crate::OutputBody::Text {
+                    text: text.to_owned(),
+                    truncated: false,
+                },
+                rows_affected: None,
+            })
+        }
+    }
+
+    /// 只用标准库驱动不挂起的 future（core 不引入异步运行时）。
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match fut.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("测试能力不应挂起"),
+        }
+    }
+
+    #[test]
+    fn capability_trait_object_works() {
+        let cap: Box<dyn Capability> = Box::new(EchoCap {
+            spec: CapabilitySpec {
+                id: CapabilityId::new("meta.echo").unwrap(),
+                title: "回显".into(),
+                description: "原样返回 text，无副作用".into(),
+                domain: Domain::Meta,
+                effect: Effect::Read,
+                params_schema: CapabilitySpec::schema_of::<QueryParams>(),
+                result_kind: ResultKind::Text,
+                default_timeout: Duration::from_secs(1),
+                supports_preview: false,
+            },
+        });
+        let ctx = InvokeCtx::new(
+            crate::Principal::Cli { tty: false },
+            None,
+            crate::Environment::Unknown,
+            None,
+            Duration::from_secs(1),
+        );
+        assert_eq!(cap.spec().id.as_str(), "meta.echo");
+
+        let ok = serde_json::json!({"text": "hi"});
+        assert_eq!(
+            block_on(cap.assess(&ctx, &ok)).level(),
+            crate::RiskLevel::L0
+        );
+        let bad = serde_json::json!({});
+        assert_eq!(
+            block_on(cap.assess(&ctx, &bad)).level(),
+            crate::RiskLevel::L3
+        );
+        assert!(block_on(cap.preview(&ctx, &ok)).is_none());
+
+        let out = block_on(cap.execute(&ctx, ok)).unwrap();
+        assert_eq!(out.kind(), ResultKind::Text);
+        assert!(matches!(
+            block_on(cap.execute(&ctx, bad)),
+            Err(CapError::InvalidParams(_))
+        ));
+    }
 }

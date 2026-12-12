@@ -1,0 +1,87 @@
+# T004 验收实跑记录
+
+- 时间：2026-12-12 15:29 +0800
+- 执行者：claude-subagent（worktree .worktrees/T004，分支 agent/claude-subagent/T004）
+- 工具链：rustc 1.100.1 / cargo 1.100.1
+
+## 1. cargo fmt --all --check
+退出码 0，无输出（格式全部符合）。
+
+## 2. cargo clippy --workspace --all-targets -- -D warnings
+退出码 0，0 条 warning / error。末尾输出：
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 25.59s
+
+## 3. cargo test --workspace
+退出码 0；合计 47 个测试通过、0 失败（opsward-core 28 个，其余 crate 骨架冒烟 19 个）。各测试二进制结果：
+    unittests src/lib.rs → opsward_acp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_agent: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_app_lib: 1 passed, 0 failed
+    unittests src/main.rs → opsward_app: 0 passed, 0 failed
+    unittests src/lib.rs → opsward_audit: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_caps: 1 passed, 0 failed
+    unittests src/main.rs → opsward: 1 passed, 0 failed
+    tests/version.rs → version: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_conn: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_core: 28 passed, 0 failed
+    unittests src/lib.rs → opsward_dispatch: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_mcp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_policy: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_redact: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_risk: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_vault: 1 passed, 0 failed
+    unittests src/main.rs → xtask: 5 passed, 0 failed
+    doc-tests opsward_acp: 0 passed, 0 failed
+    doc-tests opsward_agent: 0 passed, 0 failed
+    doc-tests opsward_app_lib: 0 passed, 0 failed
+    doc-tests opsward_audit: 0 passed, 0 failed
+    doc-tests opsward_caps: 0 passed, 0 failed
+    doc-tests opsward_conn: 0 passed, 0 failed
+    doc-tests opsward_core: 0 passed, 0 failed
+    doc-tests opsward_dispatch: 0 passed, 0 failed
+    doc-tests opsward_mcp: 0 passed, 0 failed
+    doc-tests opsward_policy: 0 passed, 0 failed
+    doc-tests opsward_redact: 0 passed, 0 failed
+    doc-tests opsward_risk: 0 passed, 0 failed
+    doc-tests opsward_vault: 0 passed, 0 failed
+
+opsward-core 测试明细：
+    test capability::tests::accepts_valid_ids ... ok
+    test capability::tests::capability_trait_object_works ... ok
+    test capability::tests::effect_read_only ... ok
+    test capability::tests::rejects_invalid_ids ... ok
+    test capability::tests::serde_roundtrip_and_validation ... ok
+    test capability::tests::spec_serde_roundtrip ... ok
+    test ctx::tests::connection_ref_serde_roundtrip_and_v7 ... ok
+    test ctx::tests::environment_serde_roundtrip ... ok
+    test ctx::tests::invoke_ctx_ids_and_deadline ... ok
+    test ctx::tests::principal_automation ... ok
+    test ctx::tests::principal_serde_roundtrip_and_kind ... ok
+    test ctx::tests::principal_session ... ok
+    test ctx::tests::unknown_environment_is_judged_as_prod ... ok
+    test decision::tests::decision_predicates ... ok
+    test decision::tests::decision_serde_roundtrip ... ok
+    test error::tests::cap_error_display_and_serde ... ok
+    test error::tests::capability_id_error_message ... ok
+    test output::tests::output_serde_roundtrip_and_kind ... ok
+    test output::tests::preview_serde_roundtrip ... ok
+    test risk::tests::assessment_only_moves_up ... ok
+    test risk::tests::assessment_serde_roundtrip ... ok
+    test risk::tests::at_least_and_display ... ok
+    test risk::tests::escalate_caps_at_l4 ... ok
+    test risk::tests::failed_parse_floor_survives_deserialization ... ok
+    test risk::tests::failed_parse_is_at_least_l3 ... ok
+    test risk::tests::highest_picks_max ... ok
+    test risk::tests::levels_are_ordered ... ok
+    test tests::smoke_crate_identity ... ok
+
+## 4. cargo run -p xtask -- check-deps
+退出码 0。输出：
+    check-deps 通过：15 个 workspace 成员的依赖方向符合契约
+
+## 5. 任务卡验收条件第 2 项 → 测试对照
+- CapabilityId 校验：capability::tests::accepts_valid_ids / rejects_invalid_ids / serde_roundtrip_and_validation（反序列化同样校验）
+- RiskLevel 排序与升级封顶：risk::tests::levels_are_ordered / highest_picks_max / escalate_caps_at_l4 / at_least_and_display
+- Unknown 环境按 Prod 判定：ctx::tests::unknown_environment_is_judged_as_prod
+- ParseOutcome::Failed 的等级下限：risk::tests::failed_parse_is_at_least_l3 / failed_parse_floor_survives_deserialization / assessment_only_moves_up
+- 主要类型 serde 往返：CapabilityId、CapabilitySpec、Environment、Principal（6 种）、ConnectionRef、RiskLevel、RiskAssessment、Decision（3 种）、Output（4 种主体）、Preview（5 种详情）、CapError
+- Capability trait 可作为 trait 对象使用：capability::tests::capability_trait_object_works
