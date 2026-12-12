@@ -36,10 +36,8 @@ fn allowed_internal_deps() -> BTreeMap<&'static str, &'static [&'static str]> {
         ("opsward-policy", CORE),
         ("opsward-audit", CORE),
         ("opsward-redact", CORE),
-        (
-            "opsward-caps",
-            &["opsward-core", "opsward-conn", "opsward-vault"],
-        ),
+        // 能力层不得接触凭据：只能通过连接层拿到已建立的连接（用户 2026-12-12 确认）
+        ("opsward-caps", &["opsward-core", "opsward-conn"]),
         (
             "opsward-dispatch",
             &[

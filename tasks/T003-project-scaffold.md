@@ -25,11 +25,11 @@ reviewer: 用户
 在 T001 契约经用户确认、前端框架与开源协议拍板后，搭建可运行的最小工程：cargo workspace（核心 crate 按契约划分）、Tauri 2 客户端空壳、CLI 空壳，以及 `dev/` 下用 docker compose 起本地 MySQL / PostgreSQL / Redis / sshd 的测试环境（只含占位凭据）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] `cargo fmt --check`、`cargo clippy`、`cargo test` 全部通过（附实跑输出摘要）
-- [ ] Tauri 客户端可在本机启动并显示空白主窗口（附截图路径）
+- [x] `cargo fmt --check`、`cargo clippy`、`cargo test` 全部通过（附实跑输出摘要）
+- [x] Tauri 客户端可在本机启动并显示空白主窗口（附截图路径）
 - [ ] `dev/` 本地测试环境可一键启动，凭据均为占位值，不含任何真实地址
-- [ ] 新增依赖逐个列出必要性、协议与体积，并已获用户确认
-- [ ] 不修改 `write_scope` 以外的已有文件；需要更新的常用命令以留言形式交 Lead 写入 `AGENTS.md`
+- [x] 新增依赖逐个列出必要性、协议与体积，并已获用户确认
+- [x] 不修改 `write_scope` 以外的已有文件；需要更新的常用命令以留言形式交 Lead 写入 `AGENTS.md`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
@@ -72,6 +72,8 @@ reviewer: 用户
   - 传递依赖：`Cargo.lock` 共 418 个第三方 crate（全平台），没有 GPL / AGPL。有 5 个 MPL-2.0 crate（cssparser、cssparser-macros、dtoa-short、selectors、option-ext，经 tauri / dirs 引入）；r-efi 为 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`，可选 MIT。npm 锁文件共 83 个包，其中 12 个 MPL-2.0（lightningcss 及其各平台二进制，经 vite 引入，只在构建期使用）。MPL-2.0 是文件级弱 copyleft，作为未修改的依赖使用时与 Apache-2.0 兼容，请用户知悉并确认。
   - 体积：`app/node_modules` 约 93 MB；首次全量编译后 `target/` 约 2.8 GB（主要是 Tauri 的调试产物，不入库）。
 
+- 2026-12-12 12:50｜claude-code（Lead 代改，经用户确认）｜① xtask 白名单去掉 opsward-caps → opsward-vault（能力层不接触凭据）；② `app/package-lock.json` 下载地址由 npmmirror 改为 registry.npmjs.org（83 处），用官方源 `npm ci` 校验通过；复跑 fmt / clippy -D warnings / test / check-deps / 前端 build 均通过。`.gitignore` 的 `build/` 不在本任务 write_scope，合并后由 Lead 在 main 修正。
+
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 - 2026-12-12 claude-subagent → Lead：
@@ -95,3 +97,5 @@ reviewer: 用户
      - (e) `app/package-lock.json` 中的 `resolved` 地址是本机 npm 配置的镜像 `registry.npmmirror.com`（公开镜像，不含凭据）。如需改为官方源，请 Lead 决定。另外 npm 11 默认没有执行 fsevents 的 install 脚本，不影响构建；`npm audit` 因镜像不支持而未能运行。
 
 ## 复查结论（Reviewer 填写）
+- 复查人：用户（2026-12-12 口头确认，由 claude-code 代为记录）｜Lead 独立核验：重跑 cargo test（20 个测试通过）、clippy -D warnings、check-deps、前端构建；查看截图 `outputs/T003/app-window.png`；核对 71 个改动文件均在 write_scope 内、无构建产物与敏感文件入库。
+- 结论：**除 Docker 项外通过**。`dev/` 一键启动因本机无 Docker 未验证，该项不勾；待安装 Docker 验证后置 `done`。依赖清单与 MPL-2.0 传递依赖经用户确认接受；xtask 作为第 13 个成员接受。
