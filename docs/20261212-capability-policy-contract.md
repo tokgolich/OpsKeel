@@ -4,7 +4,9 @@
 - **状态**：`已锁定`（2026-12-12 用户确认第 16 节 6 项决策均按推荐）。本文件为共享契约，修改须在任务卡提议，由 Lead 统一修订并通知相关任务。
 - **目标**：在写任何代码之前，定下“一份能力，四个入口 + 统一策略引擎与审计”的接口形状，让 T003 及之后的并行任务有共同的边界。
 - **依据**：`docs/design.md` 第 3、5 节；`docs/20261212-oss-landscape.md`（竞品与依赖数据）。
-- **修订记录**：2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
+- **修订记录**：
+  - 2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
+  - 2026-12-12 用户确认（T004 实现时提出）：`RiskReason` 改为理由码 + 说明；CLI 一律按自动主体；新增 `InvokeRequest`，`InvokeCtx` 字段私有、环境只能由 Dispatcher 填入。以 `crates/opsward-core` 的实现为准。
 - **约定**：下文 Rust 代码是**类型草案**，表达字段与职责，不是最终实现；名称可在实现时微调，但语义变更须走契约修订。
 
 ## 1. 设计原则
@@ -82,13 +84,26 @@ pub trait Capability: Send + Sync {
 ### 3.2 调用上下文
 
 ```rust
-pub struct InvokeCtx {
-    pub invocation_id: Uuid,
+/// 入口提交的调用请求：不含环境字段，入口无从指定环境
+pub struct InvokeRequest {
     pub principal: Principal,
     pub target: Option<ConnectionRef>,   // Meta 类能力可无目标
-    pub environment: Environment,        // 由 target 的连接配置解析而来，调用方不能自填
     pub parent: Option<Uuid>,            // Agent 多步调用时指向会话 / 上一步
-    pub deadline: Instant,
+    pub timeout: Duration,
+}
+
+/// 字段全部私有、只读；只能由 Dispatcher 在解析目标连接后经 from_request 构造
+pub struct InvokeCtx {
+    invocation_id: Uuid,
+    principal: Principal,
+    target: Option<ConnectionRef>,
+    environment: Environment,            // 由 target 的连接配置解析而来
+    parent: Option<Uuid>,
+    deadline: Instant,
+}
+impl InvokeCtx {
+    pub fn from_request(req: InvokeRequest, environment: Environment) -> Self;
+    // invocation_id() / principal() / target() / environment() / parent() / deadline()
 }
 
 /// 谁在调用
@@ -97,7 +112,7 @@ pub enum Principal {
     BuiltinAgent { session: Uuid, model: String },     // 内置 Agent
     AcpAgent { session: Uuid, agent: String },         // 经 ACP 接入的外部 Agent（如 claude-code）
     McpClient { client: String, grant: Uuid },         // 外部 MCP 客户端，grant 为授权记录
-    Cli { tty: bool },                                 // 命令行；tty=false 视为脚本 / CI
+    Cli { tty: bool },                                 // 命令行；无论 tty 与否一律按自动主体（tty 仅供审计）
 }
 
 pub enum Environment { Dev, Test, Staging, Prod, Unknown }   // Unknown 一律按 Prod 判定
@@ -116,9 +131,16 @@ pub enum RiskLevel {
     L4,  // 不可逆破坏：DROP DATABASE、FLUSHALL、rm -rf 系统路径、mkfs、dd 到设备
 }
 
+/// 理由：机器可读的理由码（snake_case，供 5.2 规则匹配）+ 给人看的说明
+pub struct RiskReason { code: RiskCode, message: String }
+/// RiskCode 为封闭枚举（full_table_scan、no_where_write、ddl、parse_failed、remote_script_exec 等，
+/// 完整列表见 crates/opsward-core/src/risk.rs）；新增理由码须先修订本契约
+pub enum RiskCode { /* … */ }
+
+/// 字段私有 + getter，构造与反序列化都保证 parsed = Failed 时 level ≥ L3
 pub struct RiskAssessment {
     pub level: RiskLevel,
-    pub reasons: Vec<RiskReason>,     // 例如 "UPDATE 没有 WHERE 条件"
+    pub reasons: Vec<RiskReason>,
     pub parsed: ParseOutcome,         // Parsed | Partial | Failed —— Failed 时 level 至少为 L3
     pub estimated_rows: Option<u64>,  // 能估算时给出（EXPLAIN）
 }
@@ -156,7 +178,7 @@ invoke(capability_id, params, ctx)
 
 ### 5.1 默认判定矩阵
 
-行是风险等级，列是“调用主体 × 环境”。“人工”指 `Principal::Human`，“自动”指其余所有主体（内置 Agent、ACP、MCP、非交互 CLI）。
+行是风险等级，列是“调用主体 × 环境”。“人工”只指 `Principal::Human`（桌面端），“自动”指其余所有主体（内置 Agent、ACP、MCP、**CLI 无论是否交互**）。CLI 不算人工，是因为 AI 编程工具执行命令时也可能带终端，否则 AI 可借此绕过生产只读。
 
 | 风险 | 人工 · 开发/测试 | 人工 · 预发 | 人工 · 生产 | 自动 · 开发/测试 | 自动 · 预发 | 自动 · 生产 |
 |---|---|---|---|---|---|---|
@@ -336,7 +358,7 @@ CREATE INDEX idx_audit_session ON audit_events(session_id);
 | 内置 Agent | 注册中心生成工具列表（名称、说明、参数 Schema）给模型；模型的每次工具调用都走 `Dispatcher` |
 | MCP Server | 工具名 = 能力 id 把 `.` 换成 `_`（`db.query` → `db_query`）；`Effect::Read` 标 `readOnlyHint: true`，`Admin` 标 `destructiveHint: true`。**默认只暴露 Read 能力**；写能力需用户在桌面端按“客户端 × 连接”逐项授权（比 XPipe 的总开关更细），授权记录即 `grant` |
 | ACP Client | 外部 Agent 作为大脑时，OpsWard 把能力以工具形式提供给它，主体为 `AcpAgent` |
-| CLI | `opsward <domain> <action> --conn <名称> [参数] [--json]`，如 `opsward db query --conn local-mysql "select 1"`；`tty=false` 时按自动主体判定 |
+| CLI | `opsward <domain> <action> --conn <名称> [参数] [--json]`，如 `opsward db query --conn local-mysql "select 1"`；一律按自动主体判定，需要人工确认的操作弹到桌面端审批卡片 |
 
 ## 13. 内置 Agent 运行上限
 

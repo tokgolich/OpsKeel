@@ -19,6 +19,7 @@
 9. **定位修正**（用户 2026-12-12 确认）：竞品已覆盖部分能力，差异化落在本地桌面 + 双领域深度 + 细粒度策略引擎 + ACP，见 `docs/design.md` 第 9 节。
 10. **复查人**：T001、T002 及后续任务默认由用户复查。
 13. **新增基础依赖与 ID 类型**（用户 2026-12-12 确认）：serde、serde_json、thiserror、async-trait、tokio、sha2、time、uuid；契约中 ID 由 ULID 改为 UUID v7。
+14. **核心类型安全约束**（用户 2026-12-12 确认）：风险理由用理由码 + 说明；CLI 一律按自动主体；入口只构造不含环境的 `InvokeRequest`，`InvokeCtx` 字段私有。
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
 
