@@ -1127,10 +1127,10 @@ fn fetch_cmd(n: &str, args: &[Word], acc: &mut Acc) {
         }
     }
     for a in args {
-        if let Some(p) = a.as_static().and_then(|s| s.strip_prefix('@')) {
-            if is_sensitive_read(p) {
-                acc.add(L1, C::SensitiveRead, format!("上传敏感文件 {}", short(p)));
-            }
+        if let Some(p) = a.as_static().and_then(|s| s.strip_prefix('@'))
+            && is_sensitive_read(p)
+        {
+            acc.add(L1, C::SensitiveRead, format!("上传敏感文件 {}", short(p)));
         }
     }
 }
@@ -1157,25 +1157,25 @@ fn env_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
             i += 1;
             continue;
         }
-        if let Some((name, _)) = a.split_once('=') {
-            if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                if [
-                    "PATH",
-                    "LD_PRELOAD",
-                    "LD_LIBRARY_PATH",
-                    "BASH_ENV",
-                    "ENV",
-                    "IFS",
-                    "DYLD_INSERT_LIBRARIES",
-                    "PROMPT_COMMAND",
-                ]
-                .contains(&name)
-                {
-                    acc.dynamic(format!("env 修改 {name} 会改变命令的查找或加载方式"));
-                }
-                i += 1;
-                continue;
+        if let Some((name, _)) = a.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            const ENV_DANGEROUS: &[&str] = &[
+                "PATH",
+                "LD_PRELOAD",
+                "LD_LIBRARY_PATH",
+                "BASH_ENV",
+                "ENV",
+                "IFS",
+                "DYLD_INSERT_LIBRARIES",
+                "PROMPT_COMMAND",
+            ];
+            if ENV_DANGEROUS.contains(&name) {
+                acc.dynamic(format!("env 修改 {name} 会改变命令的查找或加载方式"));
             }
+            i += 1;
+            continue;
         }
         break;
     }
@@ -1335,14 +1335,14 @@ fn dd_cmd(args: &[Word], acc: &mut Acc) {
                         }
                         _ => acc.add(L2, C::FileWrite, format!("dd 写入文件 {}", short(t))),
                     }
-                } else if let Some(t) = s.strip_prefix("if=") {
-                    if is_sensitive_read(t) {
-                        acc.add(
-                            L1,
-                            C::SensitiveRead,
-                            format!("dd 读取设备或敏感文件 {}", short(t)),
-                        );
-                    }
+                } else if let Some(t) = s.strip_prefix("if=")
+                    && is_sensitive_read(t)
+                {
+                    acc.add(
+                        L1,
+                        C::SensitiveRead,
+                        format!("dd 读取设备或敏感文件 {}", short(t)),
+                    );
                 }
             }
             Word::Dynamic(raw) => {
