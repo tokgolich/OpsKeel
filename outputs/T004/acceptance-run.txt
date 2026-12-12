@@ -85,3 +85,14 @@ opsward-core 测试明细：
 - ParseOutcome::Failed 的等级下限：risk::tests::failed_parse_is_at_least_l3 / failed_parse_floor_survives_deserialization / assessment_only_moves_up
 - 主要类型 serde 往返：CapabilityId、CapabilitySpec、Environment、Principal（6 种）、ConnectionRef、RiskLevel、RiskAssessment、Decision（3 种）、Output（4 种主体）、Preview（5 种详情）、CapError
 - Capability trait 可作为 trait 对象使用：capability::tests::capability_trait_object_works
+
+==== 2026-12-12 Lead 代改后复跑（claude-code）====
+改动（用户确认的 3 项契约决策）：
+1. RiskReason 改为 { code: RiskCode, message }，RiskCode 为 snake_case 封闭枚举（27 个理由码）
+2. Principal::Cli 无论 tty 一律按自动主体判定
+3. InvokeCtx 字段私有 + getter，只能经 InvokeCtx::from_request(InvokeRequest, Environment) 构造；
+   新增 InvokeRequest（不含环境字段）供入口使用
+cargo fmt --all --check                                  通过
+cargo clippy --workspace --all-targets -- -D warnings    通过，0 告警
+cargo test --workspace                                   通过，49 个测试，0 失败
+cargo run -p xtask -- check-deps                         通过，15 个成员

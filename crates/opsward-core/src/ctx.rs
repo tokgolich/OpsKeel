@@ -40,9 +40,9 @@ pub enum Principal {
         /// 授权记录 id（UUID v7）。
         grant: Uuid,
     },
-    /// 命令行；`tty == false` 视为脚本 / CI。
+    /// 命令行；无论是否交互式终端，一律按自动主体判定。
     Cli {
-        /// 是否运行在交互式终端。
+        /// 是否运行在交互式终端（仅供审计记录，不影响判定）。
         tty: bool,
     },
 }
@@ -60,18 +60,13 @@ impl Principal {
         }
     }
 
-    /// 是否按“自动主体”判定（契约 5.1 / 12）：内置 Agent、ACP、MCP、非交互 CLI 为真。
+    /// 是否按“自动主体”判定（契约 5.1 / 12）：除 `Human` 外全部为真。
     ///
-    /// 交互式 CLI（`tty == true`）按契约第 12 节“`tty=false` 时按自动主体判定”的反面理解为人工，
-    /// 但 5.1 只把 `Principal::Human` 称为人工，二者存在歧义，已在任务卡留言区提交 Lead 确认。
+    /// 安全约束（用户 2026-12-12 确认）：CLI **无论是否有 tty 一律按自动主体判定**。
+    /// AI 编程工具执行命令时同样可能带 tty，若“有终端即人工”，AI 即可绕过生产只读限制；
+    /// 需要人工确认的 CLI 调用统一走桌面端审批卡片。`tty` 字段仅用于审计记录。
     pub fn is_automated(&self) -> bool {
-        match self {
-            Principal::Human { .. } => false,
-            Principal::Cli { tty } => !tty,
-            Principal::BuiltinAgent { .. }
-            | Principal::AcpAgent { .. }
-            | Principal::McpClient { .. } => true,
-        }
+        !matches!(self, Principal::Human { .. })
     }
 
     /// 会话 id（仅 Agent 类主体有），用于审计 `session_id`。
@@ -140,51 +135,90 @@ impl ConnectionRef {
     }
 }
 
-/// 单次能力调用的上下文。
+/// 入口提交的调用请求：**不含环境字段**。
 ///
-/// 职责：在 Dispatcher 流水线各步与能力实现之间传递调用身份、目标与截止时间。
+/// 职责：GUI、内置 Agent、MCP、ACP、CLI 等入口只构造它并交给 Dispatcher；
+/// 环境标签由 Dispatcher 解析目标连接配置后填入 [`InvokeCtx`]，入口无从指定（契约第 4 节第 3 步）。
 ///
-/// 安全约束：
-/// - 由 Dispatcher 构造；`environment` 必须由 `target` 的连接配置解析而来，调用方不能自填；
-/// - 不含任何凭据。
-///
-/// 序列化说明：`deadline` 是进程内单调时钟 [`Instant`]，无法跨进程表示，
-/// 因此 `InvokeCtx` 整体**不实现** serde。跨进程只传各个可序列化字段
-/// （`Principal`、`ConnectionRef`、`Environment`、`Uuid`）与“剩余时长”，
-/// 由接收方用 [`InvokeCtx::new`] 以本地 `Instant::now() + 剩余时长` 重建截止时间。
-#[derive(Debug, Clone)]
-pub struct InvokeCtx {
-    /// 调用 id（UUID v7）。
-    pub invocation_id: Uuid,
-    /// 调用主体。
+/// 可序列化，跨进程传递时用 `timeout`（剩余时长）代替进程内截止时间。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvokeRequest {
+    /// 调用主体（由入口按真实来源填写）。
     pub principal: Principal,
     /// 目标连接；Meta 类能力可无目标。
     pub target: Option<ConnectionRef>,
-    /// 由 `target` 的连接配置解析而来，调用方不能自填。
-    pub environment: Environment,
     /// Agent 多步调用时指向会话 / 上一步。
     pub parent: Option<Uuid>,
-    /// 截止时间（进程内单调时钟）。
-    pub deadline: Instant,
+    /// 本次调用允许的最长时长。
+    pub timeout: Duration,
+}
+
+/// 单次能力调用的上下文。
+///
+/// 职责：在 Dispatcher 流水线各步与能力实现之间传递调用身份、目标、环境与截止时间。
+///
+/// 安全约束：
+/// - 字段全部私有、构造后不可修改；只能经 [`InvokeCtx::from_request`] 创建；
+/// - `environment` 必须由 Dispatcher 根据 `target` 的连接配置解析而来。入口只能构造不含环境的
+///   [`InvokeRequest`]，因此入口代码没有任何途径指定环境。（Rust 无法把函数可见性限定到单个
+///   crate，`from_request` 仅应由 opsward-dispatch 调用，由代码审查与依赖方向检查共同保证：
+///   入口 crate 只依赖 core 与 dispatch，且 dispatch 的公开接口只接收 `InvokeRequest`。）
+/// - 不含任何凭据。
+///
+/// 序列化说明：`deadline` 是进程内单调时钟 [`Instant`]，无法跨进程表示，因此 `InvokeCtx`
+/// **不实现** serde；跨进程传 [`InvokeRequest`]，由接收方 Dispatcher 重新解析环境并重建上下文。
+#[derive(Debug, Clone)]
+pub struct InvokeCtx {
+    invocation_id: Uuid,
+    principal: Principal,
+    target: Option<ConnectionRef>,
+    environment: Environment,
+    parent: Option<Uuid>,
+    deadline: Instant,
 }
 
 impl InvokeCtx {
-    /// 构造上下文并生成新的 UUID v7 调用 id；`timeout` 从当前时刻起算截止时间。
-    pub fn new(
-        principal: Principal,
-        target: Option<ConnectionRef>,
-        environment: Environment,
-        parent: Option<Uuid>,
-        timeout: Duration,
-    ) -> Self {
+    /// 由 Dispatcher 在解析目标连接、得到其环境标签后调用；生成新的 UUID v7 调用 id，
+    /// 截止时间为当前时刻加 `request.timeout`。
+    pub fn from_request(request: InvokeRequest, environment: Environment) -> Self {
         Self {
             invocation_id: Uuid::now_v7(),
-            principal,
-            target,
+            principal: request.principal,
+            target: request.target,
             environment,
-            parent,
-            deadline: Instant::now() + timeout,
+            parent: request.parent,
+            deadline: Instant::now() + request.timeout,
         }
+    }
+
+    /// 调用 id（UUID v7）。
+    pub fn invocation_id(&self) -> Uuid {
+        self.invocation_id
+    }
+
+    /// 调用主体。
+    pub fn principal(&self) -> &Principal {
+        &self.principal
+    }
+
+    /// 目标连接。
+    pub fn target(&self) -> Option<ConnectionRef> {
+        self.target
+    }
+
+    /// 连接配置中的环境标签（原样）；策略判定请用 `environment().effective()`。
+    pub fn environment(&self) -> Environment {
+        self.environment
+    }
+
+    /// 父调用 / 会话。
+    pub fn parent(&self) -> Option<Uuid> {
+        self.parent
+    }
+
+    /// 截止时间（进程内单调时钟）。
+    pub fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     /// 距截止时间的剩余时长，已超时则为零。
@@ -274,7 +308,8 @@ mod tests {
             .iter()
             .map(Principal::is_automated)
             .collect();
-        assert_eq!(automated, [false, true, true, true, false, true]);
+        // CLI 无论 tty 与否均为自动主体（防止 AI 借 tty 冒充人工）
+        assert_eq!(automated, [false, true, true, true, true, true]);
     }
 
     #[test]
@@ -298,25 +333,49 @@ mod tests {
 
     #[test]
     fn invoke_ctx_ids_and_deadline() {
-        let ctx = InvokeCtx::new(
-            Principal::Cli { tty: false },
-            Some(ConnectionRef::generate()),
+        let ctx = InvokeCtx::from_request(
+            InvokeRequest {
+                principal: Principal::Cli { tty: false },
+                target: Some(ConnectionRef::generate()),
+                parent: None,
+                timeout: Duration::from_secs(60),
+            },
             Environment::Unknown,
-            None,
-            Duration::from_secs(60),
         );
-        assert_eq!(ctx.invocation_id.get_version_num(), 7);
+        assert_eq!(ctx.invocation_id().get_version_num(), 7);
+        assert_eq!(ctx.environment(), Environment::Unknown);
+        assert!(ctx.environment().is_prod_like());
         assert!(!ctx.is_expired());
         assert!(ctx.remaining() <= Duration::from_secs(60));
 
-        let expired = InvokeCtx::new(
-            Principal::Cli { tty: false },
-            None,
+        let expired = InvokeCtx::from_request(
+            InvokeRequest {
+                principal: Principal::Cli { tty: false },
+                target: None,
+                parent: Some(ctx.invocation_id()),
+                timeout: Duration::ZERO,
+            },
             Environment::Dev,
-            Some(ctx.invocation_id),
-            Duration::ZERO,
         );
+        assert_eq!(expired.parent(), Some(ctx.invocation_id()));
         assert!(expired.is_expired());
         assert_eq!(expired.remaining(), Duration::ZERO);
+    }
+
+    #[test]
+    fn invoke_request_has_no_environment_and_roundtrips() {
+        let req = InvokeRequest {
+            principal: Principal::Human {
+                device: "desktop-1".into(),
+            },
+            target: Some(ConnectionRef::generate()),
+            parent: None,
+            timeout: Duration::from_secs(5),
+        };
+        let json = serde_json::to_value(&req).unwrap();
+        // 入口提交的请求里不存在环境字段，入口无法指定环境
+        assert!(json.get("environment").is_none());
+        let back: InvokeRequest = serde_json::from_value(json).unwrap();
+        assert_eq!(back, req);
     }
 }

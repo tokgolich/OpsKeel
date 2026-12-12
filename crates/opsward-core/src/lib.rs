@@ -18,11 +18,11 @@ mod output;
 mod risk;
 
 pub use capability::{Capability, CapabilityId, CapabilitySpec, Domain, Effect, ResultKind};
-pub use ctx::{ConnectionRef, Environment, InvokeCtx, Principal};
+pub use ctx::{ConnectionRef, Environment, InvokeCtx, InvokeRequest, Principal};
 pub use decision::Decision;
 pub use error::{CapError, CapabilityIdError};
 pub use output::{FileEntry, FileKind, Output, OutputBody, Preview, PreviewDetail};
-pub use risk::{ParseOutcome, RiskAssessment, RiskLevel, RiskReason};
+pub use risk::{ParseOutcome, RiskAssessment, RiskCode, RiskLevel, RiskReason};
 
 /// 再导出：能力参数 Schema 的类型（由 schemars 从参数结构体生成）。
 pub use schemars::{JsonSchema, Schema};

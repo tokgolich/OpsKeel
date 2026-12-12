@@ -387,12 +387,14 @@ mod tests {
                 supports_preview: false,
             },
         });
-        let ctx = InvokeCtx::new(
-            crate::Principal::Cli { tty: false },
-            None,
+        let ctx = InvokeCtx::from_request(
+            crate::InvokeRequest {
+                principal: crate::Principal::Cli { tty: false },
+                target: None,
+                parent: None,
+                timeout: Duration::from_secs(1),
+            },
             crate::Environment::Unknown,
-            None,
-            Duration::from_secs(1),
         );
         assert_eq!(cap.spec().id.as_str(), "meta.echo");
 

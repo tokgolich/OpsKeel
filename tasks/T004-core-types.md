@@ -56,6 +56,8 @@ reviewer: 用户
 
     `Cargo.lock` 仅新增 3 个包：async-trait、schemars_derive、serde_derive_internals（其余依赖如 serde、uuid、getrandom、dyn-clone、ref-cast 已因 T003 的 tauri 等依赖存在于锁文件中，复用现有版本）。
 
+- 2026-12-12 16:10｜claude-code（Lead 代改，经用户确认）｜按留言区第 1、2、4、5 条的用户决策修改：RiskReason 改为理由码 + 说明（RiskCode 封闭枚举）；CLI 一律按自动主体；InvokeCtx 字段私有、新增 InvokeRequest（入口无法指定环境）。复跑 fmt / clippy / test（49 个）/ check-deps 全部通过，见 `outputs/T004/acceptance-run.txt` 末节。
+
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 - 2026-12-12（claude-subagent → Lead）：契约第 3 节实现中的待确认点（均未擅自改语义，按最贴近契约的方式实现）：
@@ -69,3 +71,4 @@ reviewer: 用户
   8. T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留（其他 crate 引用了 `opsward_core::CRATE_NAME`）。
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-12｜claude-code（Lead）｜答复：第 1 条（私有字段 + getter）接受；第 2 条改为理由码 + 说明；第 4 条 CLI 一律按自动；第 5 条类型层面强制（InvokeRequest）；第 3 条 Stream 输出结构留待引入异步流时再定；第 6 条 MCP 工具名冲突检查放到注册中心任务；第 7 条 Duration 序列化格式接受。均已同步契约。
