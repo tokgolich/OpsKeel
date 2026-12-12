@@ -2,7 +2,7 @@
 id: T010
 title: 桌面前端框架详细设计（A 档，开发前评审）
 owner: codex
-status: claimed
+status: review
 write_scope:
   - docs/frontend-shell.md
   - docs/ui-design.md # 仅增加设计稿入口
@@ -27,7 +27,10 @@ reviewer: 用户
 ## 进度记录
 
 - 2026-12-12｜codex｜用户授权启动设计，按 A 档先写文档，确认后另行安排开发。
+- 2026-12-12｜codex｜提交[桌面前端框架详细设计](../docs/frontend-shell.md)供用户评审。已在 UI 基线增加入口，逐项匹配原型源文件的 30 个场景与 60 张双主题截图，校验原型 SHA-256、文档相对链接和表格。只改文档、任务卡及本人日志。未实施前端或修改契约、原型和依赖。
 
 ## 留言区
+
+- 2026-12-12｜codex → 用户（Lead / Reviewer）｜请评审设计稿第 7 节。建议先做外壳，真实接入按服务就绪顺序分卡。A 档确认后再立实施卡。合并时请同步规范入口和交接看板，登记设计稿及 T005、T006 的复查结果。
 
 ## 复查结论（Reviewer 填写）
