@@ -46,3 +46,23 @@
 - search 时间范围 / 会话 / 主体类别 / 能力 / 决策过滤与分页：search_filters_and_paginates
 - 审计层不额外泄露随机密码（全库文件含 WAL/SHM 字节搜索）：audit_layer_does_not_leak_secret_it_was_not_given
 - 迁移幂等、重开后链接续：reopen_runs_migrations_idempotently_and_continues_chain
+
+## 返工（2026-12-12，Lead 转达用户决策：Principal::label 移入 core、新增 grant_id 列）
+
+改动：
+- opsward-core：`crates/opsward-core/src/ctx.rs` 新增 `Principal::label()` 及单元测试 `principal_label_follows_audit_rules`（经 Lead 授权扩展 write_scope，只改此文件）。
+- opsward-audit：删除自有 `principal_label()`，改为调用 `Principal::label()`；新增可空列 `grant_id`（紧随 session_id，仅 McpClient 有值），纳入哈希规范化内容列（CONTENT_COLUMNS 18 → 19，版本标签仍为 v1）；初始迁移未发布，直接修改，没有新增迁移。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 77 个通过，0 失败；opsward-audit 28 个（单元 10、集成 18），opsward-core 31 个 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+新增 / 调整测试对照：
+- grant_id 落库、可检索、往返一致，非 MCP 主体为 NULL：mcp_grant_id_is_recorded_and_roundtrips、search_filters_and_paginates（增加 grant_id 断言）、event::tests::grant_id_only_for_mcp_client
+- 篡改 grant_id 可被 verify_chain 定位：tampering_any_content_column_is_located（遍历 CONTENT_COLUMNS，已含 grant_id；被篡改的第 3 行为 MCP 主体）、nulling_a_nullable_column_is_located（增加 grant_id）
+- label 规则：opsward-core ctx::tests::principal_label_follows_audit_rules（原 audit 内的 event::tests::principal_labels_follow_contract_examples 随实现迁移到 core）

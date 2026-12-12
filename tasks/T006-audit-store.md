@@ -7,6 +7,7 @@ write_scope:
   - crates/opsward-audit/
   - Cargo.lock
   - outputs/T006/
+  - crates/opsward-core/src/ctx.rs   # 2026-12-12 经 Lead 授权扩展（返工：Principal::label）
 workspace: agent/claude-subagent/T006
 depends_on: [T004]
 sensitivity: none
@@ -61,6 +62,19 @@ reviewer: 用户
     6. `AuditDecision` 为审计专用枚举（allow / approved / denied / expired / failed），与 core 的 `Decision` 区分“判定”与“最终结局”。
     7. 局限：哈希链无法发现“截掉末尾若干行”，需要外部锚点（导出 / 展示链头哈希），留待后续任务。
 
+- 2026-12-12｜claude-subagent｜返工完成（按 Lead 转达的用户决策，留言区第 1、2 项），仍为 review。
+  - write_scope 经 Lead 授权扩展：追加 `crates/opsward-core/src/ctx.rs`，core 只改了这一个文件，只新增 34 行。
+  - 第 1 项：在 `crates/opsward-core/src/ctx.rs` 给 `Principal` 增加 `pub fn label(&self) -> String`，带中文文档注释和单元测试 `principal_label_follows_audit_rules`。opsward-audit 改为调用它，删除了自己的 `principal_label()` 实现和对外导出（公开 API 少了这个函数）。
+  - 第 2 项：新增可空列 `grant_id TEXT`，放在 `session_id` 之后，只有 McpClient 主体有值。`CONTENT_COLUMNS` 由 18 列增为 19 列，canonical 顺序同步调整，版本标签仍为 `opsward-audit/v1`。`AuditEvent` 新增 `grant_id` 字段，`from_ctx` 自动填入。
+  - migration：本迁移尚未发布，按 Lead 授权**直接修改初始迁移文件** `20261212000001_audit_events.sql`，没有新增迁移。旧开发库因校验和变化会迁移失败，需要删库重建（目前没有已发布的库）。
+  - 新增/调整测试：
+    - 集成测试 `mcp_grant_id_is_recorded_and_roundtrips`：验证落库、检索、往返一致，非 MCP 主体为 NULL；
+    - `tampering_any_content_column_is_located` 自动覆盖 grant_id（被篡改的第 3 行改为 MCP 主体，grant_id 非空）；
+    - `nulling_a_nullable_column_is_located` 增加 grant_id；
+    - `search_filters_and_paginates` 增加 grant_id 断言；
+    - 单元测试 `event::tests::grant_id_only_for_mcp_client`。原 `event::tests::principal_labels_follow_contract_examples` 已随实现一起移到 core。
+  - 自检：fmt、clippy -D warnings（0 告警）、test（全 workspace 77 个通过：opsward-audit 28 个，opsward-core 31 个）、check-deps 全部退出码 0，详见 `outputs/T006/acceptance-run.txt` 的“返工”一节。
+
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 - 2026-12-12｜claude-subagent｜请 Lead 决策 / 确认：
   1. `principal_label` 规则由本 crate 的 `principal_label()` 定义：Human → `human:<device>`，BuiltinAgent → `builtin:<model>`，AcpAgent → `<agent>`，McpClient → `mcp:<client>`，Cli → `cli:tty` / `cli:notty`。是否认可，或应移入 core？
@@ -68,5 +82,6 @@ reviewer: 用户
   3. 契约第 4 节第 1 步“能力不存在 → Deny”也要审计，但 `capability` 字段用的是 `CapabilityId`，非法 id 无法构造。dispatch 届时应如何记录（例如记为固定占位 id，原文脱敏后放 payload）？
   4. 新增 `prev_hash` 唯一索引（契约第 9 节外）作为防分叉兜底，是否需要回写契约？
   5. 末尾截断无法由哈希链自身发现，是否另开任务做链头锚点（导出 / 界面展示）？
+- 2026-12-12｜claude-subagent｜回复 Lead：第 1、2 项已按决策完成（见进度记录“返工”条）；第 3、4、5 项由 Lead 处理，本任务未改动。
 
 ## 复查结论（Reviewer 填写）
