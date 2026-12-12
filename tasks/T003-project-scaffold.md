@@ -1,8 +1,8 @@
 ---
 id: T003
 title: Tauri 2 + Rust 工程骨架与本地测试环境
-owner:
-status: todo
+owner: claude-subagent
+status: claimed
 write_scope:
   - Cargo.toml
   - Cargo.lock
@@ -12,11 +12,11 @@ write_scope:
   - dev/
   - rust-toolchain.toml
   - outputs/T003/
-workspace: agent/<agent>/T003
+workspace: agent/claude-subagent/T003
 depends_on: [T001]
 sensitivity: none
-lease_until:
-reviewer:
+lease_until: 2026-12-13T12:30+08:00
+reviewer: 用户
 ---
 
 ## 背景与目标
