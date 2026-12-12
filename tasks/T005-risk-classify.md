@@ -2,7 +2,7 @@
 id: T005
 title: opsward-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
 owner: claude-subagent
-status: claimed
+status: in-progress
 write_scope:
   - crates/opsward-risk/
   - samples/risk/
@@ -37,6 +37,7 @@ reviewer: 用户
 
 ## 进度记录（owner 追加）
 - 2026-12-12｜claude-code（Lead）｜由 Lead 分配给 claude-subagent 并代为提交认领、创建 worktree（两个子代理并行，避免同时在 main 提交认领）。
+- 2026-12-12｜claude-subagent｜开工，状态 claimed → in-progress。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
