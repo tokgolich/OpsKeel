@@ -7,6 +7,16 @@ publish.workspace = true
 
 [dependencies]
 opsward-core.workspace = true
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+# 只启用 SQLite（内置 bundled 库）、tokio 运行时与 migrate；不启用 macros（不做编译期查库），迁移在 lib.rs 中用 include_str! 嵌入。
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
+tokio = { version = "1.54.2", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.2", features = ["sync", "macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
