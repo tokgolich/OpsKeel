@@ -2,14 +2,14 @@
 id: T009
 title: 开发、运维与测试产品规划及优先级
 owner: codex
-status: review
+status: in-progress
 write_scope:
   - docs/product-roadmap.md
   - docs/design.md # 仅第 6 节增加规划入口
 workspace: agent/codex/T009
 depends_on: []
 sensitivity: none
-lease_until: 2026-12-13T19:28+08:00
+lease_until: 2026-12-13T22:03+08:00
 reviewer: 用户
 ---
 
@@ -29,6 +29,8 @@ reviewer: 用户
 - 2026-12-12｜codex｜按用户要求认领产品规划文档任务。
 
 - 2026-12-12｜codex｜[产品规划](../docs/product-roadmap.md)已按 P0、P1、P2 分类，列出候选版本、五个跨模块验收场景和待决项。产品设计仅在第 6 节增加入口，既有 MVP 和原型不变。依赖方向与相对链接已检查。
+
+- 2026-12-12｜codex｜用户委托 Claude Code（Opus 5.5）独立复查 `8377ab8`。结论为有条件通过，1 项阻塞、5 项建议。退回待修订，未勾选验收项。详见[复查记录](../handoff/2026-12-12-codex.md)。
 
 ## 留言区
 
