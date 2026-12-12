@@ -58,3 +58,11 @@
 - **未验证 / 风险**：tree-sitter 与 tree-sitter-bash 版本兼容性由 T005 Worker 实测（crates.io 限流未能查完）
 - **下一步**：派 claude-subagent 做 T004，完成后 T005、T006 并行
 - **需 Lead 决策**：无
+
+## 16:30 会话 8
+- **任务**：T004 接续派发、代改、合并；T005/T006 分配
+- **改动文件**：T004 分支代改 core（RiskCode、CLI 自动、InvokeRequest）；契约与 HANDOFF 第 14 条；合并 `52bc0ed`；T005/T006 认领由 Lead 代提交
+- **已验证**：T004 合并前后均 49 个测试通过、clippy 0 告警、check-deps 通过；worktree 已清理
+- **未验证 / 风险**：首个 T004 子代理因网络中断（ECONNRESET）退出，已按中断接续流程处理
+- **下一步**：T005、T006 并行；合并时 Cargo.lock 冲突由 Lead 重新生成
+- **需 Lead 决策**：无

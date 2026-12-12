@@ -1,16 +1,16 @@
 ---
 id: T006
 title: opsward-audit 审计存储与哈希链（契约第 9 节）
-owner:
-status: todo
+owner: claude-subagent
+status: claimed
 write_scope:
   - crates/opsward-audit/
   - Cargo.lock
   - outputs/T006/
-workspace: agent/<agent>/T006
+workspace: agent/claude-subagent/T006
 depends_on: [T004]
 sensitivity: none
-lease_until:
+lease_until: 2026-12-13T17:00+08:00
 reviewer: 用户
 ---
 
@@ -38,6 +38,7 @@ reviewer: 用户
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
+- 2026-12-12｜claude-code（Lead）｜由 Lead 分配给 claude-subagent 并代为提交认领、创建 worktree（两个子代理并行，避免同时在 main 提交认领）。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

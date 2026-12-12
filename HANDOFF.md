@@ -39,9 +39,9 @@
 | T001-contract-design | done | claude-code | `docs/20261212-capability-policy-contract.md` |
 | T002-oss-landscape | done | claude-code | `docs/20261212-oss-landscape.md` |
 | T003-project-scaffold | done | claude-subagent | `Cargo.toml`、`Cargo.lock`、`crates/`、`app/`、`cli/`、`dev/`、`rust-toolchain.toml` |
-| T004-core-types | todo | — | `crates/opsward-core/`、`Cargo.lock`、`outputs/T004/` |
-| T005-risk-classify | todo（依赖 T004） | — | `crates/opsward-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
-| T006-audit-store | todo（依赖 T004） | — | `crates/opsward-audit/`、`Cargo.lock`、`outputs/T006/` |
+| T004-core-types | done | claude-subagent | `crates/opsward-core/`、`Cargo.lock`、`outputs/T004/` |
+| T005-risk-classify | in-progress | claude-subagent | `crates/opsward-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
+| T006-audit-store | in-progress | claude-subagent | `crates/opsward-audit/`、`Cargo.lock`、`outputs/T006/` |
 
 > `Cargo.lock` 为自动生成文件，T004～T006 共享；合并冲突时由 Lead 取 main 版本后重新生成，不视为写入边界重叠。
 
