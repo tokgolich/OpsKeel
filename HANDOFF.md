@@ -2,9 +2,11 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-12（claude-code，代 Lead 操作）
+- **最后更新**：2026-12-12（codex，代 Lead 合并 T008）
 - **当前 Lead**：用户
-- **当前阶段**：工程骨架与核心类型已合并到 main（cargo workspace + Tauri 2 客户端 + CLI，测试与 lint 全通过）。T001、T002 已完成；T003 全部通过（Docker 环境在用户局域网 Linux 主机上验证）；T004 核心类型已合并。T005 风险分级、T006 审计存储并行进行中。无阻塞项。
+- **当前阶段**：工程骨架与核心类型已合并到 main（cargo workspace + Tauri 2 客户端 + CLI，测试与 lint 全通过）。T001、T002 已完成；T003 全部通过（Docker 环境在用户局域网 Linux 主机上验证）；T004 核心类型已合并。T005 风险分级、T006 审计存储并行进行中。无阻塞项。T008 桌面 UI 原型已归档至 main，客户端仍为工程骨架。
+
+- **前端下一步**：后续前端任务按[设计基线](docs/ui-design.md)中的场景编号和浅深色截图实现、验收。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
 1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。
@@ -23,15 +25,16 @@
 15. **审计细则**（用户 2026-12-12 确认，T006 提出）：主体标签由 `Principal::label()` 统一生成；审计记录 MCP 授权 id（`grant_id`）；未注册能力记为 `meta.unknown`；`prev_hash` 唯一索引写入契约；链尾截断用外部锚点解决（T007）。
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
+16. **桌面 UI 设计基线**（用户 2026-12-12 确认，T008）：以[交互原型](outputs/T008/OpsWard.html)和[对照图集](outputs/T008/Gallery.html)为准。默认浅色，支持深色和跟随系统。主要布局、导航或交互流程调整须先经用户确认。
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
-- `docs/`：`design.md`（产品设计）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约草案，未锁定）
+- `docs/`：`design.md`（产品设计）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定）、`ui-design.md`（桌面设计基线）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T003 任务卡
+- `tasks/`：T001～T008 任务卡
 - `handoff/`：分 Agent 交接日志
 - `samples/`：空，预留回归评测集
-- `crates/`（12 个 opsward-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opsward）、`dev/`（docker compose，已验证）、`outputs/T003/`（验收记录与截图）
+- `crates/`（12 个 opsward-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opsward）、`dev/`（docker compose，已验证）、`outputs/T003/`（验收记录与截图）、`outputs/T004/`（核心类型验收记录）、`outputs/T008/`（交互原型、总览、图集及 30 组浅深色参考图）
 - `LICENSE`（Apache-2.0 官方原文）、`NOTICE`（版权与商标声明）
 
 ## 3. 任务总览（详情见 `tasks/`）
@@ -44,10 +47,12 @@
 | T005-risk-classify | in-progress | claude-subagent | `crates/opsward-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
 | T006-audit-store | in-progress | claude-subagent | `crates/opsward-audit/`、`Cargo.lock`、`outputs/T006/` |
 | T007-audit-anchor | todo（依赖 T006） | — | `crates/opsward-audit/src/anchor.rs`、`crates/opsward-audit/tests/anchor.rs`、`outputs/T007/` |
+| T008-ui-baseline | done | codex | `outputs/T008/`、`docs/ui-design.md` |
 
 > `Cargo.lock` 为自动生成文件，T004～T006 共享；合并冲突时由 Lead 取 main 版本后重新生成，不视为写入边界重叠。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
+- 2026-12-12｜codex｜用户复查通过，代 Lead 合并 T008 桌面 UI 设计基线 → [交接日志](handoff/2026-12-12-codex.md)
 - 2026-12-12｜claude-code｜T004 代改三项契约决策、合并；派发 T005、T006 → `handoff/2026-12-12-claude-code.md`
 - 2026-12-12｜claude-subagent｜完成 T004 核心类型（接续中断任务）→ `handoff/2026-12-12-claude-subagent.md`
 - 2026-12-12｜claude-code｜Lead 修正 T003、合并到 main、清理 worktree、完成 DoD → `handoff/2026-12-12-claude-code.md`
