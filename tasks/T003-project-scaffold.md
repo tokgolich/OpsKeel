@@ -11,6 +11,7 @@ write_scope:
   - cli/
   - dev/
   - rust-toolchain.toml
+  - outputs/T003/
 workspace: agent/<agent>/T003
 depends_on: [T001]
 sensitivity: none

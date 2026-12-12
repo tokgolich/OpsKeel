@@ -51,4 +51,4 @@
 - 验收条件全部勾选 + Reviewer 写下复查结论 + DoD 三项（活文档正文 / 规范入口 / 交接看板）核对完毕，才可置 `done`。
 
 ## 9. 身份
-- 统一 Agent 名：`claude-code` / `codex` / `gemini` / `cursor` / `antigravity`（新工具按同样风格命名后登记于此）。
+- 统一 Agent 名：`claude-code` / `claude-subagent`（claude-code 派出的子代理）/ `codex` / `gemini` / `cursor` / `antigravity`（新工具按同样风格命名后登记于此）。
