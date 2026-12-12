@@ -9,7 +9,7 @@ workspace: 主工作区（仓库尚无提交，用户要求暂不提交，无法
 depends_on: []
 sensitivity: none
 lease_until: 2026-12-13T11:10+08:00
-reviewer:
+reviewer: 用户
 ---
 
 ## 背景与目标
@@ -37,5 +37,6 @@ reviewer:
 - 2026-12-12 11:40｜claude-code｜自检：覆盖背景中全部条目；新依赖 Star 与最近推送均经 GitHub / crates.io API 实测；仅写入 write_scope 内文件。交 review，复查人待 Lead 指定（须非 claude-code）。注意：本任务是 A 档，**文档须经用户确认后才能锁定为共享契约**。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+- 2026-12-12｜claude-code（代 Lead）｜用户确认第 16 节 6 项决策全部按推荐，契约已标为“已锁定”；复查人为用户。
 
 ## 复查结论（Reviewer 填写）

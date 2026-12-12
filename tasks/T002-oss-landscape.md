@@ -9,7 +9,7 @@ workspace: 主工作区（仓库尚无提交，用户要求暂不提交，无法
 depends_on: []
 sensitivity: none
 lease_until: 2026-12-13T11:10+08:00
-reviewer:
+reviewer: 用户
 ---
 
 ## 背景与目标
@@ -35,5 +35,6 @@ reviewer:
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 - 2026-12-12｜claude-code｜提议 Lead：按调研第 5 节修订 `docs/design.md` 第 3、9 节（不在本任务 write_scope 内，未改动）。
+- 2026-12-12｜claude-code（代 Lead）｜用户同意，已修订 `docs/design.md` 第 3、9 节；复查人为用户。
 
 ## 复查结论（Reviewer 填写）

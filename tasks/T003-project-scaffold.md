@@ -19,6 +19,8 @@ reviewer:
 ---
 
 ## 背景与目标
+> 2026-12-12 Lead 补充：T001 契约已由用户确认锁定（T001 任务卡本身待用户复查），本任务可开工。crate 划分以契约第 2 节为准。
+
 在 T001 契约经用户确认、前端框架与开源协议拍板后，搭建可运行的最小工程：cargo workspace（核心 crate 按契约划分）、Tauri 2 客户端空壳、CLI 空壳，以及 `dev/` 下用 docker compose 起本地 MySQL / PostgreSQL / Redis / sshd 的测试环境（只含占位凭据）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
