@@ -1,16 +1,16 @@
 ---
 id: T004
 title: opsward-core 核心类型（契约第 3 节）
-owner:
-status: todo
+owner: claude-subagent
+status: claimed
 write_scope:
   - crates/opsward-core/
   - Cargo.lock
   - outputs/T004/
-workspace: agent/<agent>/T004
+workspace: agent/claude-subagent/T004
 depends_on: [T003]
 sensitivity: none
-lease_until:
+lease_until: 2026-12-13T14:00+08:00
 reviewer: 用户
 ---
 
