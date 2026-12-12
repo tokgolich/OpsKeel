@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/opsward-core",
+    "crates/opsward-vault",
+    "crates/opsward-conn",
+    "crates/opsward-risk",
+    "crates/opsward-policy",
+    "crates/opsward-audit",
+    "crates/opsward-redact",
+    "crates/opsward-caps",
+    "crates/opsward-dispatch",
+    "crates/opsward-agent",
+    "crates/opsward-mcp",
+    "crates/opsward-acp",
+    "crates/xtask",
+    "cli",
+    "app/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# 内部 crate 统一在此声明 path 依赖，成员通过 `xxx.workspace = true` 引用。
+# 依赖方向见 docs/20261212-capability-policy-contract.md 第 2 节，
+# 由 crates/xtask 的 check-deps 与其单元测试守护。
+[workspace.dependencies]
+opsward-core = { path = "crates/opsward-core" }
+opsward-vault = { path = "crates/opsward-vault" }
+opsward-conn = { path = "crates/opsward-conn" }
+opsward-risk = { path = "crates/opsward-risk" }
+opsward-policy = { path = "crates/opsward-policy" }
+opsward-audit = { path = "crates/opsward-audit" }
+opsward-redact = { path = "crates/opsward-redact" }
+opsward-caps = { path = "crates/opsward-caps" }
+opsward-dispatch = { path = "crates/opsward-dispatch" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

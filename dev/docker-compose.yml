@@ -1,0 +1,71 @@
+# OpsWard 本地开发测试环境（仅供本机开发与测试）。
+# 红线：所有端口只绑定 127.0.0.1；凭据一律为占位值，与仓库根 .env.example 对应；
+# 严禁把这里的地址或凭据替换为任何真实 / 生产 / 他人环境。
+#
+# 启动：docker compose -f dev/docker-compose.yml up -d
+# 停止：docker compose -f dev/docker-compose.yml down        （加 -v 同时清空数据卷）
+
+name: opsward-dev
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_DATABASE: opsward_test
+      MYSQL_USER: test
+      MYSQL_PASSWORD: change-me
+      MYSQL_ROOT_PASSWORD: change-me-root
+    ports:
+      - "127.0.0.1:3306:3306"
+    volumes:
+      - mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u test -pchange-me --silent"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: opsward_test
+      POSTGRES_USER: test
+      POSTGRES_PASSWORD: change-me
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U test -d opsward_test"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  redis:
+    image: redis:7
+    # 与 .env.example 的 OPSWARD_TEST_REDIS_URL 一致：本地无密码，仅监听容器内网并只映射到 127.0.0.1。
+    command: ["redis-server", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  sshd:
+    image: lscr.io/linuxserver/openssh-server:latest
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: Etc/UTC
+      USER_NAME: test
+      USER_PASSWORD: change-me
+      PASSWORD_ACCESS: "true"
+      SUDO_ACCESS: "false"
+    ports:
+      - "127.0.0.1:2222:2222"
+
+volumes:
+  mysql-data:
+  pg-data:
