@@ -1,0 +1,48 @@
+# 机密与本地配置
+.env
+.env.*
+!.env.example
+*.local.*
+
+# 构建产物
+/target/
+**/target/
+node_modules/
+dist/
+build/
+app/src-tauri/gen/
+
+# 日志与临时文件
+*.log
+tmp/
+.DS_Store
+
+# OS & IDE
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Temporary workspace & worktrees
+.worktrees/
+*.tmp
+
+# Build artifacts
+coverage/
+
+# Secrets, keys & local env (never commit)
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials.json
+service-account*.json
+secrets.json
+secrets.yaml
+secrets.yml
+cookies.txt
+*.cookies
+*.token
+.secrets/
