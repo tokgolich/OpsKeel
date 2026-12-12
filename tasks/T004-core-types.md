@@ -2,7 +2,7 @@
 id: T004
 title: opsward-core 核心类型（契约第 3 节）
 owner: claude-subagent
-status: claimed
+status: in-progress
 write_scope:
   - crates/opsward-core/
   - Cargo.lock
@@ -37,6 +37,7 @@ reviewer: 用户
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
+- 2026-12-12（claude-subagent，会话 2）：前任实例因网络中断（ECONNRESET）停止于建好 worktree 之后，本实例接续；worktree 经 Lead 授权由 Worker 自建。接续时 `git status` 核对：仅本卡 `status: claimed → in-progress` 一处未提交改动（前任留下，予以保留），`crates/opsward-core` 仍为 T003 骨架，与 Lead 核实的现场一致。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
