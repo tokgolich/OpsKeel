@@ -4,7 +4,7 @@
 
 - **最后更新**：2026-12-12（claude-code，代 Lead 操作）
 - **当前 Lead**：用户
-- **当前阶段**：工程骨架已合并到 main（cargo workspace + Tauri 2 客户端 + CLI，测试与 lint 全通过）。T001、T002 已完成；T003 全部通过（Docker 环境在用户局域网 Linux 主机上验证）。无阻塞项。下一步：拆分 MVP 第一批实现任务（核心类型与策略引擎）。
+- **当前阶段**：工程骨架与核心类型已合并到 main（cargo workspace + Tauri 2 客户端 + CLI，测试与 lint 全通过）。T001、T002 已完成；T003 全部通过（Docker 环境在用户局域网 Linux 主机上验证）；T004 核心类型已合并。T005 风险分级、T006 审计存储并行进行中。无阻塞项。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
 1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。
@@ -46,6 +46,8 @@
 > `Cargo.lock` 为自动生成文件，T004～T006 共享；合并冲突时由 Lead 取 main 版本后重新生成，不视为写入边界重叠。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
+- 2026-12-12｜claude-code｜T004 代改三项契约决策、合并；派发 T005、T006 → `handoff/2026-12-12-claude-code.md`
+- 2026-12-12｜claude-subagent｜完成 T004 核心类型（接续中断任务）→ `handoff/2026-12-12-claude-subagent.md`
 - 2026-12-12｜claude-code｜Lead 修正 T003、合并到 main、清理 worktree、完成 DoD → `handoff/2026-12-12-claude-code.md`
 - 2026-12-12｜claude-subagent｜完成 T003 工程骨架 → `handoff/2026-12-12-claude-subagent.md`
 - 2026-12-12｜claude-code｜完成 T001 契约草案与 T002 调研，交 review；调研证伪“定位空白” → `handoff/2026-12-12-claude-code.md`
