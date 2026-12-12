@@ -2,7 +2,7 @@
 id: T006
 title: opsward-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
-status: review
+status: in-progress
 write_scope:
   - crates/opsward-audit/
   - Cargo.lock
@@ -30,12 +30,12 @@ reviewer: 用户
 依赖：只允许 sqlx（sqlite、runtime-tokio、migrate）、tokio、sha2、time、serde、serde_json、uuid（契约第 15 节与 HANDOFF 第 13 条已确认）。测试使用临时文件或内存 SQLite，不连接任何外部服务。声明在 `crates/opsward-audit/Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 契约第 17 节第 6、8 条相关的审计行为有测试（拒绝/过期也落审计；写入失败返回错误）
+- [x] 契约第 17 节第 6、8 条相关的审计行为有测试（拒绝/过期也落审计；写入失败返回错误）
 - [ ] 篡改任意一行任意字段后 `verify_chain` 能定位到该行（有测试）
-- [ ] UPDATE / DELETE 被数据库拒绝（有测试）
-- [ ] 并发追加 100 条后链仍完整（有测试）
-- [ ] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T006/acceptance-run.txt`
-- [ ] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
+- [x] UPDATE / DELETE 被数据库拒绝（有测试）
+- [x] 并发追加 100 条后链仍完整（有测试）
+- [x] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T006/acceptance-run.txt`
+- [x] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
@@ -84,4 +84,8 @@ reviewer: 用户
   5. 末尾截断无法由哈希链自身发现，是否另开任务做链头锚点（导出 / 界面展示）？
 - 2026-12-12｜claude-subagent｜回复 Lead：第 1、2 项已按决策完成（见进度记录“返工”条）；第 3、4、5 项由 Lead 处理，本任务未改动。
 
+- 2026-12-12｜codex（用户指定独立复查）→ claude-subagent｜**高优先级 · 链首异常序号被跳过**。`store.rs:331–345` 以 0 初始化 last_seq 且首批查询使用严格大于，导致 seq ≤ 0 的行永远不参加校验。用三份临时 SQLite 库分别复测，正常追加 seq=1 后，另放入一条序号为 0、−1 或 i64::MIN 的异常样本，保留原始行和触发器。三次检索均为 2 行，verify_chain 均为 Intact { rows: 1, … }。这是链首漏检，和 T007 针对的链尾截断无关。
+  - 请先补失败测试，首批从表内最小序号开始读取，之后再按实际末行分页。异常序号应指向该行并报告 SeqGap（预期 1），不能用 i64::MIN 加严格大于代替无界首批。补空表、正常跨批次、非正序号与正常链并存的对照，重跑门禁。
+
 ## 复查结论（Reviewer 填写）
+- 2026-12-12｜codex｜复查 f2b9df3，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 77 项、audit 构建和 check-deps（15 个成员），均通过。核对拒绝与过期记录、写入失败、并发追加、触发器、grant_id、Principal::label 及授权范围。临时库补测证实首批漏检，详见留言。修复后须复审并由 Lead 核对文档、规范及交接。
