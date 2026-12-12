@@ -6,6 +6,7 @@
 - **依据**：`docs/design.md` 第 3、5 节；`docs/20261212-oss-landscape.md`（竞品与依赖数据）。
 - **修订记录**：
   - 2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
+  - 2026-12-12 用户确认（T006 实现时提出）：主体标签规则由 core `Principal::label()` 统一生成；审计新增 `grant_id` 列；未注册能力记为 `meta.unknown`；`prev_hash` 唯一索引；链尾截断需外部锚点（T007）。
   - 2026-12-12 用户确认（T004 实现时提出）：`RiskReason` 改为理由码 + 说明；CLI 一律按自动主体；新增 `InvokeRequest`，`InvokeCtx` 字段私有、环境只能由 Dispatcher 填入。以 `crates/opsward-core` 的实现为准。
 - **约定**：下文 Rust 代码是**类型草案**，表达字段与职责，不是最终实现；名称可在实现时微调，但语义变更须走契约修订。
 
@@ -156,7 +157,7 @@ pub enum Decision {
 
 ```text
 invoke(capability_id, params, ctx)
-  1. 查注册中心 → 不存在：Deny
+  1. 查注册中心 → 不存在：Deny（审计中 capability 记为 `meta.unknown`，调用方给出的原始名称经脱敏后写入 payload_redacted）
   2. JSON Schema 校验参数（jsonschema）→ 不合法：Deny
   3. 解析目标连接 → 填入 environment（调用方传入的环境字段一律忽略）
   4. capability.assess() → RiskAssessment
@@ -308,8 +309,9 @@ CREATE TABLE audit_events (
   invocation_id   TEXT NOT NULL,
   ts              TEXT NOT NULL,            -- RFC 3339，UTC
   principal_kind  TEXT NOT NULL,            -- human / builtin_agent / acp_agent / mcp_client / cli
-  principal_label TEXT NOT NULL,            -- 例如 "claude-code"、"mcp:cursor"
+  principal_label TEXT NOT NULL,            -- 由 Principal::label() 生成：human:<设备> / builtin:<模型> / <ACP Agent 名> / mcp:<客户端> / cli:tty|cli:notty
   session_id      TEXT,
+  grant_id        TEXT,                     -- 仅 MCP 客户端调用有值：放行所依据的授权记录 id
   capability      TEXT NOT NULL,
   connection_id   TEXT,
   environment     TEXT NOT NULL,
@@ -328,10 +330,13 @@ CREATE TABLE audit_events (
 );
 CREATE INDEX idx_audit_ts ON audit_events(ts);
 CREATE INDEX idx_audit_session ON audit_events(session_id);
+CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据库层面防止链分叉
+-- 另有触发器拒绝 UPDATE / DELETE（只追加）
 ```
 
 - 不记录明文凭据；不记录完整结果集，只记录行数与耗时。
 - 提供“校验审计链”命令，任何一行被改动都能发现。
+- 哈希链本身无法发现**链尾若干行被整段删除**：需要外部锚点（定期导出链头哈希与行数、界面展示链头），见 T007。
 
 ## 10. 脱敏
 
