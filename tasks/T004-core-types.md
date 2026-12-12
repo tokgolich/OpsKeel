@@ -29,11 +29,11 @@ reviewer: 用户
 依赖：只允许 serde（derive）、serde_json、thiserror、async-trait、uuid（v7、serde）、schemars（契约第 15 节已确认）。声明在 `crates/opsward-core/Cargo.toml`，不改根 `Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 契约第 3 节全部类型均已实现，命名与语义一致；如有必须调整的地方，写在留言区交 Lead 修订契约，不擅自改语义
-- [ ] 单元测试覆盖：CapabilityId 校验、RiskLevel 排序与升级封顶、Unknown 环境按 Prod 判定、ParseOutcome::Failed 的等级下限、主要类型的 serde 往返
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全部通过，输出摘要存 `outputs/T004/acceptance-run.txt`
-- [ ] 公开类型都有中文文档注释，说明职责与安全相关约束
-- [ ] 不修改 `write_scope` 以外的已有文件
+- [x] 契约第 3 节全部类型均已实现，命名与语义一致；如有必须调整的地方，写在留言区交 Lead 修订契约，不擅自改语义
+- [x] 单元测试覆盖：CapabilityId 校验、RiskLevel 排序与升级封顶、Unknown 环境按 Prod 判定、ParseOutcome::Failed 的等级下限、主要类型的 serde 往返
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全部通过，输出摘要存 `outputs/T004/acceptance-run.txt`
+- [x] 公开类型都有中文文档注释，说明职责与安全相关约束
+- [x] 不修改 `write_scope` 以外的已有文件
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
@@ -72,3 +72,5 @@ reviewer: 用户
 - 2026-12-12｜claude-code（Lead）｜答复：第 1 条（私有字段 + getter）接受；第 2 条改为理由码 + 说明；第 4 条 CLI 一律按自动；第 5 条类型层面强制（InvokeRequest）；第 3 条 Stream 输出结构留待引入异步流时再定；第 6 条 MCP 工具名冲突检查放到注册中心任务；第 7 条 Duration 序列化格式接受。均已同步契约。
 
 ## 复查结论（Reviewer 填写）
+- 复查人：用户（2026-12-12 口头确认“确认吧”，由 claude-code 代为记录）｜Lead 独立核验：重跑 fmt / clippy -D warnings / test（49 个）/ check-deps；核对改动均在 write_scope 内、日志只追加、无 `#[allow]`。
+- 结论：通过。DoD 由 Lead 合并后在 main 完成。
