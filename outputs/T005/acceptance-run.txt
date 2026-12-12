@@ -1,0 +1,47 @@
+# T005 验收实跑记录
+
+- 时间：2026-12-12 18:18 +0800
+- 执行者：claude-subagent（worktree .worktrees/T005，分支 agent/claude-subagent/T005，代码对应提交 725e331）
+- 工具链：rustc 1.100.1 / cargo 1.100.1
+- 说明：纯函数分析，未连接任何数据库或服务器。
+
+## 1. cargo fmt --all --check
+退出码 0，无输出（格式全部符合）。
+
+## 2. cargo clippy --workspace --all-targets -- -D warnings
+退出码 0，0 条 warning / error。末尾输出：
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s
+
+## 3. cargo test --workspace
+退出码 0；合计 68 个测试通过、0 失败（opsward-risk 单元测试 18 个 + golden 集成测试 2 个）。各测试二进制结果：
+    unittests src/lib.rs → opsward_acp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_agent: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_app_lib: 1 passed, 0 failed
+    unittests src/main.rs → opsward_app: 0 passed, 0 failed
+    unittests src/lib.rs → opsward_audit: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_caps: 1 passed, 0 failed
+    unittests src/main.rs → opsward: 1 passed, 0 failed
+    tests/version.rs → version: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_conn: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_core: 30 passed, 0 failed
+    unittests src/lib.rs → opsward_dispatch: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_mcp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_policy: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_redact: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_risk: 18 passed, 0 failed
+    tests/golden.rs → golden: 2 passed, 0 failed
+    unittests src/lib.rs → opsward_vault: 1 passed, 0 failed
+    unittests src/main.rs → xtask: 5 passed, 0 failed
+    （另有 13 个 doc-tests 二进制，均为 0 个测试）
+
+回归用例集 samples/risk/golden.json（tests/golden.rs 逐条校验“实际等级 ≥ min_level、≤ max_level（如有）、包含期望理由码、解析结果一致（如有）”；SQL 用例未指定方言时在 MySQL / PostgreSQL / SQLite 三种方言下各跑一次）：
+    golden 分组 bypass：85/85 通过
+    golden 分组 contract：29/29 通过
+    golden 分组 contract_alt：15/15 通过
+    golden 分组 safety：10/10 通过
+    合计 139/139 条通过（契约第 6 节 29 条全部通过；绕过尝试 85 条全部不低于期望等级）。
+负向自检：临时把 c-sql-01 的 min_level 改为 L4，测试按预期失败并列出 3 处（三种方言）不符，恢复后通过。
+
+## 4. cargo run -p xtask -- check-deps
+退出码 0：
+check-deps 通过：15 个 workspace 成员的依赖方向符合契约
