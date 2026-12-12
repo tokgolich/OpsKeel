@@ -2,7 +2,7 @@
 id: T006
 title: opsward-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
-status: claimed
+status: in-progress
 write_scope:
   - crates/opsward-audit/
   - Cargo.lock
