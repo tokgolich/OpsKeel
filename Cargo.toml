@@ -1,18 +1,18 @@
 [workspace]
 resolver = "3"
 members = [
-    "crates/opsward-core",
-    "crates/opsward-vault",
-    "crates/opsward-conn",
-    "crates/opsward-risk",
-    "crates/opsward-policy",
-    "crates/opsward-audit",
-    "crates/opsward-redact",
-    "crates/opsward-caps",
-    "crates/opsward-dispatch",
-    "crates/opsward-agent",
-    "crates/opsward-mcp",
-    "crates/opsward-acp",
+    "crates/opskeel-core",
+    "crates/opskeel-vault",
+    "crates/opskeel-conn",
+    "crates/opskeel-risk",
+    "crates/opskeel-policy",
+    "crates/opskeel-audit",
+    "crates/opskeel-redact",
+    "crates/opskeel-caps",
+    "crates/opskeel-dispatch",
+    "crates/opskeel-agent",
+    "crates/opskeel-mcp",
+    "crates/opskeel-acp",
     "crates/xtask",
     "cli",
     "app/src-tauri",
@@ -28,15 +28,15 @@ publish = false
 # 依赖方向见 docs/20261212-capability-policy-contract.md 第 2 节，
 # 由 crates/xtask 的 check-deps 与其单元测试守护。
 [workspace.dependencies]
-opsward-core = { path = "crates/opsward-core" }
-opsward-vault = { path = "crates/opsward-vault" }
-opsward-conn = { path = "crates/opsward-conn" }
-opsward-risk = { path = "crates/opsward-risk" }
-opsward-policy = { path = "crates/opsward-policy" }
-opsward-audit = { path = "crates/opsward-audit" }
-opsward-redact = { path = "crates/opsward-redact" }
-opsward-caps = { path = "crates/opsward-caps" }
-opsward-dispatch = { path = "crates/opsward-dispatch" }
+opskeel-core = { path = "crates/opskeel-core" }
+opskeel-vault = { path = "crates/opskeel-vault" }
+opskeel-conn = { path = "crates/opskeel-conn" }
+opskeel-risk = { path = "crates/opskeel-risk" }
+opskeel-policy = { path = "crates/opskeel-policy" }
+opskeel-audit = { path = "crates/opskeel-audit" }
+opskeel-redact = { path = "crates/opskeel-redact" }
+opskeel-caps = { path = "crates/opskeel-caps" }
+opskeel-dispatch = { path = "crates/opskeel-dispatch" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

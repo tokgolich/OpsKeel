@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpsWard",
+  "productName": "OpsKeel",
   "version": "0.1.0",
-  "identifier": "dev.opsward.app",
+  "identifier": "dev.opskeel.app",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "OpsWard",
+        "title": "OpsKeel",
         "width": 1200,
         "height": 800,
         "minWidth": 800,

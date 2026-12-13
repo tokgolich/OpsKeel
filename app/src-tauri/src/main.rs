@@ -2,5 +2,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
-    opsward_app_lib::run();
+    opskeel_app_lib::run();
 }

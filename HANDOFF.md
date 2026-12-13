@@ -10,10 +10,10 @@
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
 1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。
-2. **项目名**：OpsWard（中文名：维卫）；域名与商标 [待验证]。
-3. **开发位置**：用户决定直接在 `projects-oss/opsward/` 开发（2026-12-12），不走 `projects-private` 先行流程。
+2. **项目名**：OpsKeel（中文名：维卫）；域名与商标 [待验证]。
+3. **开发位置**：用户决定直接在 `projects-oss/opskeel/` 开发（2026-12-12），不走 `projects-private` 先行流程。
 4. **技术栈 / 核心选型**：Tauri 2 + Rust 核心；前端 React + TypeScript + Vite（Zustand、TanStack Query、shadcn/ui + Tailwind），用户 2026-12-12 确认。具体组件库（编辑器、表格、终端、AI 对话）在 T001 中按 Star 数与活跃度实测后确定。
-4.1 **开源协议**：Apache-2.0，用户 2026-12-12 确认；理由：专利授权、第 6 条不授予商标权以保护“OpsWard / 维卫”品牌、对企业友好，适配开源核心 + 商业版模式。`LICENSE`、`NOTICE` 已就位。
+4.1 **开源协议**：Apache-2.0，用户 2026-12-12 确认；理由：专利授权、第 6 条不授予商标权以保护“OpsKeel / 维卫”品牌、对企业友好，适配开源核心 + 商业版模式。`LICENSE`、`NOTICE` 已就位。
 5. **启用扩展包与关键红线**：Core + Profile A + Profile D；最高红线为“开发测试只连本地容器/沙箱，严禁连真实生产环境”与“凭据不入仓、不进模型”。
 6. **已锁定的共享契约**：架构原则“一份能力，四个入口 + 统一策略引擎与审计”（`docs/design.md` 第 3 节）；**能力注册中心与策略引擎契约** `docs/20261212-capability-policy-contract.md`（2026-12-12 用户确认锁定）。
 7. **安全默认值**（用户 2026-12-12 确认）：AI 等自动主体在生产默认只读，可按连接放宽到 L2 需审批，L3/L4 永不放开；生产 L4 对人工也拒绝；桌面端未运行时 MCP 写请求直接拒绝；审计用哈希链。
@@ -25,7 +25,7 @@
 15. **审计细则**（用户 2026-12-12 确认，T006 提出）：主体标签由 `Principal::label()` 统一生成；审计记录 MCP 授权 id（`grant_id`）；未注册能力记为 `meta.unknown`；`prev_hash` 唯一索引写入契约；链尾截断用外部锚点解决（T007）。
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
-16. **桌面 UI 设计基线**（用户 2026-12-12 确认，T008）：以[交互原型](outputs/T008/OpsWard.html)和[对照图集](outputs/T008/Gallery.html)为准。默认浅色，支持深色和跟随系统。主要布局、导航或交互流程调整须先经用户确认。
+16. **桌面 UI 设计基线**（用户 2026-12-12 确认，T008）：以[交互原型](outputs/T008/OpsKeel.html)和[对照图集](outputs/T008/Gallery.html)为准。默认浅色，支持深色和跟随系统。主要布局、导航或交互流程调整须先经用户确认。
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
@@ -34,7 +34,7 @@
 - `tasks/`：T001～T009 任务卡
 - `handoff/`：分 Agent 交接日志
 - `samples/`：空，预留回归评测集
-- `crates/`（12 个 opsward-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opsward）、`dev/`（docker compose，已验证）、`outputs/T003/`（验收记录与截图）、`outputs/T004/`（核心类型验收记录）、`outputs/T008/`（交互原型、总览、图集及 30 组浅深色参考图）
+- `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`（验收记录与截图）、`outputs/T004/`（核心类型验收记录）、`outputs/T008/`（交互原型、总览、图集及 30 组浅深色参考图）
 - `LICENSE`（Apache-2.0 官方原文）、`NOTICE`（版权与商标声明）
 
 ## 3. 任务总览（详情见 `tasks/`）
@@ -43,10 +43,10 @@
 | T001-contract-design | done | claude-code | `docs/20261212-capability-policy-contract.md` |
 | T002-oss-landscape | done | claude-code | `docs/20261212-oss-landscape.md` |
 | T003-project-scaffold | done | claude-subagent | `Cargo.toml`、`Cargo.lock`、`crates/`、`app/`、`cli/`、`dev/`、`rust-toolchain.toml` |
-| T004-core-types | done | claude-subagent | `crates/opsward-core/`、`Cargo.lock`、`outputs/T004/` |
-| T005-risk-classify | in-progress | claude-subagent | `crates/opsward-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
-| T006-audit-store | in-progress | claude-subagent | `crates/opsward-audit/`、`Cargo.lock`、`outputs/T006/` |
-| T007-audit-anchor | todo（依赖 T006） | — | `crates/opsward-audit/src/anchor.rs`、`crates/opsward-audit/tests/anchor.rs`、`outputs/T007/` |
+| T004-core-types | done | claude-subagent | `crates/opskeel-core/`、`Cargo.lock`、`outputs/T004/` |
+| T005-risk-classify | in-progress | claude-subagent | `crates/opskeel-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
+| T006-audit-store | in-progress | claude-subagent | `crates/opskeel-audit/`、`Cargo.lock`、`outputs/T006/` |
+| T007-audit-anchor | todo（依赖 T006） | — | `crates/opskeel-audit/src/anchor.rs`、`crates/opskeel-audit/tests/anchor.rs`、`outputs/T007/` |
 | T008-ui-baseline | done | codex | `outputs/T008/`、`docs/ui-design.md` |
 | T009-product-roadmap | done | codex | `docs/product-roadmap.md`、`docs/design.md` 第 6 节入口 |
 

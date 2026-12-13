@@ -4,8 +4,8 @@ title: 审计链头外部锚点（防链尾截断）
 owner:
 status: todo
 write_scope:
-  - crates/opsward-audit/src/anchor.rs
-  - crates/opsward-audit/tests/anchor.rs
+  - crates/opskeel-audit/src/anchor.rs
+  - crates/opskeel-audit/tests/anchor.rs
   - outputs/T007/
 workspace: agent/<agent>/T007
 depends_on: [T006]

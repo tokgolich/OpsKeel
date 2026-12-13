@@ -1,0 +1,18 @@
+[package]
+name = "opskeel-dispatch"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+opskeel-core.workspace = true
+opskeel-vault.workspace = true
+opskeel-risk.workspace = true
+opskeel-policy.workspace = true
+opskeel-audit.workspace = true
+opskeel-redact.workspace = true
+opskeel-caps.workspace = true
+
+[lints]
+workspace = true

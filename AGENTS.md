@@ -1,4 +1,4 @@
-# OpsWard 总控规范（AGENTS.md）
+# OpsKeel 总控规范（AGENTS.md）
 
 > 框架版本：2026-12-07｜已启用扩展包：Core + Profile A（软件研发）+ Profile D（AI 与自动化）｜协作协议见 `docs/AGENT-PROTOCOL.md`｜完整扩展规范见全局技能 `agent-workspace-init`（后续新任务跨领域时自动按需激活对应 Profile）。
 
@@ -24,7 +24,7 @@
 
 ## 1. 项目定位与核心原则
 
-**OpsWard（维卫）**：AI 原生的开发运维工作台，面向程序员、运维、测试等 IT 从业者。开源项目，位于 `projects-oss/`，计划公开发布。
+**OpsKeel（维卫）**：AI 原生的开发运维工作台，面向程序员、运维、测试等 IT 从业者。开源项目，位于 `projects-oss/`，计划公开发布。
 
 核心原则（详见 `docs/design.md`）：
 1. **一份能力，四个入口**：每项能力只在 Rust 核心实现一次，同时提供给 GUI、内置 Agent、MCP Server、CLI。
@@ -36,7 +36,7 @@
 ## 2. 目录结构与卫生规范
 
 ```text
-opsward/
+opskeel/
 ├── AGENTS.md                 # 总控规范（本文件）；CLAUDE.md / GEMINI.md 为软链接
 ├── HANDOFF.md                # 状态看板（仅 Lead 改写）
 ├── README.md                 # 项目介绍 + 跨 Agent 速查
@@ -48,9 +48,9 @@ opsward/
 ├── tmp/                      # 临时文件（被忽略，不入库，用后清理）
 ├── .worktrees/               # 并行任务 worktree（被忽略，合并后即删）
 ├── outputs/                  # 任务正式产出（验收记录、截图），按任务号分子目录，入库
-├── crates/                   # Rust 核心：12 个 opsward-* crate（划分见契约第 2 节）+ xtask（工程自检，不发布）
+├── crates/                   # Rust 核心：12 个 opskeel-* crate（划分见契约第 2 节）+ xtask（工程自检，不发布）
 ├── app/                      # Tauri 2 桌面客户端：React 前端 + src-tauri/ Rust 端
-├── cli/                      # 命令行工具（二进制名 opsward）
+├── cli/                      # 命令行工具（二进制名 opskeel）
 └── dev/                      # 本地测试环境（docker compose：MySQL / PG / Redis / sshd，仅绑定 127.0.0.1）
 ```
 - 新目录须由任务卡登记后创建，禁止在根目录擅自新建 `test/`、`output/` 等未登记目录。
