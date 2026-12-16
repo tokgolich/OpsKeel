@@ -1,7 +1,31 @@
-//! 审计：SQLite 存储、哈希链与检索。
+//! 审计：SQLite 存储、哈希链与检索（契约 `docs/20261212-capability-policy-contract.md` 第 9 节）。
 //!
-//! 当前为 T003 工程骨架占位，业务类型与实现由后续任务按
-//! `docs/20261212-capability-policy-contract.md` 补齐。
+//! - [`AuditStore::append`]：只追加；`hash = sha256(prev_hash || 规范化内容)`，首行 `prev_hash`
+//!   为 [`GENESIS_HASH`]；规范化方式见 [`chain`] 模块文档。
+//! - [`AuditStore::verify_chain`]：逐行重算，返回第一处断裂的 `seq`。
+//! - [`AuditStore::search`]：按时间范围、会话、主体类别、能力、判定过滤，游标分页。
+//! - 不提供更新与删除接口；数据库触发器拒绝 `UPDATE` / `DELETE`。
+//!
+//! # 安全约束
+//! **调用方须先脱敏；本层不记录明文凭据与完整结果集**（只记影响行数与耗时），本层也不做脱敏。
+//! 审计写入失败一律返回 [`AuditError`]，不吞错误；按契约第 4 节，Dispatcher 收到错误后
+//! 不得返回执行结果。时间戳一律为 UTC RFC 3339。
+
+pub mod chain;
+mod error;
+mod event;
+mod store;
+
+pub use chain::{CANONICAL_VERSION, CONTENT_COLUMNS, GENESIS_HASH};
+pub use error::AuditError;
+pub use event::{AuditDecision, AuditEvent, AuditRecord, Outcome, format_ts};
+pub use store::{
+    AuditFilter, AuditPage, AuditStore, AuditStoreOptions, BreakKind, ChainBreak,
+    ChainVerification, MAX_PAGE_SIZE,
+};
+
+/// 再导出：事件时间类型。
+pub use time::OffsetDateTime;
 
 /// 本 crate 的包名，用于骨架冒烟测试与诊断输出。
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

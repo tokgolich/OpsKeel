@@ -19,3 +19,21 @@
 - **未验证 / 风险**：类型形状尚未被下游（T005 风险分级、T006 审计）实际使用，可能需要小调整；`ResultKind::Stream` 暂无对应输出结构。
 - **下一步**：等待用户复查；复查通过后由 Lead 合并。
 - **需 Lead 决策**：见任务卡留言区 1～8：`RiskAssessment` 字段私有化、`RiskReason` 是否需要机器码、`Preview`/`Output` 结构、交互式 CLI 的人工/自动归属、`InvokeCtx` 序列化方式、`CapabilityId` 规则与 MCP 名称冲突、`params_schema` 类型、T003 占位常量保留。
+
+## T006 审计存储与哈希链（分支 `agent/claude-subagent/T006`，worktree `.worktrees/T006`）
+
+- **任务**：T006-audit-store。按契约第 9 节实现 `opsward-audit`，包括只追加的 SQLite 审计表、哈希链、`verify_chain` 与 `search`。当前状态：review。会话中途因额度中断，恢复后保留未提交的半成品继续写完（阶段性提交 b2da039）。
+- **改动文件**：`crates/opsward-audit/{Cargo.toml, migrations/20261212000001_audit_events.sql, src/{lib,chain,event,store,error}.rs, tests/audit_store.rs}`、`Cargo.lock`、`outputs/T006/acceptance-run.txt`、`tasks/T006-audit-store.md`，以及本日志。
+- **已验证**：以下命令均实跑，退出码都是 0：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（75 个测试通过，其中 opsward-audit 27 个）、`cargo run -p xtask -- check-deps`。测试只用临时文件和内存 SQLite。
+- **设计要点**：规范化采用“类型标签 + 长度前缀 + 固定列序（含列名、seq、版本标签）”，从库中实际存储的值计算哈希；并发写入用 `BEGIN IMMEDIATE`，跨进程同样有效，进程内另加互斥锁，`prev_hash` 上建唯一索引兜底；迁移用 `include_str!` 嵌入，没有启用 sqlx macros。
+- **未验证 / 风险**：哈希链本身发现不了末尾若干行被截掉，需要外部锚点；Windows / Linux 未实测；Cargo.lock 含未启用的 sqlx-mysql / postgres / macros 条目。
+- **下一步**：等用户复查，通过后由 Lead 合并。
+- **需 Lead 决策**：见任务卡留言区 1～5，涉及 principal_label 规则、MCP grant 是否落审计、非法能力 id 怎么记、prev_hash 唯一索引是否回写契约、链头锚点。
+
+## T006 返工（Lead 转达用户决策：留言区第 1、2 项）
+
+- **任务**：T006 返工。把 `Principal::label()` 移到 core，并让 MCP 授权 id（`grant_id`）落审计。当前状态：review。
+- **改动文件**：`crates/opsward-core/src/ctx.rs`（经 Lead 授权扩展 write_scope，只改这一个 core 文件）、`crates/opsward-audit/{migrations/20261212000001_audit_events.sql, src/{chain,event,lib,store}.rs, tests/audit_store.rs}`、`outputs/T006/acceptance-run.txt`、`tasks/T006-audit-store.md`，以及本日志。
+- **已验证**：fmt、clippy -D warnings、`cargo test --workspace`（77 个测试通过）、check-deps，退出码都是 0。
+- **说明**：初始迁移尚未发布，直接修改，没有新增迁移；`CONTENT_COLUMNS` 变为 19 列，规范化版本标签仍为 v1。
+- **下一步**：等用户复查。第 3～5 项由 Lead 处理：约定 meta.unknown、回写 prev_hash 唯一索引、新开 T007 链头锚点任务。

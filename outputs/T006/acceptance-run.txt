@@ -1,0 +1,90 @@
+# T006 验收实跑摘要（opsward-audit 审计存储与哈希链）
+
+- 日期：2026-12-12
+- 执行者：claude-subagent
+- 分支 / worktree：agent/claude-subagent/T006 / .worktrees/T006
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25)
+- 测试环境：只用临时文件（std::env::temp_dir 下随机目录，测试结束删除）与内存 SQLite；未连接任何外部数据库或服务器。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 75 个测试通过，0 失败，0 忽略 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+其中 opsward-audit 共 27 个测试：单元测试 10 个（chain 5、event 4、smoke 1），集成测试 17 个（tests/audit_store.rs）。
+
+## 验收项与测试对照
+
+1. 契约第 17 节第 6、8 条相关审计行为
+   - 17-6 审批超时落审计、decision = expired（同时覆盖 17-1 拒绝落审计）：denied_and_expired_invocations_are_audited
+   - 17-8 审计写入失败返回错误（不吞、不写半行、恢复后链接续）：
+     append_returns_error_when_database_is_locked、append_returns_error_when_store_is_closed、
+     append_rejects_out_of_range_values、event::tests::out_of_range_counts_are_rejected_not_truncated
+2. 篡改任意一行任意字段后 verify_chain 定位到该行
+   - tampering_any_content_column_is_located（18 个内容列 × 改文本 / 改整数两种，均断言 Broken{seq: 3, HashMismatch}）
+   - nulling_a_nullable_column_is_located（6 个可空列置 NULL）
+   - tampering_hash_columns_is_located（hash → HashMismatch@3；prev_hash → PrevHashMismatch@3）
+   - deleted_row_is_located（删第 3 行 → SeqGap{expected: 3}@4）
+   - malformed_storage_type_is_located（改成 BLOB → Malformed@3，search 返回 Corrupt 而非跳过）
+   - 规范化单元测试：chain::tests::hash_depends_on_prev_seq_and_every_cell、encoding_has_no_boundary_or_type_ambiguity
+   篡改测试先 DROP 只追加触发器，模拟攻击者直接改库文件。
+3. UPDATE / DELETE 被数据库拒绝：update_and_delete_are_rejected_by_database（带条件与不带条件的 UPDATE、DELETE 各测）
+4. 并发追加 100 条后链完整：
+   - concurrent_appends_keep_chain_intact（同一 store，8 线程运行时 100 个任务，seq 恰为 1..=100，verify Intact rows=100）
+   - concurrent_appends_from_two_store_instances_keep_chain_intact（两个独立 store 实例写同一文件，模拟两个进程，只靠 BEGIN IMMEDIATE）
+5. fmt / clippy / test / check-deps：见上表，全部通过。
+6. 不修改 write_scope 以外已有文件：git diff main...HEAD --stat（按合并基点）只涉及 crates/opsward-audit/、Cargo.lock、outputs/T006/、任务卡与本人日志。
+7. 收尾 DoD：本任务未改活文档、规范入口与 HANDOFF.md（均仅 Lead 可改），需 Lead 同步的事项见任务卡进度记录。
+
+## 其他任务卡范围项的测试
+- 哈希链从创世值开始、逐行相连：append_builds_chain_from_genesis
+- 时间戳 UTC RFC 3339（东八区输入落为 Z）：appended_event_roundtrips_and_ts_is_utc、event::tests::ts_is_fixed_width_utc
+- search 时间范围 / 会话 / 主体类别 / 能力 / 决策过滤与分页：search_filters_and_paginates
+- 审计层不额外泄露随机密码（全库文件含 WAL/SHM 字节搜索）：audit_layer_does_not_leak_secret_it_was_not_given
+- 迁移幂等、重开后链接续：reopen_runs_migrations_idempotently_and_continues_chain
+
+## 返工（2026-12-12，Lead 转达用户决策：Principal::label 移入 core、新增 grant_id 列）
+
+改动：
+- opsward-core：`crates/opsward-core/src/ctx.rs` 新增 `Principal::label()` 及单元测试 `principal_label_follows_audit_rules`（经 Lead 授权扩展 write_scope，只改此文件）。
+- opsward-audit：删除自有 `principal_label()`，改为调用 `Principal::label()`；新增可空列 `grant_id`（紧随 session_id，仅 McpClient 有值），纳入哈希规范化内容列（CONTENT_COLUMNS 18 → 19，版本标签仍为 v1）；初始迁移未发布，直接修改，没有新增迁移。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 77 个通过，0 失败；opsward-audit 28 个（单元 10、集成 18），opsward-core 31 个 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+新增 / 调整测试对照：
+- grant_id 落库、可检索、往返一致，非 MCP 主体为 NULL：mcp_grant_id_is_recorded_and_roundtrips、search_filters_and_paginates（增加 grant_id 断言）、event::tests::grant_id_only_for_mcp_client
+- 篡改 grant_id 可被 verify_chain 定位：tampering_any_content_column_is_located（遍历 CONTENT_COLUMNS，已含 grant_id；被篡改的第 3 行为 MCP 主体）、nulling_a_nullable_column_is_located（增加 grant_id）
+- label 规则：opsward-core ctx::tests::principal_label_follows_audit_rules（原 audit 内的 event::tests::principal_labels_follow_contract_examples 随实现迁移到 core）
+
+
+## 返工 2（2026-12-16，antigravity 接手：同步 main 改名适配 + 修复 Codex 退回的链首异常序号漏检）
+
+改动：
+- 同步 `main`（含 OpsWard → OpsKeel 改名、2026-12-13 规范升级与 T010），归位 `crates/opskeel-audit/` 与 `crates/opskeel-core/src/ctx.rs`，按用户确认将规范化哈希版本标签更新为 `opskeel-audit/v1`，重生成 `Cargo.lock`。
+- 修复 `store.rs` `verify_chain()` 分页漏检：首批改为无下界 `SELECT ... FROM audit_events ORDER BY seq ASC LIMIT ?`，后续批次按上一批实际末行 `seq` 用 `WHERE seq > ?` 翻页（避免 `seq <= 0` 含 `i64::MIN` 被跳过）。
+- 先在旧代码上运行 `non_positive_seq_at_chain_head_is_detected` 实证复现失败（`bad_seq=0` 被误判为 `Intact { rows: 1 }`），修复后再跑全绿。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 80 个通过，0 失败；opskeel-audit 31 个（单元 11、集成 20），opskeel-core 31 个 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+新增测试对照：
+- 链首非正序号（0、-1、i64::MIN 与正常 seq=1 并存，以及仅有单条 i64::MIN）检出为 `SeqGap { expected: 1 }`：`non_positive_seq_at_chain_head_is_detected`
+- 空表 + 1005 行（跨真实 `VERIFY_BATCH=1000`）正常分页校验：`verify_chain_handles_empty_table_and_multi_batch_pagination`
+- 整除批边界（6 行 / 7 行，`batch_size=3`）与第二批内篡改精准定位：`store::tests::verify_chain_with_batch_covers_exact_multiple_and_later_batch_tamper`

@@ -78,6 +78,24 @@ impl Principal {
             _ => None,
         }
     }
+
+    /// 审计用的主体标签（契约第 9 节 `principal_label`，示例 `"claude-code"`、`"mcp:cursor"`）。
+    ///
+    /// 规则（用户 2026-12-12 确认）：`Human` → `human:<device>`；`BuiltinAgent` → `builtin:<model>`；
+    /// `AcpAgent` → `<agent>`；`McpClient` → `mcp:<client>`；`Cli` → `cli:tty` / `cli:notty`。
+    ///
+    /// 安全约束：标签只用于审计展示与检索，不参与策略判定（判定只看 [`Principal::kind`] /
+    /// [`Principal::is_automated`]），因此外部客户端自报的名字即使伪造也无法借此提权。
+    pub fn label(&self) -> String {
+        match self {
+            Principal::Human { device } => format!("human:{device}"),
+            Principal::BuiltinAgent { model, .. } => format!("builtin:{model}"),
+            Principal::AcpAgent { agent, .. } => agent.clone(),
+            Principal::McpClient { client, .. } => format!("mcp:{client}"),
+            Principal::Cli { tty: true } => "cli:tty".to_owned(),
+            Principal::Cli { tty: false } => "cli:notty".to_owned(),
+        }
+    }
 }
 
 /// 目标连接的环境标签。
@@ -310,6 +328,22 @@ mod tests {
             .collect();
         // CLI 无论 tty 与否均为自动主体（防止 AI 借 tty 冒充人工）
         assert_eq!(automated, [false, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn principal_label_follows_audit_rules() {
+        let labels: Vec<String> = all_principals().iter().map(Principal::label).collect();
+        assert_eq!(
+            labels,
+            [
+                "human:desktop-1",
+                "builtin:example-model",
+                "claude-code",
+                "mcp:cursor",
+                "cli:tty",
+                "cli:notty",
+            ]
+        );
     }
 
     #[test]
