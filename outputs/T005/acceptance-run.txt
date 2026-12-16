@@ -1,0 +1,70 @@
+# T005 验收实跑记录
+
+- 时间：2026-12-12 18:18 +0800
+- 执行者：claude-subagent（worktree .worktrees/T005，分支 agent/claude-subagent/T005，代码对应提交 725e331）
+- 工具链：rustc 1.100.1 / cargo 1.100.1
+- 说明：纯函数分析，未连接任何数据库或服务器。
+
+## 1. cargo fmt --all --check
+退出码 0，无输出（格式全部符合）。
+
+## 2. cargo clippy --workspace --all-targets -- -D warnings
+退出码 0，0 条 warning / error。末尾输出：
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s
+
+## 3. cargo test --workspace
+退出码 0；合计 68 个测试通过、0 失败（opsward-risk 单元测试 18 个 + golden 集成测试 2 个）。各测试二进制结果：
+    unittests src/lib.rs → opsward_acp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_agent: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_app_lib: 1 passed, 0 failed
+    unittests src/main.rs → opsward_app: 0 passed, 0 failed
+    unittests src/lib.rs → opsward_audit: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_caps: 1 passed, 0 failed
+    unittests src/main.rs → opsward: 1 passed, 0 failed
+    tests/version.rs → version: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_conn: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_core: 30 passed, 0 failed
+    unittests src/lib.rs → opsward_dispatch: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_mcp: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_policy: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_redact: 1 passed, 0 failed
+    unittests src/lib.rs → opsward_risk: 18 passed, 0 failed
+    tests/golden.rs → golden: 2 passed, 0 failed
+    unittests src/lib.rs → opsward_vault: 1 passed, 0 failed
+    unittests src/main.rs → xtask: 5 passed, 0 failed
+    （另有 13 个 doc-tests 二进制，均为 0 个测试）
+
+回归用例集 samples/risk/golden.json（tests/golden.rs 逐条校验“实际等级 ≥ min_level、≤ max_level（如有）、包含期望理由码、解析结果一致（如有）”；SQL 用例未指定方言时在 MySQL / PostgreSQL / SQLite 三种方言下各跑一次）：
+    golden 分组 bypass：85/85 通过
+    golden 分组 contract：29/29 通过
+    golden 分组 contract_alt：15/15 通过
+    golden 分组 safety：10/10 通过
+    合计 139/139 条通过（契约第 6 节 29 条全部通过；绕过尝试 85 条全部不低于期望等级）。
+负向自检：临时把 c-sql-01 的 min_level 改为 L4，测试按预期失败并列出 3 处（三种方言）不符，恢复后通过。
+
+## 4. cargo run -p xtask -- check-deps
+退出码 0：
+check-deps 通过：15 个 workspace 成员的依赖方向符合契约
+
+
+## 返工（2026-12-16，antigravity 接手：同步 main 改名适配 + 修复 Codex 退回三项）
+
+改动：
+- 同步 `main`（含 OpsKeel 改名、2026-12-13 规范升级、T010 与 T006），归位 `crates/opskeel-risk/` 并重生成 `Cargo.lock`（`tree-sitter` 锁为 `0.27.3`）。
+- 修复三项退回问题（均先在旧代码上实跑测试复现失败后再修）：
+  1. 嵌套查询漏行锁：`sql.rs` 新增 `NestedEffectVisitor`（实现 `sqlparser::ast::Visitor`），遍历所有派生表、JOIN 派生表、表达式子查询与嵌套 DML，汇总行锁 / `SELECT INTO` / 嵌套写副作用取最高等级（普通 `EXPLAIN` 保持只读）；
+  2. 未知 Shell 命令低估：`shell_cmds.rs:955–959` 将未识别命令由 `L2` 提升为 `L3`（保留 `unknown_command`），并同步更新 `lib.rs` / `shell.rs` / `shell_cmds.rs` 注释及 `golden.json` `s-sh-03` 期望；
+  3. `OFFSET` 单独出现与 `LIMIT ALL` 误判有限行：`sql.rs` 新增 `has_finite_limit` / `is_finite_limit_expr`，仅在存在有限正上限时视为有界，排除单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1` 及 `FETCH ... PERCENT`。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 102 个通过，0 失败；opskeel-risk 23 个（单元 21、golden 2） |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+回归用例集 `samples/risk/golden.json`：合计 146/146 通过（contract 29、contract_alt 15、bypass 89、safety 13）；新增嵌套派生表/表达式子查询 `FOR UPDATE`、单独 `OFFSET`、`LIMIT ALL OFFSET`、未知命令 `opskeel_fixture_unknown` 以及普通只读派生表/有限 `LIMIT` 对照。
+
+- 复审后采纳 Codex 非阻断建议：将 `is_finite_limit_expr` 收紧为仅认静态非负整数字面量，并补充 SQLite `LIMIT (0 - 1)` 单元测试与 `golden.json` `b-sql-23`（共 147 条：contract 29、contract_alt 15、bypass 90、safety 13），复跑全套门禁全部通过。

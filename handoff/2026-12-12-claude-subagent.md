@@ -37,3 +37,14 @@
 - **已验证**：fmt、clippy -D warnings、`cargo test --workspace`（77 个测试通过）、check-deps，退出码都是 0。
 - **说明**：初始迁移尚未发布，直接修改，没有新增迁移；`CONTENT_COLUMNS` 变为 19 列，规范化版本标签仍为 v1。
 - **下一步**：等用户复查。第 3～5 项由 Lead 处理：约定 meta.unknown、回写 prev_hash 唯一索引、新开 T007 链头锚点任务。
+
+## 18:20 会话（T005 风险分级，分支 `agent/claude-subagent/T005`，worktree `.worktrees/T005`）
+
+- **接续说明**：本会话中途因额度中断一次，恢复后核对 `git status`：分支上有 b78c8f0（in-progress），未提交改动仅 `Cargo.lock` 与 `crates/opsward-risk/Cargo.toml`（新增依赖），保留并继续。
+- **任务**：T005-risk-classify，在 `opsward-risk` 实现契约第 6 节的 SQL / Shell / Redis 纯函数风险分级。当前状态：review。
+- **改动文件**：`crates/opsward-risk/{Cargo.toml,src/*.rs,tests/golden.rs}`、`Cargo.lock`、`samples/risk/golden.json`、`outputs/T005/acceptance-run.txt`、`tasks/T005-risk-classify.md`（状态、进度、留言），以及本日志。
+- **已验证**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（68 个测试）、`cargo run -p xtask -- check-deps` 均实跑通过；回归用例集 139 条（契约 29 + 并列示例 15 + 绕过 85 + 兜底 10）全部通过，并做了负向自检。
+- **新增依赖**：sqlparser 0.64.0（Apache-2.0，visitor）、tree-sitter 0.27.2（MIT）、tree-sitter-bash 0.25.1（MIT）；dev：serde、serde_json。传递依赖清单见任务卡。
+- **未验证 / 风险**：已知局限 6 条见任务卡进度记录（动态命令名只能判 L3、容器 / 远程执行、符号链接、UDF 副作用等）；部分规则偏严，可能带来审批噪音。
+- **下一步**：等待复查；复查通过后由 Lead 合并。
+- **需 Lead 决策**：见任务卡留言区 1～6（建议新增理由码、full_table_scan 附加范围、sudo 规则、若干等级取值、依赖确认、DoD 规范入口同步）。
