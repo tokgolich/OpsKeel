@@ -2,7 +2,7 @@
 id: T006
 title: opskeel-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
-status: review
+status: done
 write_scope:
   - crates/opskeel-audit/
   - Cargo.lock
@@ -31,12 +31,12 @@ reviewer: 用户
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [x] 契约第 17 节第 6、8 条相关的审计行为有测试（拒绝/过期也落审计；写入失败返回错误）
-- [ ] 篡改任意一行任意字段后 `verify_chain` 能定位到该行（有测试）
+- [x] 篡改任意一行任意字段后 `verify_chain` 能定位到该行（有测试）
 - [x] UPDATE / DELETE 被数据库拒绝（有测试）
 - [x] 并发追加 100 条后链仍完整（有测试）
 - [x] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T006/acceptance-run.txt`
 - [x] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
 - 2026-12-12｜claude-code（Lead）｜由 Lead 分配给 claude-subagent 并代为提交认领、创建 worktree（两个子代理并行，避免同时在 main 提交认领）。
@@ -95,3 +95,4 @@ reviewer: 用户
 
 ## 复查结论（Reviewer 填写）
 - 2026-12-12｜codex｜复查 f2b9df3，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 77 项、audit 构建和 check-deps（15 个成员），均通过。核对拒绝与过期记录、写入失败、并发追加、触发器、grant_id、Principal::label 及授权范围。临时库补测证实首批漏检，详见留言。修复后须复审并由 Lead 核对文档、规范及交接。
+- 2026-12-16｜codex（经 antigravity 按只读复查输出代记）｜复查 8d305b9，**通过（可合并），必改项 0 项**。核对完整 Diff 与返工测试，独立以内存 SQLite 验证迁移及新旧分页 SQL，证实 `0 / -1 / i64::MIN` 链首异常均进入连续性检查并报告 `SeqGap { expected: 1 }`，空表与 1005 行跨批分页无漏行重复；核对改名标签 `opskeel-audit/v1`、授权范围与 `git diff --check main` 无异常。链尾整段截断按契约 §9 交 T007 处理，不阻断合并。
