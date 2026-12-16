@@ -8,9 +8,9 @@
 
 | 模块 | 说明 |
 |---|---|
-| 连接层 | MySQL、PostgreSQL、SQLite、Redis、SSH/SFTP、端口转发 |
+| 连接层 | MySQL、PostgreSQL、SQLite、Redis（含 over SSH 跳板）、SSH/SFTP（含 `~/.ssh/config`、`ProxyJump` 多级跳板、MFA/OTP、经堡垒机标准 SSH 网关登录）、端口转发与老工具连接导入 |
 | 能力注册中心 | 统一定义能力，供 GUI / Agent / MCP / CLI 使用 |
-| 策略引擎（基础） | 环境分级、风险分级、生产只读、审批卡片 |
+| 策略引擎（基础） | 环境分级、风险分级、生产只读、审批卡片、非生产无人值守模式 |
 | 审计日志（本地） | 本地 SQLite 记录与检索 |
 | Agent 运行时 | 工具调用、多步计划；BYOK（OpenAI / Anthropic 兼容）、本地模型 |
 | MCP Server / MCP Client | 双向协议 |
@@ -26,7 +26,7 @@
 | 基础设施关系图高级版、运维手册（Runbook）沉淀与复用 | Pro |
 | 托管 AI 额度 | Pro |
 | 共享连接、RBAC、审批流、集中审计 | Team |
-| 私有化部署、SSO、堡垒机集成、合规报告 | Enterprise |
+| 私有化部署、SSO、堡垒机厂商 API 级集成（资产同步、工单审批、集中审计回传）、合规报告 | Enterprise |
 
 ## 原则
 

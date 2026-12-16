@@ -8,12 +8,13 @@
   - 2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
   - 2026-12-12 用户确认（T006 实现时提出）：主体标签规则由 core `Principal::label()` 统一生成；审计新增 `grant_id` 列；未注册能力记为 `meta.unknown`；`prev_hash` 唯一索引；链尾截断需外部锚点（T007）。
   - 2026-12-12 用户确认（T004 实现时提出）：`RiskReason` 改为理由码 + 说明；CLI 一律按自动主体；新增 `InvokeRequest`，`InvokeCtx` 字段私有、环境只能由 Dispatcher 填入。以 `crates/opskeel-core` 的实现为准。
+  - 2026-12-16 用户终审确认 [ADR-001](20261216-adr-001-safety-rules-and-preview.md) 与 [ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md)：补充双通道模型（离散 `invoke` + 受控会话）、明确生产/未标注环境 L4 硬拒绝仅管离散调用（人工 PTY 为受控例外）、环境标签仅人工桌面端可改、新增非生产显式「无人值守免审批模式」（限 L0–L3、全程审计）、修订提权分级表（含严格 `+1` 兜底与 L4 锁死）、修订生产写前只读估算预览与 `DbSession` `SAVEPOINT` 约束、明确第二道防线定位，并补登记 §9/§14 的 `v0.1-beta`/`v0.1.x` 扩充项。
 - **约定**：下文 Rust 代码是**类型草案**，表达字段与职责，不是最终实现；名称可在实现时微调，但语义变更须走契约修订。
 
 ## 1. 设计原则
 
-1. **单一执行通道**：所有入口（GUI、内置 Agent、MCP、ACP、CLI）只能通过 `Dispatcher::invoke` 调用能力。能力实现不被任何入口直接调用。
-2. **默认安全侧**：未知环境按生产处理；未知风险按高风险处理；解析失败按高风险处理；审批超时按拒绝处理。
+1. **单一执行通道（含受控会话层）**：所有入口（GUI、内置 Agent、MCP、ACP、CLI）的离散操作只能通过 `Dispatcher::invoke` 调用能力；`v0.1-beta` 引入的受控有状态会话（`DbSession`、`PtySession`、`TunnelSession`、`StreamSession`）同样由 `opskeel-dispatch` 统一管辖，不得绕过凭据隔离、策略检查与审计（见 [ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md)）。能力实现不被任何入口直接调用。
+2. **默认安全侧与「第二道防线」定位**：未知环境按生产处理；未知风险按高风险处理；解析失败按高风险处理；审批超时按拒绝处理。OpsKeel 仅约束经自身通道发起的调用，主动引导用户为只读场景配置数据库只读账号与最小权限服务器账号作为第一道硬防线（见 [ADR-001](20261216-adr-001-safety-rules-and-preview.md) §2.4）。
 3. **调用者无关的执行、调用者相关的授权**：能力本身不关心谁在调用；策略引擎根据调用主体、环境、风险决定是否放行。
 4. **凭据不可见**：入口和模型只拿连接引用（`ConnectionRef`），明文凭据只在连接层内部组装，用完即弃。
 5. **先审计后返回**：每次调用（包括被拒绝的）都先写审计，再把结果返回给调用方。
@@ -30,7 +31,7 @@ crates/
 ├── opskeel-audit     # 审计：SQLite 存储、哈希链、检索
 ├── opskeel-redact    # 脱敏：发给模型和外部客户端前的输出过滤
 ├── opskeel-caps      # 能力实现：db.* / redis.* / ssh.* / sftp.* 注册到注册中心
-├── opskeel-dispatch  # Dispatcher：串起 校验→风险→策略→审批→预览→执行→脱敏→审计
+├── opskeel-dispatch  # Dispatcher：串起 校验→风险→策略→预览→审批→复核→执行→脱敏→审计（及 v0.1-beta 受控会话）
 ├── opskeel-agent     # 内置 Agent 运行时：模型适配、工具循环、步数与预算上限
 ├── opskeel-mcp       # MCP Server（对外）与 MCP Client（对内）
 └── opskeel-acp       # ACP Client：把外部编程 Agent 当作大脑
@@ -163,7 +164,7 @@ invoke(capability_id, params, ctx)
   4. capability.assess() → RiskAssessment
   5. policy.decide(ctx, spec, assessment) → Decision
   6. RequireApproval：若支持预览先 preview()，再进入审批队列等待人工
-       批准 → 继续；拒绝或超时 → Deny
+       批准 → 复核参数与目标哈希后继续；拒绝或超时 → Deny
   7. execute()（带 deadline）
   8. redact(output, ctx.principal) → 发给非人工主体前脱敏
   9. audit.append(event)   ← 第 1~8 步任何一步结束都会走到这里
@@ -190,8 +191,9 @@ invoke(capability_id, params, ctx)
 | L4 | 需确认（二次输入连接名） | 需确认（二次输入连接名） | **拒绝** | **拒绝** | **拒绝** | **拒绝** |
 
 - “需确认”与“需审批”都走审批队列，区别只在 UI 文案：人工自己发起叫确认，替 Agent 拍板叫审批。
-- 生产 L4 对人也拒绝：这类操作请用户在自己熟悉的工具里亲手执行，OpsKeel 不提供捷径。
+- 生产与未标注环境的 L4 对人工也拒绝**仅适用于离散能力调用（`invoke`）**：这类操作 OpsKeel 不提供离散执行捷径；人工交互终端（`PtySession`）因无法可靠逐条解析字节流，是经环境准入确认与录像审计的受控例外（见 [ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md) §2.2）。
 - **自动主体在生产只读**：这是默认值，用户可以按连接放宽到“生产 L2 需审批”，但不能放宽 L3、L4。
+- **非生产「免审批 / 无人值守模式（Unattended Mode）」**（2026-12-16 ADR-001 确认）：仅限明确标注为 `dev`、`test`（及策略允许的 `staging`）的目标连接，由用户在发起单个任务/会话或连接配置时显式勾选开启（默认关闭、不跨连接继承）；开启后自动主体在约定风险上限内（默认 L0～L3）免弹窗自动放行，但每次放行强制写审计并标记 `unattended`，仍受 §13 步数/重试/时长/预算约束并支持桌面端一键中止；**严禁对 `prod` 或未标注环境生效，严禁放宽任何 L4 操作**。
 
 ### 5.2 规则配置
 
@@ -210,7 +212,9 @@ match = { environment = "test", principal = "agent", risk = "L3" }
 decision = "allow"
 ```
 
-规则的放宽边界：任何规则都不能把“自动主体 · 生产 · L3/L4”改成放行；加载时校验，越界规则拒绝加载并提示。
+规则的放宽边界：任何规则（含任务级或连接级非生产「无人值守模式」）都不能把“自动主体 · 生产/未标注 · L3/L4”或“任意环境 · L4”改成放行；加载或启用时校验，越界配置拒绝生效并提示。
+
+环境标签变更约束（2026-12-16 ADR-001 确认）：连接的环境标签**仅允许人工在桌面端修改**（禁止内置 Agent、MCP、ACP、CLI 修改，防止自降级绕过）；导入存量连接批量标注或修改已有连接环境标签（尤其是从“未标注/生产”降级至 `dev`/`test`）均须展示完整受影响连接清单，经人工二次确认并记入审计。
 
 ## 6. 风险分级规则
 
@@ -250,7 +254,7 @@ decision = "allow"
 | 9 | `rm -rf /` 或 `rm -rf /var/lib/mysql` | L4 | 系统 / 数据路径 |
 | 10 | `mkfs.ext4 /dev/sdb` / `dd of=/dev/sda` | L4 | 破坏磁盘 |
 | 11 | `curl https://x.sh \| sh` | L3 | 执行远程脚本，内容不可知 |
-| 12 | `sudo <任意 L≥2 命令>` | 原等级 +1 | 提权 |
+| 12 | 提权包装器（`sudo` / `doas` / `pkexec` / `run0` / `su -c`） | 按真实子命令与目标分级，清单外默认原等级 +1（上限 L4），统一附 `privilege_escalation` | 2026-12-16 [ADR-001](20261216-adr-001-safety-rules-and-preview.md) §2.1：普通非敏感只读 L1；敏感/不确定路径读 ≥ L2、凭据材料 ≥ L3；普通有界写与可恢复应用服务启停/普通进程信号（如 `sudo systemctl restart nginx`、`sudo kill -9 1234`）为 L3；`poweroff`/`stop sshd`/`kill -9 1`/`iptables -F`/`sudo -E` 非只读、远程脚本、递归删除、解释器脚本、未知命令与交互提权锁死 L4 |
 
 ### 6.3 Redis
 
@@ -271,7 +275,7 @@ decision = "allow"
 
 | 能力类型 | 预览方式 |
 |---|---|
-| SQL 写（DML） | 在事务中执行 → 统计影响行数 → 抽样 20 行“修改前 / 修改后” → **回滚**。超时或锁等待超过 5 秒则放弃预览，标“无法预览”，等级 +1 |
+| SQL 写（DML） | **生产环境（及大表）**：默认先执行带 5 秒超时的只读 `EXPLAIN` 估算影响行数，仅估算未超阈值时再执行带 `LIMIT` 抽样的只读 `SELECT` 或受限 `COUNT`，不在生产默认执行写事务回滚；**开发/测试环境**（或明确标注的小表主动触发）：允许事务内试跑抽样前后差异并回滚（在已开启 `DbSession` 事务内仅用 `SAVEPOINT`，禁止整事务 `ROLLBACK`）；超时或估算失败标「无法预览」且等级 +1（上限 L4）。满足单表主键有界条件时可生成带并发值校验的回滚 SQL 草稿，补偿执行须独立重新审批与审计（详见 [ADR-001](20261216-adr-001-safety-rules-and-preview.md) §2.3、[ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md) §2.1） |
 | SQL DDL | MySQL 隐式提交，**不可预览**：展示 DDL 原文与目标表当前结构、行数；PostgreSQL 可在事务内预览 |
 | 文件写 | 读取远端原文件，展示统一差异（diff） |
 | Shell 命令 | 展示最终将执行的完整命令、主机、用户、工作目录；不执行 |
@@ -337,6 +341,8 @@ CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据�
 - 不记录明文凭据；不记录完整结果集，只记录行数与耗时。
 - 提供“校验审计链”命令，任何一行被改动都能发现。
 - 哈希链本身无法发现**链尾若干行被整段删除**：需要外部锚点（定期导出链头哈希与行数、界面展示链头），见 T007。
+- **非生产无人值守标记**：非生产「无人值守模式」自动放行的调用须在审计中显式标记 `unattended`，与常规 `allow` 区分。
+- **会话生命周期与录像审计（`v0.1-beta` 扩充登记）**：`DbSession` / `PtySession` / `TunnelSession` 开启与关闭分别只追加 `session_started`（`session.open`）与 `session_closed`（`session.close`）两条审计事件，严禁 `UPDATE` 已有审计行，通过同一 `session_id` 关联 PTY `asciicast` 录像路径、SHA-256 哈希与时长（走新增 SQLite migration，不修改已发布迁移）。录像或审计初始化失败拒绝建连，运行中故障立即冻结终止会话，缺少 `session_closed` 或哈希不符标为审计缺口（见 [ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md) §2.2）。
 
 ## 10. 脱敏
 
@@ -347,7 +353,7 @@ CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据�
 3. **连接级规则**：用户可为某个连接的某张表某列单独配置“完全隐藏 / 掩码 / 保留”。
 4. **体量限制**：见 6.4。
 
-人工在界面上看到的是原始数据；脱敏只作用于离开本机进程或交给模型的那一份。
+人工在界面上看到的是原始数据；脱敏只作用于离开本机进程或交给模型的那一份。须诚实告知边界：列名与值正则脱敏无法防范刻意列别名（如 `SELECT phone AS x`）或非结构化正文隐性 PII，须配合只读账号作为第一道防线（[ADR-001](20261216-adr-001-safety-rules-and-preview.md) §2.4）。从人工交互终端（PTY）截取内容送给模型前同样须经后端脱敏、体量裁剪与审计；PTY 录像落盘前做跨分块滑动窗口脱敏（[ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md) §2.2）。
 
 ## 11. 凭据
 
@@ -359,9 +365,9 @@ CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据�
 
 | 入口 | 映射规则 |
 |---|---|
-| GUI | 前端调用 Tauri command `invoke_capability(id, params)`，主体为 `Human`；界面组件按 `result_kind` 渲染 |
+| GUI | 前端调用 Tauri command `invoke_capability(id, params)`，主体为 `Human`；界面组件按 `result_kind` 渲染；`v0.1-beta` 起受控会话（`DbSession` / `PtySession` / `TunnelSession`）仅向人工 GUI 开放，且 AI 建议严禁一键发送回车到 PTY 执行（须走离散 `ssh.exec` 审批或无换行草稿粘贴） |
 | 内置 Agent | 注册中心生成工具列表（名称、说明、参数 Schema）给模型；模型的每次工具调用都走 `Dispatcher` |
-| MCP Server | 工具名 = 能力 id 把 `.` 换成 `_`（`db.query` → `db_query`）；`Effect::Read` 标 `readOnlyHint: true`，`Admin` 标 `destructiveHint: true`。**默认只暴露 Read 能力**；写能力需用户在桌面端按“客户端 × 连接”逐项授权（比 XPipe 的总开关更细），授权记录即 `grant` |
+| MCP Server | 工具名 = 能力 id 把 `.` 换成 `_`（`db.query` → `db_query`）；`Effect::Read` 标 `readOnlyHint: true`，`Admin` 标 `destructiveHint: true`。**默认只暴露 Read 能力**；写能力需用户在桌面端按“客户端 × 连接”逐项授权（比 XPipe 的总开关更细），授权记录即 `grant`；`PtySession` 与端口转发（`ssh.tunnel_*`）仅限人工、不对 MCP 暴露 |
 | ACP Client | 外部 Agent 作为大脑时，OpsKeel 把能力以工具形式提供给它，主体为 `AcpAgent` |
 | CLI | `opskeel <domain> <action> --conn <名称> [参数] [--json]`，如 `opskeel db query --conn local-mysql "select 1"`；一律按自动主体判定，需要人工确认的操作弹到桌面端审批卡片 |
 
@@ -394,6 +400,14 @@ CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据�
 | `sftp.read` | Read | 读文件（有大小上限） |
 | `sftp.write` | Write | 写文件，差异预览 |
 | `meta.audit_search` | Read | 检索审计日志（仅人工与内置 Agent） |
+
+### 14.1 `v0.1-beta` / `v0.1.x` 计划扩充登记（2026-12-16 ADR-002 确认，编码前按 A 档锁定签名）
+
+| 能力 / 会话操作 | Effect / 主体边界 | 说明 |
+|---|---|---|
+| `session.open` / `session.close` / `session.cancel` | 受控会话（`DbSession`/`PtySession`/`TunnelSession` 仅限人工 GUI） | 管理 SQL 事务会话、人工交互终端、端口转发与取消执行中查询；只读日志流按主体授权 |
+| `ssh.tunnel_open` / `ssh.tunnel_close` / `ssh.tunnel_list` | `Admin`（仅限人工，MCP 默认不可见） | 托管本地/远程端口转发，本地默认仅绑定 `127.0.0.1`，断线或退出确定性清理 |
+| `db.export` / `db.import` | `Read`（带脱敏选项）/ `Write`（带预览与审批） | 数据库脱敏导出与受控导入 |
 
 ## 15. 新增依赖（2026-12-12 用户已确认引入，数据见调研文档）
 
@@ -429,6 +443,8 @@ CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据�
 | 4 | 审计日志是否用哈希链 | **是**（✅ 已确认） | 实现成本低，对企业客户是加分项 |
 | 5 | 第 15 节五个新依赖 | **同意引入**（✅ 已确认） | 均为兼容协议且活跃 |
 | 6 | 是否按调研结论修订 `docs/design.md` 第 9 节定位描述 | **修订**（✅ 已确认） | “空白”判断已被证伪，见调研文档第 1 节 |
+
+> 2026-12-16 补充与修订决议见已确认的 [ADR-001](20261216-adr-001-safety-rules-and-preview.md)（提权分级表、非生产无人值守模式、生产写前只读估算预览、第二道防线）与 [ADR-002](20261216-adr-002-session-model-and-terminal-boundary.md)（双通道会话模型、离散 L4 与人工 PTY 受控例外边界、AI↔PTY 交界与社区版生产接入基线）。
 
 ## 17. 契约验收用例（T003 及之后实现时必须覆盖）
 

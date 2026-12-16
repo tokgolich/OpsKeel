@@ -2,22 +2,22 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-16（antigravity，受用户指令完成 T010 / T006 / T005 收口合并、清理全部遗留分支并恢复全仓校验全绿）
+- **最后更新**：2026-12-16（antigravity，按用户终审拍板定稿 ADR-001 / ADR-002 并同步能力策略契约、开源规划、产品路线图、设计与看板，零业务代码改动）
 - **当前 Lead**：用户
-- **当前阶段**：工程骨架、核心类型、风险分级（`opskeel-risk`，147 条回归集）、审计存储与哈希链（`opskeel-audit`）及桌面前端框架详细设计（T010）均已复审通过并合入 `main`（全 workspace 102/102 测试通过）。3 个历史遗留 worktree 与分支已全部清理，仓库仅剩 `main`；`T007`（审计链头外部锚点）已解锁待认领。
+- **当前阶段**：工程骨架、核心类型、风险分级（`opskeel-risk`，147 条回归集）、审计存储与哈希链（`opskeel-audit`）及桌面前端框架详细设计（T010）均已复审通过并合入 `main`（全 workspace 102/102 测试通过）。2026-12-16 已完成三方产品评审、三轮跨模型文档复审（Codex / Claude Code / `agy` Opus 5.5 High）与用户终审，定稿 [ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md) 与 [ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md)，并同步更新共享契约、[OSS-PLAN.md](OSS-PLAN.md)、[产品规划 v2](docs/product-roadmap.md) 与[产品设计 v0.3](docs/design.md)。3 个历史遗留 worktree 与分支已全部清理，仓库仅剩 `main`；`T007`（审计链头外部锚点）已解锁待认领，下一步可启动 `T007` 或按 `v0.1-alpha` 拆卡实施（含 `opskeel-risk` 按 ADR-001 修订、`opskeel-vault`/`opskeel-policy` 与桌面外壳）。
 
-- **前端下一步**：按已确认的[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节范围启动第一张桌面外壳实施卡（首批交付 9 入口浅/深/跟随系统外壳，真实联调按「连接列表 → 只读查询 → 审计核对」顺序分卡）。
+- **前端下一步**：按已确认的[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节范围与[产品规划](docs/product-roadmap.md) v2 切口启动第一张桌面外壳实施卡（`v0.1-alpha` 保留 9 入口浅/深/跟随系统外壳与可用外观设置，首批真实接通连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权管理；跨连接多标签与分屏排入 `v0.1-beta`）。
 - **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
-1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。
+1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。（2026-12-16 经 [ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md) 与[产品规划](docs/product-roadmap.md) v2 细化为 `v0.1-alpha` / `v0.1-beta` / `v0.1.x` 三步交付，社区版覆盖跳板机/MFA/经堡垒机标准 SSH 网关登录与老工具导入，宿主机本地终端移出首次开源。）
 2. **项目名**：OpsKeel（中文名：维卫）；域名与商标 [待验证]。
 3. **开发位置**：用户决定直接在 `projects-oss/opskeel/` 开发（2026-12-12），不走 `projects-private` 先行流程。
 4. **技术栈 / 核心选型**：Tauri 2 + Rust 核心；前端 React + TypeScript + Vite（Zustand、TanStack Query、shadcn/ui + Tailwind），用户 2026-12-12 确认。具体组件库（编辑器、表格、终端、AI 对话）在 T001 中按 Star 数与活跃度实测后确定。
 4.1 **开源协议**：Apache-2.0，用户 2026-12-12 确认；理由：专利授权、第 6 条不授予商标权以保护“OpsKeel / 维卫”品牌、对企业友好，适配开源核心 + 商业版模式。`LICENSE`、`NOTICE` 已就位。
 5. **启用扩展包与关键红线**：Core + Profile A + Profile D；最高红线为“开发测试只连本地容器/沙箱，严禁连真实生产环境”与“凭据不入仓、不进模型”。
-6. **已锁定的共享契约**：架构原则“一份能力，四个入口 + 统一策略引擎与审计”（`docs/design.md` 第 3 节）；**能力注册中心与策略引擎契约** `docs/20261212-capability-policy-contract.md`（2026-12-12 用户确认锁定）。
-7. **安全默认值**（用户 2026-12-12 确认）：AI 等自动主体在生产默认只读，可按连接放宽到 L2 需审批，L3/L4 永不放开；生产 L4 对人工也拒绝；桌面端未运行时 MCP 写请求直接拒绝；审计用哈希链。
+6. **已锁定的共享契约**：架构原则“一份能力，四个入口 + 统一策略引擎与审计”（`docs/design.md` 第 3 节）；**能力注册中心与策略引擎契约** `docs/20261212-capability-policy-contract.md`（2026-12-12 用户确认锁定；2026-12-16 经用户终审通过 [ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md) 与 [ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md) 同步修订）。
+7. **安全默认值**（用户 2026-12-12 确认，2026-12-16 经 ADR-001 / ADR-002 细化）：AI 等自动主体在生产默认只读，可按连接放宽到 L2 需审批，L3/L4 永不放开；生产/未标注环境 L4 对人工硬拒绝仅管离散 `invoke`（人工交互终端 PTY 为经准入确认与录像审计的受控例外）；环境标签仅人工桌面端可改；非生产环境允许用户按任务/会话显式开启「无人值守免审批模式」（限 L0–L3、全程审计标 `unattended`、可一键中止，严禁用于生产/未标注或 L4）；桌面端未运行时 MCP 写请求直接拒绝；审计用哈希链。
 8. **新增依赖**（用户 2026-12-12 确认）：sqlparser、tree-sitter + tree-sitter-bash、keyring、schemars、jsonschema。
 9. **定位修正**（用户 2026-12-12 确认）：竞品已覆盖部分能力，差异化落在本地桌面 + 双领域深度 + 细粒度策略引擎 + ACP，见 `docs/design.md` 第 9 节。
 10. **复查人**：T001、T002 及后续任务默认由用户复查。
@@ -27,13 +27,14 @@
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
 16. **桌面 UI 设计基线**（用户 2026-12-12 确认，T008）：以[交互原型](outputs/T008/OpsKeel.html)和[对照图集](outputs/T008/Gallery.html)为准。默认浅色，支持深色和跟随系统。主要布局、导航或交互流程调整须先经用户确认。
-17. **桌面前端框架首批范围**（用户 2026-12-16 确认，T010）：批准[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节——首批交付 9 入口浅/深/跟随系统外壳（只持久化白名单外观偏好）；真实联调顺序为「连接列表 → 只读查询 → 审计核对」；暂缓跨连接多标签、分屏、项目切换及 API 调试。
+17. **桌面前端框架首批范围**（用户 2026-12-16 确认，T010）：批准[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节——首批交付 9 入口浅/深/跟随系统外壳（只持久化白名单外观偏好）；真实联调顺序为「连接列表 → 只读查询 → 审计核对」；暂缓跨连接多标签、分屏、项目切换及 API 调试（2026-12-16 经 ADR-002 将跨连接多标签与分屏排入 `v0.1-beta`，首批外壳范围不变）。
 18. **审计哈希规范化标签**（用户 2026-12-16 确认，T006）：适配项目改名，规范化版本标签更新为 `opskeel-audit/v1`（发布前生效）。
-19. **风险分级边界与依赖**（用户 2026-12-16 确认，T005）：未识别 Shell 命令按契约 §1 最低 L3；暂不扩展 `opskeel-core` 理由码；`full_table_scan` 仅附于无 WHERE/恒真且无有限 LIMIT 查询；`sudo` 对任意命令 +1；`reboot`/L3、`docker volume rm`/L4；接受 `tree-sitter 0.27.x` 与 `ar_archive_writer`（`Apache-2.0 WITH LLVM-exception`）依赖。
+19. **风险分级边界与依赖**（用户 2026-12-16 确认，T005）：未识别 Shell 命令按契约 §1 最低 L3；暂不扩展 `opskeel-core` 理由码；`full_table_scan` 仅附于无 WHERE/恒真且无有限 LIMIT 查询；`sudo` 对任意命令 +1（**已由下方决策 #20 及 ADR-001 提权分级表覆盖，后续单独立项更新代码与 `golden.json`**）；`reboot`/L3、`docker volume rm`/L4；接受 `tree-sitter 0.27.x` 与 `ar_archive_writer`（`Apache-2.0 WITH LLVM-exception`）依赖。
+20. **产品路线 v2、安全体验与会话边界**（用户 2026-12-16 终审确认，见 [ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md)、[ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md) 与[产品规划](docs/product-roadmap.md)）：① 提权包装器（`sudo`/`doas`/`pkexec`/`run0`/`su -c`）按真实子命令与目标分级、清单外严格 `+1` 兜底（如生产 `sudo systemctl restart` 改 L3 手输连接名，`poweroff`/`stop sshd`/`kill -9 1`/`iptables -F`/`sudo -E` 非只读/解释器与远程脚本/递归删除/未知命令/交互提权锁死 L4）；② 生产写前默认带 5 秒超时的只读 `EXPLAIN` 估算预览，开发/测试支持事务试跑（`DbSession` 内仅用 `SAVEPOINT`），并支持带并发值校验与重审约束的回滚 SQL 草稿；③ 引入双通道会话模型（`DbSession`/`PtySession`/`TunnelSession`/`StreamSession`），AI/MCP/CLI 禁入 PTY 写权限且 AI 建议禁一键回车执行，PTY 录像默认仅录 stdout、`0600` 权限、故障即冻结终止且只追加 `session_started`/`session_closed` 审计，`TunnelSession` 仅限人工且本地默认绑 `127.0.0.1`；④ 砍独立工具箱页改右键微工具、砍桌面定时巡检交 CLI、前置 K8s 三层权限与 MCP Client 至 `v0.3` 候选、补测试三板斧（沙箱快照仅限显式 `dev`/`test`）与对象存储；⑤ 明确 OpsKeel 为「第二道防线」，社区版覆盖跳板/MFA/经堡垒机标准 SSH 网关登录，Enterprise 聚焦厂商 API 级集成。
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
-- `docs/`：`design.md`（产品设计）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定）、`ui-design.md`（桌面设计基线）、`product-roadmap.md`（产品规划与优先级）、`frontend-shell.md`（桌面前端框架详细设计，已确认）
+- `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001，已确认）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002，已确认）
 - `OSS-PLAN.md`：开源范围与商业版边界
 - `tasks/`：T001～T010 任务卡（仅 T007 待认领，其余全部 `done`）
 - `handoff/`：分 Agent 交接日志
@@ -58,6 +59,7 @@
 > 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
+- 2026-12-16｜antigravity｜完成三方产品评审、三轮跨模型文档复审与用户终审，定稿 ADR-001 / ADR-002 并同步契约、开源规划、路线图、设计与看板（零业务代码改动）→ [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-16｜antigravity｜收口合并 T010 / T006 / T005、清理全部遗留 worktree 与分支、修复 audit 1/256 测试隐患并恢复全仓严格校验全绿 → [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-16｜antigravity｜受用户指令将协作规范由 `2026-12-07` 升级至 `2026-12-13`（Parallel / tracked），经 Claude Code 独立只读审查通过并吸收意见修订 → [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-12｜codex｜Claude Opus 5.5 独立复查通过，用户授权合并 T009 → [交接日志](handoff/2026-12-12-codex.md)
@@ -67,4 +69,3 @@
 - 2026-12-12｜claude-code｜Lead 修正 T003、合并到 main、清理 worktree、完成 DoD → `handoff/2026-12-12-claude-code.md`
 - 2026-12-12｜claude-subagent｜完成 T003 工程骨架 → `handoff/2026-12-12-claude-subagent.md`
 - 2026-12-12｜claude-code｜完成 T001 契约草案与 T002 调研，交 review；调研证伪“定位空白” → `handoff/2026-12-12-claude-code.md`
-- 2026-12-12｜claude-code｜项目从 projects-private 迁入 projects-oss，完成跨 Agent 协作骨架初始化 → `handoff/2026-12-12-claude-code.md`

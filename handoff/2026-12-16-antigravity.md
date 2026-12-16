@@ -34,3 +34,17 @@
 - **顺手修补**：修复全仓测试期间抓到的 `crates/opskeel-audit/tests/audit_store.rs` 1/256 偶发失败（原 `'ff' || substr(...)` 当随机哈希以 `ff` 开头时未改变原值，改为 `CASE WHEN substr(..., 1, 2) = 'ff' THEN '00' ELSE 'ff' END` 确保必改）。
 - **DoD 同步**：更新 `AGENTS.md`（补风险回归集测试命令、登记 `docs/frontend-shell.md`、补活跃 worktree 下主干重构与锁文件约定）与 `HANDOFF.md`（同步当前阶段、新增决策 17～19、更新目录与任务总览、索引保持 10 条）。
 - **已验证**：`main` 全仓实跑 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 告警）、`cargo test --workspace`（102/102 通过，含 `opskeel-risk` 147 条 golden 用例）、`cargo run -p xtask -- check-deps`（15 成员）、`validate.py --strict`（`ok: true`，0 告警 0 错误，`task_scope_overlaps: []`、`handoff_index_count: 10`）、全部文档相对链接 0 断裂；`git worktree list` 仅剩主工作区、`git branch -a` 仅剩 `main`。（本次未改动前端源码，`app/node_modules` 未安装故未运行前端 typecheck/build。）
+
+## 18:55 会话 1 补充 3（三方评审复盘、ADR-001 / ADR-002 终审定稿与全仓文档同步）
+- **任务**：按用户（Lead）要求，在暂不写业务代码的前提下，结合三方独立评审（本机分析、`agy` Opus 5.5、Claude Code Opus 5.5）与用户拍板的方向开关，编写并经三轮跨模型只读复审定稿 `ADR-001` 与 `ADR-002`，并同步修订共享契约、开源规划、路线图、产品设计、前端框架设计、`AGENTS.md` 与 `HANDOFF.md`。
+- **独立复审与用户终审拍板**：
+  - **第一轮复审（Codex CLI）**：抓出 2 项高风险（`sudo` 降级误伤敏感路径读取、ADR-002 审批先于预览顺序倒置），已全部修正。
+  - **第二轮复审（Claude Code，因 Codex 额度用尽至 12-19 经用户授权切换）**：抓出 9 中 + 5 低问题（理由码对齐 `privilege_escalation`、提权表覆盖全包装器、`DbSession` 内 `SAVEPOINT`、PTY 默认仅录 stdout 与故障冻结终止、alpha 与 T010 9 入口外壳对齐、契约/开源规划缺口等），已全部吸收。
+  - **第三轮终审（`agy` Claude Opus 5.5 High，经用户授权 480s 超时重跑通过）**：抓出 9 中 + 7 低问题（提权表 `+1` 兜底与 `poweroff`/`stop sshd`/`kill -9 1`/`iptables -F`/`sudo -E` 非只读等 L4 锁死、精确 `golden.json` 目标用例、环境标签仅人工桌面端可改、`TunnelSession` 仅限人工与 `127.0.0.1` 默认、只追加 `session_started`/`session_closed` 审计、AI↔PTY 禁一键回车执行与截屏脱敏、沙箱快照限显式 `dev`/`test`、v0.3 MCP Client 契约前置等）。
+  - **用户 3 项终审拍板**：① 生产/未标注 L4 硬拒绝仅管离散 `invoke`，人工交互终端 PTY 为受控例外；② 接受非生产自动主体 `sudo systemctl restart` 改 L3（默认需审批），并新增非生产显式「无人值守免审批模式」（限 `dev`/`test`/策略允许的 `staging`、L0–L3、全程审计标 `unattended`、可一键中止，严禁用于 `prod`/未标注或 L4）；③ 将宿主机本地终端标签移出 `v0.1-beta` 留待 `v0.4+` 另写安全 ADR 评审。
+- **改动文件（零业务代码改动）**：
+  - 新增：`docs/20261216-adr-001-safety-rules-and-preview.md`、`docs/20261216-adr-002-session-model-and-terminal-boundary.md`（均标 `已确认`）。
+  - 同步修订：`docs/20261212-capability-policy-contract.md`、`OSS-PLAN.md`、`docs/product-roadmap.md`（v2）、`docs/design.md`（v0.3）、`docs/frontend-shell.md`、`AGENTS.md`、`HANDOFF.md`（决策 #1/#6/#7/#17/#19 同步并新增 #20，交接索引保持 10 条）。
+- **已验证**：已实跑全仓 10 份核心文档相对链接检查（0 断裂、0 残留 `待终审`/`拟修订` 标记）、`git diff --check`（通过）、`git diff --numstat -- handoff/`（0 删除行）与 `validate.py --strict`（`ok: true`，0 告警 0 错误，`AGENTS.md` 132 行、`handoff_index_count: 10`）；全程零业务代码改动，准备提交至 `main`。
+- **下一步**：路线与文档全面落盘，待用户决定进入编码实现——建议从已解锁的 `T007`（审计链头外部锚点）或按 `v0.1-alpha` 拆卡（`opskeel-risk` 按 ADR-001 调整 + `opskeel-vault` / `opskeel-policy` + 桌面外壳）启动。
+- **需 Lead 决策**：确认下一步优先拆卡启动的代码任务范围。
