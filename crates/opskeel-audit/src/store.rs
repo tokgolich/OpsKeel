@@ -328,20 +328,42 @@ impl AuditStore {
     ///
     /// 检查项：`seq` 从 1 起连续；每行 `prev_hash` 等于上一行 `hash`（首行等于创世值）；
     /// 按本行实际存储的列值重算的哈希等于 `hash`。
+    ///
+    /// 分页策略：首批无下界按 `seq ASC` 读取，避免 `seq <= 0`（含 `i64::MIN`）的异常行
+    /// 被 `WHERE seq > 0` 跳过；后续批次按上一批实际末行 `seq` 严格递增翻页。
     pub async fn verify_chain(&self) -> Result<ChainVerification, AuditError> {
-        let sql = format!(
+        self.verify_chain_with_batch(VERIFY_BATCH).await
+    }
+
+    async fn verify_chain_with_batch(
+        &self,
+        batch_size: i64,
+    ) -> Result<ChainVerification, AuditError> {
+        let first_sql =
+            format!("SELECT {SELECT_COLUMNS} FROM audit_events ORDER BY seq ASC LIMIT ?");
+        let next_sql = format!(
             "SELECT {SELECT_COLUMNS} FROM audit_events WHERE seq > ? ORDER BY seq ASC LIMIT ?"
         );
         let mut expected_seq: i64 = 1;
         let mut expected_prev = GENESIS_HASH.to_owned();
-        let mut last_seq: i64 = 0;
+        let mut last_seq: Option<i64> = None;
         let mut rows: u64 = 0;
         loop {
-            let batch = sqlx::query(sqlx::AssertSqlSafe(sql.clone()))
-                .bind(last_seq)
-                .bind(VERIFY_BATCH)
-                .fetch_all(&self.pool)
-                .await?;
+            let batch = match last_seq {
+                None => {
+                    sqlx::query(sqlx::AssertSqlSafe(first_sql.clone()))
+                        .bind(batch_size)
+                        .fetch_all(&self.pool)
+                        .await?
+                }
+                Some(cursor) => {
+                    sqlx::query(sqlx::AssertSqlSafe(next_sql.clone()))
+                        .bind(cursor)
+                        .bind(batch_size)
+                        .fetch_all(&self.pool)
+                        .await?
+                }
+            };
             if batch.is_empty() {
                 break;
             }
@@ -368,9 +390,16 @@ impl AuditStore {
                     return Ok(broken(raw.seq, BreakKind::HashMismatch));
                 }
                 expected_prev = raw.hash;
-                expected_seq += 1;
-                last_seq = raw.seq;
+                last_seq = Some(raw.seq);
                 rows += 1;
+                if let Some(next_expected) = expected_seq.checked_add(1) {
+                    expected_seq = next_expected;
+                } else {
+                    break;
+                }
+            }
+            if (batch.len() as i64) < batch_size {
+                break;
             }
         }
         Ok(ChainVerification::Intact {
@@ -444,4 +473,74 @@ impl AuditStore {
 
 fn broken(seq: i64, kind: BreakKind) -> ChainVerification {
     ChainVerification::Broken(ChainBreak { seq, kind })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opskeel_core::{Environment, InvokeCtx, InvokeRequest, Principal, RiskLevel};
+
+    fn sample_event(n: u64) -> AuditEvent {
+        let ctx = InvokeCtx::from_request(
+            InvokeRequest {
+                principal: Principal::Human {
+                    device: "dev".into(),
+                },
+                target: None,
+                parent: None,
+                timeout: Duration::from_secs(10),
+            },
+            Environment::Dev,
+        );
+        AuditEvent::from_ctx(
+            &ctx,
+            CapabilityId::new("db.query").unwrap(),
+            format!("SELECT {n}"),
+            [n as u8; 32],
+            RiskLevel::L0,
+            AuditDecision::Allow,
+        )
+    }
+
+    #[tokio::test]
+    async fn verify_chain_with_batch_covers_exact_multiple_and_later_batch_tamper() {
+        let store = AuditStore::open_in_memory().await.unwrap();
+        let mut last_hash = String::new();
+        for i in 1..=6 {
+            last_hash = store.append(&sample_event(i)).await.unwrap().hash;
+        }
+        assert_eq!(
+            store.verify_chain_with_batch(3).await.unwrap(),
+            ChainVerification::Intact {
+                rows: 6,
+                head_hash: last_hash.clone(),
+            }
+        );
+
+        let r7 = store.append(&sample_event(7)).await.unwrap();
+        assert_eq!(
+            store.verify_chain_with_batch(3).await.unwrap(),
+            ChainVerification::Intact {
+                rows: 7,
+                head_hash: r7.hash,
+            }
+        );
+
+        // 破坏第二批（seq=5）的载荷，验证跨批能精确定位
+        sqlx::query("DROP TRIGGER audit_events_reject_update")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE audit_events SET payload_redacted = 'TAMPERED' WHERE seq = 5")
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.verify_chain_with_batch(3).await.unwrap(),
+            ChainVerification::Broken(ChainBreak {
+                seq: 5,
+                kind: BreakKind::HashMismatch,
+            })
+        );
+    }
 }

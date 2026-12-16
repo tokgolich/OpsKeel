@@ -741,3 +741,117 @@ async fn audit_layer_does_not_leak_secret_it_was_not_given() {
     }
     assert!(found_marker, "扫描本身必须有效：脱敏载荷应能在库文件中找到");
 }
+
+// ------------------------------------------------------ 链首异常序号与跨批次校验
+
+/// 在保留原有记录与触发器的前提下，向 `audit_events` 直接插入一条非正 `seq` 的异常行，
+/// 验证 `verify_chain` 不会因 `WHERE seq > 0` 漏检，而是指向该异常行并报告 `SeqGap { expected: 1 }`。
+#[tokio::test]
+async fn non_positive_seq_at_chain_head_is_detected() {
+    for bad_seq in [0_i64, -1_i64, i64::MIN] {
+        let dir = TempDir::new();
+        let store = AuditStore::open(dir.db()).await.unwrap();
+        let r1 = store
+            .append(&event(human(), "db.query", AuditDecision::Allow, 1))
+            .await
+            .unwrap();
+        assert_eq!(r1.seq, 1);
+
+        let mut raw = raw_conn(&dir.db()).await;
+        sqlx::query(
+            "INSERT INTO audit_events (seq, invocation_id, ts, principal_kind, principal_label, \
+             session_id, grant_id, capability, connection_id, environment, payload_redacted, \
+             params_hash, risk_level, risk_reasons, decision, approver, outcome, rows_affected, \
+             duration_ms, error, prev_hash, hash) \
+             VALUES (?, ?, ?, 'human', 'human:tampered', NULL, NULL, 'db.query', NULL, 'test', \
+             'SELECT 1', ?, 'L0', '[]', 'allow', NULL, 'ok', 1, 1, NULL, ?, ?)",
+        )
+        .bind(bad_seq)
+        .bind(Uuid::now_v7().to_string())
+        .bind("2026-12-12T00:00:00.000000Z")
+        .bind("a".repeat(64))
+        .bind("1".repeat(64))
+        .bind("2".repeat(64))
+        .execute(&mut raw)
+        .await
+        .unwrap();
+        raw.close().await.unwrap();
+
+        assert_eq!(
+            count(&store).await,
+            2,
+            "bad_seq={bad_seq} 应真实存在且与正常行并存"
+        );
+        assert_eq!(
+            store.verify_chain().await.unwrap(),
+            ChainVerification::Broken(ChainBreak {
+                seq: bad_seq,
+                kind: BreakKind::SeqGap { expected: 1 },
+            }),
+            "bad_seq={bad_seq} 必须被检出为链首 SeqGap"
+        );
+    }
+
+    // 仅有单条非正序号记录（无正常 seq=1）也必须被检出
+    let dir = TempDir::new();
+    let store = AuditStore::open(dir.db()).await.unwrap();
+    let mut raw = raw_conn(&dir.db()).await;
+    sqlx::query(
+        "INSERT INTO audit_events (seq, invocation_id, ts, principal_kind, principal_label, \
+         session_id, grant_id, capability, connection_id, environment, payload_redacted, \
+         params_hash, risk_level, risk_reasons, decision, approver, outcome, rows_affected, \
+         duration_ms, error, prev_hash, hash) \
+         VALUES (?, ?, ?, 'human', 'human:tampered', NULL, NULL, 'db.query', NULL, 'test', \
+         'SELECT 1', ?, 'L0', '[]', 'allow', NULL, 'ok', 1, 1, NULL, ?, ?)",
+    )
+    .bind(i64::MIN)
+    .bind(Uuid::now_v7().to_string())
+    .bind("2026-12-12T00:00:00.000000Z")
+    .bind("a".repeat(64))
+    .bind(GENESIS_HASH)
+    .bind("2".repeat(64))
+    .execute(&mut raw)
+    .await
+    .unwrap();
+    raw.close().await.unwrap();
+
+    assert_eq!(
+        store.verify_chain().await.unwrap(),
+        ChainVerification::Broken(ChainBreak {
+            seq: i64::MIN,
+            kind: BreakKind::SeqGap { expected: 1 },
+        })
+    );
+}
+
+/// 验证空表与超过单批（1000 行）的正常跨批次分页校验均正确完成。
+#[tokio::test]
+async fn verify_chain_handles_empty_table_and_multi_batch_pagination() {
+    let store = AuditStore::open_in_memory().await.unwrap();
+    assert_eq!(
+        store.verify_chain().await.unwrap(),
+        ChainVerification::Intact {
+            rows: 0,
+            head_hash: GENESIS_HASH.into(),
+        }
+    );
+
+    let total: u64 = 1005;
+    let mut last_hash = String::new();
+    for i in 1..=total {
+        let rec = store
+            .append(&event(human(), "db.query", AuditDecision::Allow, i))
+            .await
+            .unwrap();
+        assert_eq!(rec.seq, i as i64);
+        last_hash = rec.hash;
+    }
+
+    assert_eq!(
+        store.verify_chain().await.unwrap(),
+        ChainVerification::Intact {
+            rows: total,
+            head_hash: last_hash,
+        }
+    );
+}

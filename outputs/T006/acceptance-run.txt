@@ -66,3 +66,25 @@
 - grant_id 落库、可检索、往返一致，非 MCP 主体为 NULL：mcp_grant_id_is_recorded_and_roundtrips、search_filters_and_paginates（增加 grant_id 断言）、event::tests::grant_id_only_for_mcp_client
 - 篡改 grant_id 可被 verify_chain 定位：tampering_any_content_column_is_located（遍历 CONTENT_COLUMNS，已含 grant_id；被篡改的第 3 行为 MCP 主体）、nulling_a_nullable_column_is_located（增加 grant_id）
 - label 规则：opsward-core ctx::tests::principal_label_follows_audit_rules（原 audit 内的 event::tests::principal_labels_follow_contract_examples 随实现迁移到 core）
+
+
+## 返工 2（2026-12-16，antigravity 接手：同步 main 改名适配 + 修复 Codex 退回的链首异常序号漏检）
+
+改动：
+- 同步 `main`（含 OpsWard → OpsKeel 改名、2026-12-13 规范升级与 T010），归位 `crates/opskeel-audit/` 与 `crates/opskeel-core/src/ctx.rs`，按用户确认将规范化哈希版本标签更新为 `opskeel-audit/v1`，重生成 `Cargo.lock`。
+- 修复 `store.rs` `verify_chain()` 分页漏检：首批改为无下界 `SELECT ... FROM audit_events ORDER BY seq ASC LIMIT ?`，后续批次按上一批实际末行 `seq` 用 `WHERE seq > ?` 翻页（避免 `seq <= 0` 含 `i64::MIN` 被跳过）。
+- 先在旧代码上运行 `non_positive_seq_at_chain_head_is_detected` 实证复现失败（`bad_seq=0` 被误判为 `Intact { rows: 1 }`），修复后再跑全绿。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 80 个通过，0 失败；opskeel-audit 31 个（单元 11、集成 20），opskeel-core 31 个 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+新增测试对照：
+- 链首非正序号（0、-1、i64::MIN 与正常 seq=1 并存，以及仅有单条 i64::MIN）检出为 `SeqGap { expected: 1 }`：`non_positive_seq_at_chain_head_is_detected`
+- 空表 + 1005 行（跨真实 `VERIFY_BATCH=1000`）正常分页校验：`verify_chain_handles_empty_table_and_multi_batch_pagination`
+- 整除批边界（6 行 / 7 行，`batch_size=3`）与第二批内篡改精准定位：`store::tests::verify_chain_with_batch_covers_exact_multiple_and_later_batch_tamper`

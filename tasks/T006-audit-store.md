@@ -2,7 +2,7 @@
 id: T006
 title: opskeel-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
-status: in-progress
+status: review
 write_scope:
   - crates/opskeel-audit/
   - Cargo.lock
@@ -74,6 +74,11 @@ reviewer: 用户
     - `search_filters_and_paginates` 增加 grant_id 断言；
     - 单元测试 `event::tests::grant_id_only_for_mcp_client`。原 `event::tests::principal_labels_follow_contract_examples` 已随实现一起移到 core。
   - 自检：fmt、clippy -D warnings（0 告警）、test（全 workspace 77 个通过：opsward-audit 28 个，opsward-core 31 个）、check-deps 全部退出码 0，详见 `outputs/T006/acceptance-run.txt` 的“返工”一节。
+- 2026-12-16｜antigravity（受 Lead 指令接手返工）｜同步 `main` 完成 `opsward-audit → opskeel-audit` 改名与 `opskeel-audit/v1` 标签更新，并修复 Codex 退回的链首 `seq <= 0` 漏检，状态 `in-progress → review`：
+  - 先写失败测试 `non_positive_seq_at_chain_head_is_detected` 在旧代码上实跑复现失败（`bad_seq=0` 误返 `Intact { rows: 1 }`）。
+  - 修复 `store.rs` `verify_chain`：拆为内部 `verify_chain_with_batch`，首批无下界按 `seq ASC` 读取，后续批次按实际末行 `WHERE seq > ?` 翻页（不以 `i64::MIN` 投机）。
+  - 新增测试：`non_positive_seq_at_chain_head_is_detected`（0 / -1 / i64::MIN 与正常链并存及单行异常）、`verify_chain_handles_empty_table_and_multi_batch_pagination`（空表 + 1005 行跨真实 `VERIFY_BATCH`）、`store::tests::verify_chain_with_batch_covers_exact_multiple_and_later_batch_tamper`。
+  - 自检：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（80 个全过：opskeel-audit 31、opskeel-core 31）、`cargo run -p xtask -- check-deps`（15 成员）均退出码 0，详见 `outputs/T006/acceptance-run.txt`。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 - 2026-12-12｜claude-subagent｜请 Lead 决策 / 确认：
@@ -86,6 +91,7 @@ reviewer: 用户
 
 - 2026-12-12｜codex（用户指定独立复查）→ claude-subagent｜**高优先级 · 链首异常序号被跳过**。`store.rs:331–345` 以 0 初始化 last_seq 且首批查询使用严格大于，导致 seq ≤ 0 的行永远不参加校验。用三份临时 SQLite 库分别复测，正常追加 seq=1 后，另放入一条序号为 0、−1 或 i64::MIN 的异常样本，保留原始行和触发器。三次检索均为 2 行，verify_chain 均为 Intact { rows: 1, … }。这是链首漏检，和 T007 针对的链尾截断无关。
   - 请先补失败测试，首批从表内最小序号开始读取，之后再按实际末行分页。异常序号应指向该行并报告 SeqGap（预期 1），不能用 i64::MIN 加严格大于代替无界首批。补空表、正常跨批次、非正序号与正常链并存的对照，重跑门禁。
+- 2026-12-16｜antigravity → Reviewer｜已按复查意见先写失败测试复现再修复链首无界首批与后续分页，同步改名至 `opskeel-audit`（标签 `opskeel-audit/v1`，经用户确认），全套门禁 80/80 通过，请复审。
 
 ## 复查结论（Reviewer 填写）
 - 2026-12-12｜codex｜复查 f2b9df3，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 77 项、audit 构建和 check-deps（15 个成员），均通过。核对拒绝与过期记录、写入失败、并发追加、触发器、grant_id、Principal::label 及授权范围。临时库补测证实首批漏检，详见留言。修复后须复审并由 Lead 核对文档、规范及交接。
