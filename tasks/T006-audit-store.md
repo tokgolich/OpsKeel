@@ -1,10 +1,10 @@
 ---
 id: T006
-title: opsward-audit 审计存储与哈希链（契约第 9 节）
+title: opskeel-audit 审计存储与哈希链（契约第 9 节）
 owner: claude-subagent
 status: claimed
 write_scope:
-  - crates/opsward-audit/
+  - crates/opskeel-audit/
   - Cargo.lock
   - outputs/T006/
 workspace: agent/claude-subagent/T006
@@ -26,7 +26,7 @@ reviewer: 用户
 - 事件字段只接收已脱敏的 payload；提供测试：写入含随机“密码”字符串的事件后，全库文本搜索不应出现该字符串以外的明文（即审计层不额外泄露），并在文档注释写明“调用方须先脱敏”。
 - 时间戳为 UTC RFC 3339。
 
-依赖：只允许 sqlx（sqlite、runtime-tokio、migrate）、tokio、sha2、time、serde、serde_json、uuid（契约第 15 节与 HANDOFF 第 13 条已确认）。测试使用临时文件或内存 SQLite，不连接任何外部服务。声明在 `crates/opsward-audit/Cargo.toml`。
+依赖：只允许 sqlx（sqlite、runtime-tokio、migrate）、tokio、sha2、time、serde、serde_json、uuid（契约第 15 节与 HANDOFF 第 13 条已确认）。测试使用临时文件或内存 SQLite，不连接任何外部服务。声明在 `crates/opskeel-audit/Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [ ] 契约第 17 节第 6、8 条相关的审计行为有测试（拒绝/过期也落审计；写入失败返回错误）

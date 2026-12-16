@@ -23,7 +23,7 @@ export default function App() {
 
   return (
     <main className="shell">
-      <h1>OpsWard（维卫）— 工程骨架</h1>
+      <h1>OpsKeel（维卫）— 工程骨架</h1>
       <p className="meta">
         {state.kind === "loading" && "正在读取版本……"}
         {state.kind === "ready" && `桌面端版本 v${state.version}`}

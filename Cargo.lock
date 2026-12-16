@@ -2252,65 +2252,65 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "opsward-acp"
+name = "opskeel-acp"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
- "opsward-dispatch",
+ "opskeel-core",
+ "opskeel-dispatch",
 ]
 
 [[package]]
-name = "opsward-agent"
+name = "opskeel-agent"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
- "opsward-dispatch",
+ "opskeel-core",
+ "opskeel-dispatch",
 ]
 
 [[package]]
-name = "opsward-app"
+name = "opskeel-app"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
- "opsward-dispatch",
+ "opskeel-core",
+ "opskeel-dispatch",
  "tauri",
  "tauri-build",
 ]
 
 [[package]]
-name = "opsward-audit"
+name = "opskeel-audit"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
+ "opskeel-core",
 ]
 
 [[package]]
-name = "opsward-caps"
+name = "opskeel-caps"
 version = "0.1.0"
 dependencies = [
- "opsward-conn",
- "opsward-core",
+ "opskeel-conn",
+ "opskeel-core",
 ]
 
 [[package]]
-name = "opsward-cli"
+name = "opskeel-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "opsward-core",
- "opsward-dispatch",
+ "opskeel-core",
+ "opskeel-dispatch",
 ]
 
 [[package]]
-name = "opsward-conn"
+name = "opskeel-conn"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
- "opsward-vault",
+ "opskeel-core",
+ "opskeel-vault",
 ]
 
 [[package]]
-name = "opsward-core"
+name = "opskeel-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -2322,52 +2322,52 @@ dependencies = [
 ]
 
 [[package]]
-name = "opsward-dispatch"
+name = "opskeel-dispatch"
 version = "0.1.0"
 dependencies = [
- "opsward-audit",
- "opsward-caps",
- "opsward-core",
- "opsward-policy",
- "opsward-redact",
- "opsward-risk",
- "opsward-vault",
+ "opskeel-audit",
+ "opskeel-caps",
+ "opskeel-core",
+ "opskeel-policy",
+ "opskeel-redact",
+ "opskeel-risk",
+ "opskeel-vault",
 ]
 
 [[package]]
-name = "opsward-mcp"
+name = "opskeel-mcp"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
- "opsward-dispatch",
+ "opskeel-core",
+ "opskeel-dispatch",
 ]
 
 [[package]]
-name = "opsward-policy"
+name = "opskeel-policy"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
+ "opskeel-core",
 ]
 
 [[package]]
-name = "opsward-redact"
+name = "opskeel-redact"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
+ "opskeel-core",
 ]
 
 [[package]]
-name = "opsward-risk"
+name = "opskeel-risk"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
+ "opskeel-core",
 ]
 
 [[package]]
-name = "opsward-vault"
+name = "opskeel-vault"
 version = "0.1.0"
 dependencies = [
- "opsward-core",
+ "opskeel-core",
 ]
 
 [[package]]

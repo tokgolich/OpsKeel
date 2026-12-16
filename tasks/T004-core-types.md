@@ -1,10 +1,10 @@
 ---
 id: T004
-title: opsward-core 核心类型（契约第 3 节）
+title: opskeel-core 核心类型（契约第 3 节）
 owner: claude-subagent
 status: done
 write_scope:
-  - crates/opsward-core/
+  - crates/opskeel-core/
   - Cargo.lock
   - outputs/T004/
 workspace: agent/claude-subagent/T004
@@ -15,7 +15,7 @@ reviewer: 用户
 ---
 
 ## 背景与目标
-按已锁定的契约 `docs/20261212-capability-policy-contract.md` 第 3 节，在 `opsward-core` 中实现全部共享类型，供 T005（风险分级）、T006（审计存储）及后续 policy / dispatch 使用。
+按已锁定的契约 `docs/20261212-capability-policy-contract.md` 第 3 节，在 `opskeel-core` 中实现全部共享类型，供 T005（风险分级）、T006（审计存储）及后续 policy / dispatch 使用。
 
 范围：
 - `CapabilityId`（点分小写校验，非法 id 构造失败）、`CapabilitySpec`、`Domain`、`Effect`、`ResultKind`。
@@ -26,7 +26,7 @@ reviewer: 用户
 - 需要跨进程传递的类型实现 serde 序列化；`InvokeCtx.deadline` 等不可序列化字段按需处理并注明。
 - **不实现**：策略矩阵、风险解析、审计存储、任何 I/O。
 
-依赖：只允许 serde（derive）、serde_json、thiserror、async-trait、uuid（v7、serde）、schemars（契约第 15 节已确认）。声明在 `crates/opsward-core/Cargo.toml`，不改根 `Cargo.toml`。
+依赖：只允许 serde（derive）、serde_json、thiserror、async-trait、uuid（v7、serde）、schemars（契约第 15 节已确认）。声明在 `crates/opskeel-core/Cargo.toml`，不改根 `Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [x] 契约第 3 节全部类型均已实现，命名与语义一致；如有必须调整的地方，写在留言区交 Lead 修订契约，不擅自改语义
@@ -37,13 +37,13 @@ reviewer: 用户
 - [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
-- 2026-12-12（claude-subagent，会话 2）：前任实例因网络中断（ECONNRESET）停止于建好 worktree 之后，本实例接续；worktree 经 Lead 授权由 Worker 自建。接续时 `git status` 核对：仅本卡 `status: claimed → in-progress` 一处未提交改动（前任留下，予以保留），`crates/opsward-core` 仍为 T003 骨架，与 Lead 核实的现场一致。
+- 2026-12-12（claude-subagent，会话 2）：前任实例因网络中断（ECONNRESET）停止于建好 worktree 之后，本实例接续；worktree 经 Lead 授权由 Worker 自建。接续时 `git status` 核对：仅本卡 `status: claimed → in-progress` 一处未提交改动（前任留下，予以保留），`crates/opskeel-core` 仍为 T003 骨架，与 Lead 核实的现场一致。
 
 - 2026-12-12 15:30（claude-subagent，会话 2）：实现完成，交 review。
-  - 实现：`crates/opsward-core/src/` 下 `capability.rs`（CapabilityId、CapabilitySpec、Domain、Effect、ResultKind、Capability trait）、`ctx.rs`（InvokeCtx、Principal、Environment、ConnectionRef）、`risk.rs`（RiskLevel、RiskReason、ParseOutcome、RiskAssessment）、`decision.rs`（Decision）、`output.rs`（Preview、PreviewDetail、Output、OutputBody、FileEntry、FileKind）、`error.rs`（CapError、CapabilityIdError）；`lib.rs` 统一再导出，并再导出 `Uuid`、`Value`、`Schema`、`JsonSchema`。
-  - 自检（实跑，详见 `outputs/T004/acceptance-run.txt`）：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过（0 告警）；`cargo test --workspace` 通过，共 47 个测试（opsward-core 28 个），0 失败；`cargo run -p xtask -- check-deps` 通过（15 个成员）。未使用任何 `#[allow]`。
-  - T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留：其余 11 个 crate 与 cli、app 的 `INTERNAL_DEPS` 引用了 `opsward_core::CRATE_NAME`，按要求不改其他 crate。
-  - 新增依赖（均写在 `crates/opsward-core/Cargo.toml`，未改根 `Cargo.toml`；版本为 `cargo add` 取得的 crates.io 当前稳定版，与契约第 15 节表格一致）：
+  - 实现：`crates/opskeel-core/src/` 下 `capability.rs`（CapabilityId、CapabilitySpec、Domain、Effect、ResultKind、Capability trait）、`ctx.rs`（InvokeCtx、Principal、Environment、ConnectionRef）、`risk.rs`（RiskLevel、RiskReason、ParseOutcome、RiskAssessment）、`decision.rs`（Decision）、`output.rs`（Preview、PreviewDetail、Output、OutputBody、FileEntry、FileKind）、`error.rs`（CapError、CapabilityIdError）；`lib.rs` 统一再导出，并再导出 `Uuid`、`Value`、`Schema`、`JsonSchema`。
+  - 自检（实跑，详见 `outputs/T004/acceptance-run.txt`）：`cargo fmt --all --check` 通过；`cargo clippy --workspace --all-targets -- -D warnings` 通过（0 告警）；`cargo test --workspace` 通过，共 47 个测试（opskeel-core 28 个），0 失败；`cargo run -p xtask -- check-deps` 通过（15 个成员）。未使用任何 `#[allow]`。
+  - T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留：其余 11 个 crate 与 cli、app 的 `INTERNAL_DEPS` 引用了 `opskeel_core::CRATE_NAME`，按要求不改其他 crate。
+  - 新增依赖（均写在 `crates/opskeel-core/Cargo.toml`，未改根 `Cargo.toml`；版本为 `cargo add` 取得的 crates.io 当前稳定版，与契约第 15 节表格一致）：
 
     | 名称 | 版本 | 协议 | 用途 |
     |---|---|---|---|
@@ -68,7 +68,7 @@ reviewer: 用户
   5. `InvokeCtx` 字段按契约保持 `pub`；`deadline: Instant` 不可序列化，故 `InvokeCtx` 整体不实现 serde，跨进程传“剩余时长”后用 `InvokeCtx::new` 在接收端重建（已写在文档注释）。“environment 调用方不能自填”目前只靠 Dispatcher 约定保证，类型层未强制。
   6. `CapabilityId` 校验规则：≥2 段、每段 `[a-z][a-z0-9_]*`（第 14 节有 `db.list_connections` 等带下划线的 id，所以允许下划线）。提醒：MCP 工具名把 `.` 换成 `_`，`a.b_c` 与 `a_b.c` 会映射到同一工具名，注册中心需做冲突检查（建议由后续注册中心任务处理）。`CapabilitySpec.domain` 与 id 首段是否必须一致，契约未规定，未做校验。
   7. `CapabilitySpec.params_schema` 的类型 `JsonSchema` 实现为 `schemars::Schema`（schemars 1.x）；`default_timeout: Duration` 序列化为 serde 默认的 `{secs, nanos}`。
-  8. T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留（其他 crate 引用了 `opsward_core::CRATE_NAME`）。
+  8. T003 占位常量 `CRATE_NAME`、`INTERNAL_DEPS` 保留（其他 crate 引用了 `opskeel_core::CRATE_NAME`）。
 - 2026-12-12｜claude-code（Lead）｜答复：第 1 条（私有字段 + getter）接受；第 2 条改为理由码 + 说明；第 4 条 CLI 一律按自动；第 5 条类型层面强制（InvokeRequest）；第 3 条 Stream 输出结构留待引入异步流时再定；第 6 条 MCP 工具名冲突检查放到注册中心任务；第 7 条 Duration 序列化格式接受。均已同步契约。
 
 ## 复查结论（Reviewer 填写）

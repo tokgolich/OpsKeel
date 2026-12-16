@@ -6,10 +6,10 @@
 
 | 服务 | 镜像 | 本机地址 | 占位凭据 | 对应 `.env.example` 变量 |
 |---|---|---|---|---|
-| MySQL 8 | `mysql:8.4` | `127.0.0.1:3306` | `test` / `change-me`，库 `opsward_test` | `OPSWARD_TEST_MYSQL_URL` |
-| PostgreSQL 16 | `postgres:16` | `127.0.0.1:5432` | `test` / `change-me`，库 `opsward_test` | `OPSWARD_TEST_PG_URL` |
-| Redis 7 | `redis:7` | `127.0.0.1:6379` | 无密码（仅本机） | `OPSWARD_TEST_REDIS_URL` |
-| sshd | `lscr.io/linuxserver/openssh-server` | `127.0.0.1:2222` | `test` / `change-me`（密码登录） | `OPSWARD_TEST_SSH_HOST` / `OPSWARD_TEST_SSH_PORT` |
+| MySQL 8 | `mysql:8.4` | `127.0.0.1:3306` | `test` / `change-me`，库 `opskeel_test` | `OPSKEEL_TEST_MYSQL_URL` |
+| PostgreSQL 16 | `postgres:16` | `127.0.0.1:5432` | `test` / `change-me`，库 `opskeel_test` | `OPSKEEL_TEST_PG_URL` |
+| Redis 7 | `redis:7` | `127.0.0.1:6379` | 无密码（仅本机） | `OPSKEEL_TEST_REDIS_URL` |
+| sshd | `lscr.io/linuxserver/openssh-server` | `127.0.0.1:2222` | `test` / `change-me`（密码登录） | `OPSKEEL_TEST_SSH_HOST` / `OPSKEEL_TEST_SSH_PORT` |
 
 所有端口只绑定 `127.0.0.1`，不对局域网开放。凭据全部是占位值，只能用于本地容器。
 
@@ -27,8 +27,8 @@ docker compose -f dev/docker-compose.yml down -v      # 停止并清空数据卷
 ## 快速自检
 
 ```bash
-mysql -h 127.0.0.1 -P 3306 -u test -pchange-me opsward_test -e 'select 1'
-psql 'postgres://test:change-me@127.0.0.1:5432/opsward_test' -c 'select 1'
+mysql -h 127.0.0.1 -P 3306 -u test -pchange-me opskeel_test -e 'select 1'
+psql 'postgres://test:change-me@127.0.0.1:5432/opskeel_test' -c 'select 1'
 redis-cli -h 127.0.0.1 -p 6379 ping
 ssh -p 2222 test@127.0.0.1 'echo ok'
 ```
@@ -43,8 +43,8 @@ ssh -p 2222 test@127.0.0.1 'echo ok'
 本机没有 Docker 时，可以在自己的另一台 Linux 主机上运行这套环境（端口依然只绑定该主机的 127.0.0.1），再用 SSH 本地转发把端口带回本机：
 
 ```bash
-scp dev/docker-compose.yml <docker-host>:~/opsward-dev/
-ssh <docker-host> 'cd ~/opsward-dev && docker compose up -d --wait'
+scp dev/docker-compose.yml <docker-host>:~/opskeel-dev/
+ssh <docker-host> 'cd ~/opskeel-dev && docker compose up -d --wait'
 ssh -N -L 3306:127.0.0.1:3306 -L 5432:127.0.0.1:5432 -L 6379:127.0.0.1:6379 -L 2222:127.0.0.1:2222 <docker-host>
 ```
 

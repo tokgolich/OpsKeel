@@ -1,10 +1,10 @@
-# OpsWard 桌面 UI 设计基线
+# OpsKeel 桌面 UI 设计基线
 
-2026-12-12 · 供桌面前端开发与视觉验收使用。依据用户当日确认的 [T008 交互原型](../outputs/T008/OpsWard.html) 和[产品设计](design.md)。
+2026-12-12 · 供桌面前端开发与视觉验收使用。依据用户当日确认的 [T008 交互原型](../outputs/T008/OpsKeel.html) 和[产品设计](design.md)。
 
 ## 离线预览
 
-在仓库副本中用浏览器打开 [OpsWard.html](../outputs/T008/OpsWard.html)。右下角「界面目录」可直达 30 个场景，右上角可切换浅色和深色。「设置 → 外观」还提供跟随系统选项。首次打开默认浅色。
+在仓库副本中用浏览器打开 [OpsKeel.html](../outputs/T008/OpsKeel.html)。右下角「界面目录」可直达 30 个场景，右上角可切换浅色和深色。「设置 → 外观」还提供跟随系统选项。首次打开默认浅色。
 
 [浅深色对照图集](../outputs/T008/Gallery.html) 按场景并排展示两套主题。点击缩略图查看 1200 × 800 原图，点击「打开交互预览」进入对应场景。复制图集时请保留整个 `outputs/T008/` 目录，包括 `Light/` 和 `Dark/` 的原始文件名。
 
@@ -33,6 +33,6 @@
 
 ## 版本与许可
 
-原型的 HTML 包含样式、交互逻辑和内嵌图标，可直接查看源文件。Lucide 和源自 Feather 的图标保留了 ISC 与 MIT 许可声明，见原型「设置 → 关于 OpsWard → 图标许可」。
+原型的 HTML 包含样式、交互逻辑和内嵌图标，可直接查看源文件。Lucide 和源自 Feather 的图标保留了 ISC 与 MIT 许可声明，见原型「设置 → 关于 OpsKeel → 图标许可」。
 
-确认版 `OpsWard.html` 的 SHA-256 为 `81fe93b7ef6f350653e687b6ef367070addb93bb219548bff37f890a7525f014`。
+确认版 `OpsKeel.html` 的 SHA-256 为 `81fe93b7ef6f350653e687b6ef367070addb93bb219548bff37f890a7525f014`。
