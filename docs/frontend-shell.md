@@ -1,8 +1,8 @@
-# OpsWard 桌面前端框架详细设计
+# OpsKeel 桌面前端框架详细设计
 
-2026-12-12 · [T010](../tasks/T010-frontend-shell.md) · A 档设计稿，待用户评审。目标是让用户从工作台找到目标、核对环境、打开工作区，并在需要时看到真实的操作和审批状态。
+2026-12-12 · [T010](../tasks/T010-frontend-shell.md) · A 档设计稿（2026-12-16 用户确认第 7 节范围）。目标是让用户从工作台找到目标、核对环境、打开工作区，并在需要时看到真实的操作和审批状态。
 
-依据 [T008 设计基线](ui-design.md)、[交互原型](../outputs/T008/OpsWard.html)、[浅深色图集](../outputs/T008/Gallery.html)、[T009 产品规划](product-roadmap.md) 和[能力与策略契约](20261212-capability-policy-contract.md) §1、§3–6、§8–9、§12–14。本文沿用九个一级入口和原有流程。下文的视图类型、文件划分和事件名均为提案，未修改共享契约。
+依据 [T008 设计基线](ui-design.md)、[交互原型](../outputs/T008/OpsKeel.html)、[浅深色图集](../outputs/T008/Gallery.html)、[T009 产品规划](product-roadmap.md) 和[能力与策略契约](20261212-capability-policy-contract.md) §1、§3–6、§8–9、§12–14。本文沿用九个一级入口和原有流程。下文的视图类型、文件划分和事件名均为提案，未修改共享契约。
 
 ## 1. 建议先交付什么
 
