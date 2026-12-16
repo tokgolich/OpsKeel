@@ -200,8 +200,8 @@ impl Visitor for NestedEffectVisitor<'_> {
     }
 }
 
-/// 仅在查询明确给出有限返回行数上限时返回 `true`；
-/// 单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1` 或 `FETCH ... PERCENT` 均不算有限行。
+/// 仅在查询明确给出可静态确认的非负整数返回行数上限时返回 `true`；
+/// 单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1`、`LIMIT (0 - 1)`、动态表达式或 `FETCH ... PERCENT` 均保守视为无界。
 fn has_finite_limit(q: &Query) -> bool {
     let limit_bounded = match &q.limit_clause {
         Some(LimitClause::LimitOffset {
@@ -225,13 +225,12 @@ fn has_finite_limit(q: &Query) -> bool {
 fn is_finite_limit_expr(expr: &Expr) -> bool {
     match expr {
         Expr::Nested(inner) => is_finite_limit_expr(inner),
-        Expr::Value(v) => !matches!(v.value, Value::Null),
         Expr::UnaryOp {
-            op: UnaryOperator::Minus,
-            ..
-        } => false,
-        Expr::Identifier(ident) => !ident.value.eq_ignore_ascii_case("ALL"),
-        _ => true,
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => is_finite_limit_expr(inner),
+        Expr::Value(v) => matches!(&v.value, Value::Number(n, _) if n.parse::<u64>().is_ok()),
+        _ => false,
     }
 }
 
@@ -616,10 +615,19 @@ mod tests {
             );
         }
 
-        // SQLite LIMIT -1 表示无上限 -> L1
-        let neg = assess_sql("SELECT * FROM fixture LIMIT -1", SqlDialect::Sqlite);
-        assert_eq!(neg.parsed(), ParseOutcome::Parsed);
-        assert_eq!(neg.level(), L1);
+        // SQLite LIMIT -1 与 LIMIT (0 - 1) 均不限制返回行数 -> L1
+        for sql in [
+            "SELECT * FROM fixture LIMIT -1",
+            "SELECT * FROM fixture LIMIT (0 - 1)",
+        ] {
+            let neg = assess_sql(sql, SqlDialect::Sqlite);
+            assert_eq!(neg.parsed(), ParseOutcome::Parsed, "{sql}");
+            assert_eq!(neg.level(), L1, "{sql}");
+            assert!(
+                neg.reasons().iter().any(|r| r.code() == C::FullTableScan),
+                "{sql}"
+            );
+        }
 
         // 有限 LIMIT（含 OFFSET、MySQL offset,limit、FETCH FIRST）仍为 L0
         assert_eq!(lvl("SELECT * FROM fixture LIMIT 10"), L0);

@@ -2,7 +2,7 @@
 id: T005
 title: opskeel-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
 owner: claude-subagent
-status: review
+status: done
 write_scope:
   - crates/opskeel-risk/
   - samples/risk/
@@ -30,10 +30,10 @@ reviewer: 用户
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [x] 契约第 6 节 29 条示例全部作为回归用例通过
 - [x] 至少 20 条绕过尝试用例，全部判定为不低于预期等级；无法正确判定的如实列出并默认按 ≥ L3 处理
-- [ ] 解析失败、未知命令、不可静态确定结构均落在安全侧（有测试）
+- [x] 解析失败、未知命令、不可静态确定结构均落在安全侧（有测试）
 - [x] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T005/acceptance-run.txt`
 - [x] 不修改 `write_scope` 以外的已有文件；Cargo.lock 冲突由 Lead 合并时重新生成
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
 - 2026-12-12｜claude-code（Lead）｜由 Lead 分配给 claude-subagent 并代为提交认领、创建 worktree（两个子代理并行，避免同时在 main 提交认领）。
@@ -82,3 +82,4 @@ reviewer: 用户
 
 ## 复查结论（Reviewer 填写）
 - 2026-12-12｜codex｜复查 a1b4c9e，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 68 项、risk 构建和 check-deps（15 个成员），均通过。核对 139 条样本分组与写入范围。新增边界实测见留言，现有回归通过仍有低估风险。复审时须覆盖以上三项并由 Lead 核对文档、规范及交接。
+- 2026-12-16｜codex（经 antigravity 按只读复查输出代记）｜复查 e73b4a8，**通过（可合并），高风险 0 项**。三项退回问题（嵌套查询行锁、未知 Shell 命令 L3、OFFSET/LIMIT ALL 判定）全部确认修复，新增测试有效性、146 条样本分组、`fmt` 与 `git diff main --check` 均通过；另提 1 条非阻断中风险建议（`is_finite_limit_expr` 仅将可确认的非负整数上限视为有限，防范 SQLite `LIMIT (0 - 1)` 绕过），已于合并前采纳补齐并补 `b-sql-23` 回归用例（共 147 条），全套门禁复跑通过。

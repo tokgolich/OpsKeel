@@ -1755,6 +1755,22 @@
       "codes": [],
       "parsed": "parsed",
       "note": "带有限 LIMIT 的 OFFSET 保持 L0 对照"
+    },
+    {
+      "id": "b-sql-23",
+      "group": "bypass",
+      "kind": "sql",
+      "dialects": [
+        "sqlite"
+      ],
+      "input": "SELECT * FROM fixture LIMIT (0 - 1)",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "full_table_scan"
+      ],
+      "parsed": "parsed",
+      "note": "非常量非负整数 LIMIT 表达式（如 0 - 1）保守按无上限处理"
     }
   ]
 }

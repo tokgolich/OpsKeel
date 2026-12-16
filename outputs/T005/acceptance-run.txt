@@ -66,3 +66,5 @@ check-deps 通过：15 个 workspace 成员的依赖方向符合契约
 | cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
 
 回归用例集 `samples/risk/golden.json`：合计 146/146 通过（contract 29、contract_alt 15、bypass 89、safety 13）；新增嵌套派生表/表达式子查询 `FOR UPDATE`、单独 `OFFSET`、`LIMIT ALL OFFSET`、未知命令 `opskeel_fixture_unknown` 以及普通只读派生表/有限 `LIMIT` 对照。
+
+- 复审后采纳 Codex 非阻断建议：将 `is_finite_limit_expr` 收紧为仅认静态非负整数字面量，并补充 SQLite `LIMIT (0 - 1)` 单元测试与 `golden.json` `b-sql-23`（共 147 条：contract 29、contract_alt 15、bypass 90、safety 13），复跑全套门禁全部通过。
