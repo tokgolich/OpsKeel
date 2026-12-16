@@ -4,7 +4,7 @@
 //! 安全约束：
 //! - 语法树含 ERROR / MISSING 节点 → `ParseOutcome::Failed`，至少 L3；
 //! - 命令名、关键参数含变量 / 命令替换等无法静态确定的部分 → `Partial`，至少 L3；
-//! - 未识别的命令按 L2（见 `shell_cmds` 模块说明）；
+//! - 未识别的命令按 L3（见 `shell_cmds` 模块说明）；
 //! - 递归分析 `bash -c '...'`、`eval`、here-doc 时有深度上限，超限按 L3 处理。
 
 use opskeel_core::{RiskAssessment, RiskCode, RiskLevel};
@@ -471,6 +471,22 @@ mod tests {
         }
         let a = assess_shell(&s);
         assert!(a.level() >= RiskLevel::L3);
+    }
+
+    #[test]
+    fn unknown_shell_command_is_at_least_l3_while_known_readonly_stays_l0() {
+        let unk = assess_shell("opskeel_fixture_unknown --flag");
+        assert_eq!(unk.parsed(), ParseOutcome::Parsed);
+        assert!(unk.level() >= RiskLevel::L3);
+        assert!(
+            unk.reasons()
+                .iter()
+                .any(|r| r.code() == RiskCode::UnknownCommand)
+        );
+
+        let ro = assess_shell("ls -la /tmp");
+        assert_eq!(ro.parsed(), ParseOutcome::Parsed);
+        assert_eq!(ro.level(), RiskLevel::L0);
     }
 
     fn shell_quote(s: &str) -> String {

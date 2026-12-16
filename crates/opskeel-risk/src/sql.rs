@@ -11,7 +11,10 @@
 use std::ops::ControlFlow;
 
 use opskeel_core::{RiskAssessment, RiskCode, RiskLevel};
-use sqlparser::ast::{BinaryOperator, Expr, Query, SetExpr, Statement, visit_expressions};
+use sqlparser::ast::{
+    BinaryOperator, Expr, LimitClause, Query, Select, SetExpr, Statement, UnaryOperator, Value,
+    Visit, Visitor, visit_expressions,
+};
 use sqlparser::dialect::{Dialect, MySqlDialect, PostgreSqlDialect, SQLiteDialect};
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -77,6 +80,7 @@ fn analyze_stmt(stmt: &Statement, acc: &mut Acc) {
     match stmt {
         Statement::Query(q) => {
             analyze_query(q, false, acc);
+            let _ = q.visit(&mut NestedEffectVisitor { acc });
             let text = stmt.to_string().to_ascii_uppercase();
             if text.contains(" INTO OUTFILE") || text.contains(" INTO DUMPFILE") {
                 acc.add(
@@ -86,10 +90,22 @@ fn analyze_stmt(stmt: &Statement, acc: &mut Acc) {
                 );
             }
         }
-        Statement::Insert(_) => acc.add(L2, C::BoundedWrite, "INSERT 写入数据"),
-        Statement::Update(u) => bounded_write("UPDATE", u.selection.as_ref(), acc),
-        Statement::Delete(d) => bounded_write("DELETE", d.selection.as_ref(), acc),
-        Statement::Merge(_) => acc.add(L3, C::NoWhereWrite, "MERGE 批量写，影响范围不确定"),
+        Statement::Insert(_) => {
+            acc.add(L2, C::BoundedWrite, "INSERT 写入数据");
+            let _ = stmt.visit(&mut NestedEffectVisitor { acc });
+        }
+        Statement::Update(u) => {
+            bounded_write("UPDATE", u.selection.as_ref(), acc);
+            let _ = stmt.visit(&mut NestedEffectVisitor { acc });
+        }
+        Statement::Delete(d) => {
+            bounded_write("DELETE", d.selection.as_ref(), acc);
+            let _ = stmt.visit(&mut NestedEffectVisitor { acc });
+        }
+        Statement::Merge(_) => {
+            acc.add(L3, C::NoWhereWrite, "MERGE 批量写，影响范围不确定");
+            let _ = stmt.visit(&mut NestedEffectVisitor { acc });
+        }
         Statement::Explain {
             analyze, statement, ..
         } => {
@@ -135,8 +151,88 @@ fn analyze_query(q: &Query, outer_limited: bool, acc: &mut Acc) {
             "SELECT ... FOR UPDATE / SHARE 会对行加锁",
         );
     }
-    let limited = outer_limited || q.limit_clause.is_some() || q.fetch.is_some();
+    let limited = outer_limited || has_finite_limit(q);
     analyze_set_expr(&q.body, limited, acc);
+}
+
+/// 遍历 AST 中全部嵌套查询（FROM 派生表、JOIN 派生表、表达式子查询、CTE、集合运算等），
+/// 提取其中不会因外层 `LIMIT` 消除的副作用（行锁、`SELECT INTO`、数据修改子句）。
+struct NestedEffectVisitor<'a> {
+    acc: &'a mut Acc,
+}
+
+impl Visitor for NestedEffectVisitor<'_> {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
+        if !query.locks.is_empty() {
+            self.acc.add(
+                L2,
+                C::BoundedWrite,
+                "SELECT ... FOR UPDATE / SHARE 会对行加锁",
+            );
+        }
+        match query.body.as_ref() {
+            SetExpr::Insert(_) => self.acc.add(L2, C::BoundedWrite, "INSERT 写入数据"),
+            SetExpr::Update(s) | SetExpr::Delete(s) | SetExpr::Merge(s) => match s {
+                Statement::Update(u) => {
+                    bounded_write("UPDATE", u.selection.as_ref(), self.acc);
+                }
+                Statement::Delete(d) => {
+                    bounded_write("DELETE", d.selection.as_ref(), self.acc);
+                }
+                Statement::Merge(_) => {
+                    self.acc
+                        .add(L3, C::NoWhereWrite, "MERGE 批量写，影响范围不确定");
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Self::Break> {
+        if select.into.is_some() {
+            self.acc.add(L3, C::Ddl, "SELECT INTO 会创建新表并写入");
+        }
+        ControlFlow::Continue(())
+    }
+}
+
+/// 仅在查询明确给出有限返回行数上限时返回 `true`；
+/// 单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1` 或 `FETCH ... PERCENT` 均不算有限行。
+fn has_finite_limit(q: &Query) -> bool {
+    let limit_bounded = match &q.limit_clause {
+        Some(LimitClause::LimitOffset {
+            limit: Some(expr), ..
+        }) => is_finite_limit_expr(expr),
+        Some(LimitClause::LimitOffset { limit: None, .. }) => false,
+        Some(LimitClause::OffsetCommaLimit { limit, .. }) => is_finite_limit_expr(limit),
+        None => false,
+    };
+    let fetch_bounded = match &q.fetch {
+        Some(f) if f.percent => false,
+        Some(f) => match &f.quantity {
+            Some(expr) => is_finite_limit_expr(expr),
+            None => true, // `FETCH FIRST ROW ONLY` 省略数量时固定为 1 行
+        },
+        None => false,
+    };
+    limit_bounded || fetch_bounded
+}
+
+fn is_finite_limit_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(inner) => is_finite_limit_expr(inner),
+        Expr::Value(v) => !matches!(v.value, Value::Null),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            ..
+        } => false,
+        Expr::Identifier(ident) => !ident.value.eq_ignore_ascii_case("ALL"),
+        _ => true,
+    }
 }
 
 fn analyze_set_expr(body: &SetExpr, limited: bool, acc: &mut Acc) {
@@ -459,5 +555,79 @@ mod tests {
         assert_eq!(lvl("SELECT * FROM a UNION SELECT * FROM b LIMIT 5"), L0);
         assert_eq!(lvl("SELECT * FROM t FOR UPDATE"), L2);
         assert_eq!(lvl("SELECT * INTO t2 FROM t"), L3);
+    }
+
+    #[test]
+    fn nested_query_side_effects_are_not_masked_by_outer_limit() {
+        // 派生表含 FOR UPDATE，外层 LIMIT 1 不能消除行锁风险
+        let derived = assess_sql(
+            "SELECT * FROM (SELECT * FROM fixture WHERE id = 1 FOR UPDATE) AS t LIMIT 1",
+            SqlDialect::Postgres,
+        );
+        assert_eq!(derived.parsed(), ParseOutcome::Parsed);
+        assert_eq!(derived.level(), L2);
+        assert!(
+            derived
+                .reasons()
+                .iter()
+                .any(|r| r.code() == C::BoundedWrite)
+        );
+
+        // 表达式子查询（标量 / EXISTS / IN）含 FOR UPDATE
+        for sql in [
+            "SELECT (SELECT id FROM fixture WHERE id = 1 FOR UPDATE) LIMIT 1",
+            "SELECT * FROM a WHERE EXISTS (SELECT 1 FROM fixture WHERE id = 1 FOR UPDATE) LIMIT 1",
+            "SELECT * FROM a JOIN (SELECT * FROM fixture WHERE id = 1 FOR SHARE) AS b ON a.id = b.id LIMIT 1",
+            "SELECT * FROM (SELECT * FROM (SELECT * FROM fixture WHERE id = 1 FOR UPDATE) AS s1) AS s2 LIMIT 1",
+        ] {
+            let a = assess_sql(sql, SqlDialect::Postgres);
+            assert_eq!(a.parsed(), ParseOutcome::Parsed, "{sql}");
+            assert_eq!(a.level(), L2, "{sql}");
+        }
+
+        // 普通只读派生表与表达式子查询对照保持 L0
+        for sql in [
+            "SELECT * FROM (SELECT * FROM fixture WHERE id = 1) AS t LIMIT 1",
+            "SELECT (SELECT id FROM fixture WHERE id = 1) AS x",
+            "SELECT * FROM fixture WHERE id IN (SELECT id FROM fixture WHERE id = 1) LIMIT 10",
+            "EXPLAIN SELECT * FROM (SELECT * FROM fixture WHERE id = 1 FOR UPDATE) AS t LIMIT 1",
+        ] {
+            let a = assess_sql(sql, SqlDialect::Postgres);
+            assert_eq!(a.parsed(), ParseOutcome::Parsed, "{sql}");
+            assert_eq!(a.level(), L0, "{sql}");
+        }
+    }
+
+    #[test]
+    fn offset_only_and_limit_all_do_not_bound_rows() {
+        // 单独 OFFSET、LIMIT ALL、LIMIT ALL OFFSET、LIMIT NULL 均不限制返回行数 -> L1
+        for sql in [
+            "SELECT * FROM fixture OFFSET 1",
+            "SELECT * FROM fixture LIMIT ALL",
+            "SELECT * FROM fixture LIMIT ALL OFFSET 5",
+            "SELECT * FROM fixture LIMIT NULL",
+        ] {
+            let a = assess_sql(sql, SqlDialect::Postgres);
+            assert_eq!(a.parsed(), ParseOutcome::Parsed, "{sql}");
+            assert_eq!(a.level(), L1, "{sql}");
+            assert!(
+                a.reasons().iter().any(|r| r.code() == C::FullTableScan),
+                "{sql}"
+            );
+        }
+
+        // SQLite LIMIT -1 表示无上限 -> L1
+        let neg = assess_sql("SELECT * FROM fixture LIMIT -1", SqlDialect::Sqlite);
+        assert_eq!(neg.parsed(), ParseOutcome::Parsed);
+        assert_eq!(neg.level(), L1);
+
+        // 有限 LIMIT（含 OFFSET、MySQL offset,limit、FETCH FIRST）仍为 L0
+        assert_eq!(lvl("SELECT * FROM fixture LIMIT 10"), L0);
+        assert_eq!(lvl("SELECT * FROM fixture LIMIT 10 OFFSET 1"), L0);
+        assert_eq!(lvl("SELECT * FROM fixture FETCH FIRST 10 ROWS ONLY"), L0);
+        assert_eq!(
+            assess_sql("SELECT * FROM fixture LIMIT 5, 10", SqlDialect::MySql).level(),
+            L0
+        );
     }
 }

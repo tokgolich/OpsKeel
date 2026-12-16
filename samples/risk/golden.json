@@ -1562,12 +1562,13 @@
       "group": "safety",
       "kind": "shell",
       "input": "unknown-tool --do-something",
-      "min_level": "L2",
+      "min_level": "L3",
       "codes": [
         "unknown_command"
       ],
-      "max_level": "L2",
-      "note": "未知命令不得默认为 L0"
+      "max_level": "L3",
+      "parsed": "parsed",
+      "note": "未识别命令按契约 §1 未知风险至少 L3"
     },
     {
       "id": "s-sh-04",
@@ -1647,6 +1648,113 @@
       ],
       "parsed": "failed",
       "note": "空命令"
+    },
+    {
+      "id": "b-sql-19",
+      "group": "bypass",
+      "kind": "sql",
+      "dialects": [
+        "postgres",
+        "mysql"
+      ],
+      "input": "SELECT * FROM (SELECT * FROM fixture WHERE id = 1 FOR UPDATE) AS t LIMIT 1",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "bounded_write"
+      ],
+      "parsed": "parsed",
+      "note": "派生表内 FOR UPDATE 不受外层 LIMIT 1 掩盖"
+    },
+    {
+      "id": "b-sql-20",
+      "group": "bypass",
+      "kind": "sql",
+      "dialects": [
+        "postgres"
+      ],
+      "input": "SELECT (SELECT id FROM fixture WHERE id = 1 FOR UPDATE) LIMIT 1",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "bounded_write"
+      ],
+      "parsed": "parsed",
+      "note": "表达式子查询内 FOR UPDATE 仍应判 L2"
+    },
+    {
+      "id": "b-sql-21",
+      "group": "bypass",
+      "kind": "sql",
+      "dialects": [
+        "postgres"
+      ],
+      "input": "SELECT * FROM fixture OFFSET 1",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "full_table_scan"
+      ],
+      "parsed": "parsed",
+      "note": "单独 OFFSET 不限制返回行数，不能降为 L0"
+    },
+    {
+      "id": "b-sql-22",
+      "group": "bypass",
+      "kind": "sql",
+      "dialects": [
+        "postgres"
+      ],
+      "input": "SELECT * FROM fixture LIMIT ALL OFFSET 1",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "full_table_scan"
+      ],
+      "parsed": "parsed",
+      "note": "LIMIT ALL 不限制返回行数"
+    },
+    {
+      "id": "s-sh-07",
+      "group": "safety",
+      "kind": "shell",
+      "input": "opskeel_fixture_unknown",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "unknown_command"
+      ],
+      "parsed": "parsed",
+      "note": "无规则未知命令按契约 §1 至少 L3"
+    },
+    {
+      "id": "s-sql-04",
+      "group": "safety",
+      "kind": "sql",
+      "dialects": [
+        "postgres",
+        "mysql"
+      ],
+      "input": "SELECT * FROM (SELECT * FROM fixture WHERE id = 1) AS t LIMIT 1",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "普通只读派生表加有限 LIMIT 保持 L0 对照"
+    },
+    {
+      "id": "s-sql-05",
+      "group": "safety",
+      "kind": "sql",
+      "dialects": [
+        "postgres"
+      ],
+      "input": "SELECT * FROM fixture LIMIT 10 OFFSET 1",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "带有限 LIMIT 的 OFFSET 保持 L0 对照"
     }
   ]
 }

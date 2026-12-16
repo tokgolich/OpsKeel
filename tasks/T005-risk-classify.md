@@ -2,7 +2,7 @@
 id: T005
 title: opskeel-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
 owner: claude-subagent
-status: in-progress
+status: review
 write_scope:
   - crates/opskeel-risk/
   - samples/risk/
@@ -57,6 +57,12 @@ reviewer: 用户
     4. SQL：用户自定义函数、存储过程、触发器的副作用无法识别（`CALL` / `DO` 判 L3）；WHERE 恒真只识别常量表达式、`OR` 常量、`x = x`，`id > 0` 这类宽条件需靠行数阈值兜底；方言不支持的语法（如 PostgreSQL / SQLite 方言下的 `GRANT ... TO 'app'@'%'`）走关键字兜底，等级正确但 `parsed = failed`。
     5. Python / Perl / Node 等解释器的内联代码与脚本文件不做内容分析，一律 L3；Redis `EVAL` 脚本只做关键字扫描。
     6. 偏严之处（安全侧，可能带来审批噪音）：任何非 /tmp 的绝对路径递归删除判 L4；重定向 / cp 等写入目标含变量判 L3；`sudo` 对 L0/L1 命令也 +1。
+- 2026-12-16｜antigravity（受 Lead 指令接手返工）｜同步 `main` 完成 `opsward-risk → opskeel-risk` 改名适配，并按 Codex 退回意见先写失败测试复现再修复三项问题，状态 `in-progress → review`：
+  - 先写失败测试在旧代码上实跑全部红灯复现：`nested_query_side_effects_are_not_masked_by_outer_limit`（派生表 `FOR UPDATE` 返回 `L0`）、`unknown_shell_command_is_at_least_l3_while_known_readonly_stays_l0`（未知命令返回 `L2`）、`offset_only_and_limit_all_do_not_bound_rows`（`OFFSET 1` 返回 `L0`）。
+  - **修复 1（嵌套查询行锁）**：`sql.rs` 引入 `NestedEffectVisitor` 遍历整棵 AST 中派生表、JOIN 派生表、表达式子查询及嵌套 DML 的副作用并取最高等级（普通 `EXPLAIN` 保持只读）。
+  - **修复 2（未知 Shell 命令）**：`shell_cmds.rs` 未识别命令由 `L2` 提升至 `L3`（保留 `unknown_command`），同步更新 `lib.rs`、`shell.rs`、`shell_cmds.rs` 注释及 `s-sh-03` 期望；已确认只读命令保持 `L0`。
+  - **修复 3（OFFSET / LIMIT ALL）**：`sql.rs` 新增 `has_finite_limit` 精确区分有限 `LIMIT`/`FETCH` 与单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1`、`FETCH ... PERCENT`。
+  - **自检**：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 告警）、`cargo test --workspace`（102 个全过：opskeel-risk 单元 21 + golden 2，146 条用例全过）、`cargo run -p xtask -- check-deps`（15 成员）均退出码 0，详见 `outputs/T005/acceptance-run.txt`。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 - 2026-12-12｜claude-subagent → Lead｜T005 交 review，以下需 Lead 决策：
@@ -71,6 +77,8 @@ reviewer: 用户
   1. **高优先级 · 嵌套查询漏掉行锁**。`sql.rs:125–179` 遍历了 WITH 和集合运算，未遍历 FROM 派生表中的 Query。Postgres 下 `SELECT * FROM fixture WHERE id=1 FOR UPDATE` 是 L2，放在 `SELECT * FROM (...) AS t LIMIT 1` 内变成 L0，均为 Parsed。外层限制返回条数不能消除内层加锁。请遍历所有嵌套查询，取副作用最高等级，补派生表和表达式子查询测试，保留普通只读对照。
   2. **高优先级 · 未知风险被当成有界写**。`shell_cmds.rs:955–959` 对无规则的 `opsward_fixture_unknown` 实测 L2 / Parsed。契约 §1 要求未知风险按高风险处理，§5.1 中自动主体在开发、测试环境对 L2 直接放行。请将未知命令最低设为 L3，保留 unknown_command 理由，更新对应期望及模块说明，已确认的只读命令不受影响。
   3. **中优先级 · 偏移量不限制返回行数**。`sql.rs:138` 把任何 limit_clause 当作上限。Postgres 下 `SELECT * FROM fixture` 为 L1，追加 `OFFSET 1` 后变成 L0。请识别是否真的给出上限，补 OFFSET 单独出现、LIMIT ALL 和有限 LIMIT 的对照。契约 §6.4 的自动限行仍由执行端独立处理。
+- 2026-12-16｜Lead（用户，由 antigravity 代记）｜对前任留言区 1～5 项决议：① 暂不扩 `opskeel-core` 理由码，复用现有码；② `full_table_scan` 保持仅附于“无 WHERE/恒真且无 LIMIT”查询；③ `sudo` 保持对任意命令 +1；④ 接受 `reboot`/L3、`docker volume rm`/L4，未知 Shell 命令按契约升为 L3；⑤ 接受 `tree-sitter 0.27.x` 与 `ar_archive_writer`（`Apache-2.0 WITH LLVM-exception`）依赖。
+- 2026-12-16｜antigravity → Reviewer｜已按复查意见先写失败测试复现再完成三项修复与 `opskeel-risk` 改名适配，回归集扩至 146 条，全套门禁 102/102 通过，请复审。
 
 ## 复查结论（Reviewer 填写）
 - 2026-12-12｜codex｜复查 a1b4c9e，**未通过，退回 in-progress**。独立运行 fmt、clippy（拒绝告警）、workspace 测试 68 项、risk 构建和 check-deps（15 个成员），均通过。核对 139 条样本分组与写入范围。新增边界实测见留言，现有回归通过仍有低估风险。复审时须覆盖以上三项并由 Lead 核对文档、规范及交接。

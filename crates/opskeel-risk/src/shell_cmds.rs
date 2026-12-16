@@ -4,9 +4,9 @@
 //! `timeout`、`xargs` 等）再按真实命令名判定；命令名按 basename 且不区分大小写匹配，
 //! 因此 `/bin/rm`、`\rm`、`"r"m`、`RM` 都按 `rm` 处理。
 //!
-//! 未识别命令取 **L2**（`unknown_command`）。取值理由：未知二进制可能写文件或改状态，不能视为只读
-//! （L0/L1）；按契约 5.1 判定矩阵，L2 已足以让“自动主体 · 生产”默认拒绝、人工操作需确认，
-//! 又不至于把大量常见的无害工具（如 `jq`、`openssl version`）全部抬到 L3 造成审批疲劳。
+//! 未识别命令取 **L3**（`unknown_command`）。取值理由：按契约第 1 节“未知风险按高风险处理”，
+//! 且按契约 5.1 判定矩阵，自动主体在开发/测试环境会对 L2 直接放行，故未识别二进制不得低于 L3；
+//! 已确认的只读命令不受影响。
 
 use opskeel_core::{RiskCode, RiskLevel};
 
@@ -953,9 +953,9 @@ pub(crate) fn analyze_argv(argv: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
         _ if INFO_CMDS.contains(&n) => {}
 
         _ => acc.add(
-            L2,
+            L3,
             C::UnknownCommand,
-            format!("未识别的命令 {}，按有界写处理", short(n)),
+            format!("未识别的命令 {}，按高风险处理", short(n)),
         ),
     }
     false

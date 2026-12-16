@@ -45,3 +45,24 @@
 ## 4. cargo run -p xtask -- check-deps
 退出码 0：
 check-deps 通过：15 个 workspace 成员的依赖方向符合契约
+
+
+## 返工（2026-12-16，antigravity 接手：同步 main 改名适配 + 修复 Codex 退回三项）
+
+改动：
+- 同步 `main`（含 OpsKeel 改名、2026-12-13 规范升级、T010 与 T006），归位 `crates/opskeel-risk/` 并重生成 `Cargo.lock`（`tree-sitter` 锁为 `0.27.3`）。
+- 修复三项退回问题（均先在旧代码上实跑测试复现失败后再修）：
+  1. 嵌套查询漏行锁：`sql.rs` 新增 `NestedEffectVisitor`（实现 `sqlparser::ast::Visitor`），遍历所有派生表、JOIN 派生表、表达式子查询与嵌套 DML，汇总行锁 / `SELECT INTO` / 嵌套写副作用取最高等级（普通 `EXPLAIN` 保持只读）；
+  2. 未知 Shell 命令低估：`shell_cmds.rs:955–959` 将未识别命令由 `L2` 提升为 `L3`（保留 `unknown_command`），并同步更新 `lib.rs` / `shell.rs` / `shell_cmds.rs` 注释及 `golden.json` `s-sh-03` 期望；
+  3. `OFFSET` 单独出现与 `LIMIT ALL` 误判有限行：`sql.rs` 新增 `has_finite_limit` / `is_finite_limit_expr`，仅在存在有限正上限时视为有界，排除单独 `OFFSET`、`LIMIT ALL`、`LIMIT NULL`、`LIMIT -1` 及 `FETCH ... PERCENT`。
+
+实跑结果（worktree 根目录）：
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 102 个通过，0 失败；opskeel-risk 23 个（单元 21、golden 2） |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+回归用例集 `samples/risk/golden.json`：合计 146/146 通过（contract 29、contract_alt 15、bypass 89、safety 13）；新增嵌套派生表/表达式子查询 `FOR UPDATE`、单独 `OFFSET`、`LIMIT ALL OFFSET`、未知命令 `opskeel_fixture_unknown` 以及普通只读派生表/有限 `LIMIT` 对照。
