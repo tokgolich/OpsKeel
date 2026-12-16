@@ -1,4 +1,4 @@
-# OpsWard 产品设计
+# OpsKeel 产品设计
 
 > 版本：v0.2（2026-12-12，按 T002 调研修订第 3、9 节）
 > 来源：对竞品 Xboard（xboard.com.cn，v2.1.0）的官网文案、公开版本接口与客户端二进制的静态分析，加上产品构想。标注“判断”的内容为个人观点，立项前需复核。
@@ -15,7 +15,7 @@
 
 ## 2. 竞品 Xboard 的缺陷与对应设计
 
-| Xboard 现状（已核实） | OpsWard 做法 |
+| Xboard 现状（已核实） | OpsKeel 做法 |
 |---|---|
 | AI 只调用 `/chat/completions` 生成文本，没有 tool_calls / 函数调用 | 带工具调用的多步 Agent：计划 → 审批 → 执行 → 验证 |
 | 没有 MCP、ACP 协议实现，只能配 API Key（DeepSeek / 通义 / OpenAI） | 双向开放协议（见第 3 节） |
@@ -44,7 +44,7 @@ Xboard 值得借鉴的点：体积小（Tauri，约 20 MB）、本地优先、BY
 
 ### 协议接入
 
-1. **MCP Server**：让 Claude Code、Codex、Cursor 直接使用 OpsWard 里管理的数据库和服务器连接，受同一套权限策略约束。**默认只暴露只读能力**，写能力按“客户端 × 连接”逐项授权（比 XPipe 的全局总开关更细）。
+1. **MCP Server**：让 Claude Code、Codex、Cursor 直接使用 OpsKeel 里管理的数据库和服务器连接，受同一套权限策略约束。**默认只暴露只读能力**，写能力按“客户端 × 连接”逐项授权（比 XPipe 的全局总开关更细）。
 2. **MCP Client**：挂载用户自己的 MCP（Jira、Grafana、K8s、飞书等），内置 Agent 一起调用。
 3. **ACP Client**：Agent 的大脑可换成 Claude Code、Codex、Gemini CLI，复用用户已有订阅。
 4. **模型自带**：OpenAI 兼容、Anthropic 兼容、Ollama 等本地模型、国产模型。
@@ -77,6 +77,8 @@ Xboard 值得借鉴的点：体积小（Tauri，约 20 MB）、本地优先、BY
 - **审计日志**：记录主体（人 / 内置 Agent / 哪个外部 Agent）、时间、连接、操作、结果，可检索导出。
 
 ## 6. MVP（约 3 个月）
+
+新增功能的建议顺序、版本依赖与验收场景见[产品规划与优先级](product-roadmap.md)。下列范围保持不变，候选扩展需单独确认。
 
 只做三件事：
 1. **数据库**：MySQL、PostgreSQL、SQLite、Redis——结构浏览、查询、编辑、导入导出。
@@ -118,7 +120,7 @@ AI 推理成本主要由 BYOK 与 ACP（用户自有订阅）承担。
 ## 9. 竞争与风险
 
 - 竞品：XPipe、mayfly-go、Chat2DB、Wave Terminal、Warp、DBeaver、Tabby、Electerm、Xboard 等，数据见 `docs/20261212-oss-landscape.md`。
-- 判断（2026-12-12 调研修正）：并非空白。XPipe 已有内置 MCP Server（默认只读、写工具总开关），mayfly-go 已有终端 / API / AI Agent 三入口统一拦截（Web 平台、正则黑名单），Chat2DB 已有 Agent + 外部 MCP（偏数据库）。OpsWard 的差异在于同时做到：本地优先的桌面端、数据库与服务器同等深度、细粒度策略引擎（逐条解析风险、事务预览、脱敏、全入口审计）、支持 ACP。护城河在策略引擎的精细程度，而不是“有 MCP”本身。
+- 判断（2026-12-12 调研修正）：并非空白。XPipe 已有内置 MCP Server（默认只读、写工具总开关），mayfly-go 已有终端 / API / AI Agent 三入口统一拦截（Web 平台、正则黑名单），Chat2DB 已有 Agent + 外部 MCP（偏数据库）。OpsKeel 的差异在于同时做到：本地优先的桌面端、数据库与服务器同等深度、细粒度策略引擎（逐条解析风险、事务预览、脱敏、全入口审计）、支持 ACP。护城河在策略引擎的精细程度，而不是“有 MCP”本身。
 - 主要风险：AI 误操作导致事故（对策：生产默认只读 + 审批 + 预览）；范围失控（对策：MVP 守住三件事）。
 - 护城河：成为“外部 Agent 操作基础设施的安全网关”——连接、权限、审计、上下文都在这里，换模型也离不开。
 

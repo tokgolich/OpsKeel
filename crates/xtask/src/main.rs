@@ -1,12 +1,12 @@
-//! OpsWard 工程自检工具。
+//! OpsKeel 工程自检工具。
 //!
 //! 用法：`cargo run -p xtask -- check-deps`
 //!
 //! `check-deps` 守护 `docs/20261212-capability-policy-contract.md` 第 2 节的 crate 依赖方向：
 //! 用 `cargo tree` 读取每个 workspace 成员的**直接**依赖（normal / build / dev，全部目标平台），
-//! 再与下方白名单比对。重点约束：入口（opsward-agent / opsward-mcp / opsward-acp /
-//! opsward-cli / opsward-app）只依赖 opsward-core 与 opsward-dispatch，不得直接依赖
-//! opsward-caps 或 opsward-conn。新增 workspace 成员必须先在白名单登记，否则检查失败。
+//! 再与下方白名单比对。重点约束：入口（opskeel-agent / opskeel-mcp / opskeel-acp /
+//! opskeel-cli / opskeel-app）只依赖 opskeel-core 与 opskeel-dispatch，不得直接依赖
+//! opskeel-caps 或 opskeel-conn。新增 workspace 成员必须先在白名单登记，否则检查失败。
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -14,53 +14,53 @@ use std::process::{Command, ExitCode};
 
 /// 入口 crate：只允许经 Dispatcher 调用能力。
 const ENTRY_CRATES: &[&str] = &[
-    "opsward-agent",
-    "opsward-mcp",
-    "opsward-acp",
-    "opsward-cli",
-    "opsward-app",
+    "opskeel-agent",
+    "opskeel-mcp",
+    "opskeel-acp",
+    "opskeel-cli",
+    "opskeel-app",
 ];
 
 /// 入口 crate 明令禁止直接依赖的内部 crate。
-const ENTRY_FORBIDDEN: &[&str] = &["opsward-caps", "opsward-conn"];
+const ENTRY_FORBIDDEN: &[&str] = &["opskeel-caps", "opskeel-conn"];
 
 /// 每个内部 crate 允许直接依赖的内部 crate（白名单）。
 fn allowed_internal_deps() -> BTreeMap<&'static str, &'static [&'static str]> {
-    const CORE: &[&str] = &["opsward-core"];
-    const ENTRY: &[&str] = &["opsward-core", "opsward-dispatch"];
+    const CORE: &[&str] = &["opskeel-core"];
+    const ENTRY: &[&str] = &["opskeel-core", "opskeel-dispatch"];
     BTreeMap::from([
-        ("opsward-core", &[] as &[&str]),
-        ("opsward-vault", CORE),
-        ("opsward-conn", &["opsward-core", "opsward-vault"]),
-        ("opsward-risk", CORE),
-        ("opsward-policy", CORE),
-        ("opsward-audit", CORE),
-        ("opsward-redact", CORE),
+        ("opskeel-core", &[] as &[&str]),
+        ("opskeel-vault", CORE),
+        ("opskeel-conn", &["opskeel-core", "opskeel-vault"]),
+        ("opskeel-risk", CORE),
+        ("opskeel-policy", CORE),
+        ("opskeel-audit", CORE),
+        ("opskeel-redact", CORE),
         // 能力层不得接触凭据：只能通过连接层拿到已建立的连接（用户 2026-12-12 确认）
-        ("opsward-caps", &["opsward-core", "opsward-conn"]),
+        ("opskeel-caps", &["opskeel-core", "opskeel-conn"]),
         (
-            "opsward-dispatch",
+            "opskeel-dispatch",
             &[
-                "opsward-core",
-                "opsward-vault",
-                "opsward-risk",
-                "opsward-policy",
-                "opsward-audit",
-                "opsward-redact",
-                "opsward-caps",
+                "opskeel-core",
+                "opskeel-vault",
+                "opskeel-risk",
+                "opskeel-policy",
+                "opskeel-audit",
+                "opskeel-redact",
+                "opskeel-caps",
             ],
         ),
-        ("opsward-agent", ENTRY),
-        ("opsward-mcp", ENTRY),
-        ("opsward-acp", ENTRY),
-        ("opsward-cli", ENTRY),
-        ("opsward-app", ENTRY),
+        ("opskeel-agent", ENTRY),
+        ("opskeel-mcp", ENTRY),
+        ("opskeel-acp", ENTRY),
+        ("opskeel-cli", ENTRY),
+        ("opskeel-app", ENTRY),
         ("xtask", &[]),
     ])
 }
 
 fn is_internal(name: &str) -> bool {
-    name.starts_with("opsward-") || name == "xtask"
+    name.starts_with("opskeel-") || name == "xtask"
 }
 
 /// 解析 `cargo tree --prefix depth --depth 1` 的输出：成员名 → 直接依赖包名集合。
@@ -111,7 +111,7 @@ fn check(graph: &BTreeMap<String, BTreeSet<String>>) -> Vec<String> {
         for dep in deps.iter().filter(|d| is_internal(d)) {
             if ENTRY_CRATES.contains(&krate.as_str()) && ENTRY_FORBIDDEN.contains(&dep.as_str()) {
                 violations.push(format!(
-                    "{krate} → {dep}：入口不得直接依赖能力实现或连接层，只能经 opsward-dispatch"
+                    "{krate} → {dep}：入口不得直接依赖能力实现或连接层，只能经 opskeel-dispatch"
                 ));
             } else if !allow.contains(&dep.as_str()) {
                 violations.push(format!(
@@ -197,11 +197,11 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = "\
-0opsward-agent v0.1.0 (/ws/crates/opsward-agent)
-1opsward-core v0.1.0 (/ws/crates/opsward-core)
-1opsward-dispatch v0.1.0 (/ws/crates/opsward-dispatch)
+0opskeel-agent v0.1.0 (/ws/crates/opskeel-agent)
+1opskeel-core v0.1.0 (/ws/crates/opskeel-core)
+1opskeel-dispatch v0.1.0 (/ws/crates/opskeel-dispatch)
 
-0opsward-core v0.1.0 (/ws/crates/opsward-core)
+0opskeel-core v0.1.0 (/ws/crates/opskeel-core)
 ";
 
     fn graph_of(edges: &[(&str, &[&str])]) -> BTreeMap<String, BTreeSet<String>> {
@@ -217,8 +217,8 @@ mod tests {
         assert_eq!(
             graph,
             graph_of(&[
-                ("opsward-agent", &["opsward-core", "opsward-dispatch"]),
-                ("opsward-core", &[]),
+                ("opskeel-agent", &["opskeel-core", "opskeel-dispatch"]),
+                ("opskeel-core", &[]),
             ])
         );
     }
@@ -227,7 +227,7 @@ mod tests {
     fn entry_depending_on_caps_or_conn_is_rejected() {
         for entry in ENTRY_CRATES {
             for forbidden in ENTRY_FORBIDDEN {
-                let graph = graph_of(&[(entry, &["opsward-core", forbidden])]);
+                let graph = graph_of(&[(entry, &["opskeel-core", forbidden])]);
                 let violations = check(&graph);
                 assert_eq!(violations.len(), 1, "{entry} → {forbidden} 应被拒绝");
                 assert!(violations[0].contains("入口不得直接依赖"));
@@ -238,15 +238,15 @@ mod tests {
     #[test]
     fn reverse_or_unknown_edges_are_rejected() {
         let graph = graph_of(&[
-            ("opsward-core", &["opsward-dispatch"]),
-            ("opsward-new", &[]),
+            ("opskeel-core", &["opskeel-dispatch"]),
+            ("opskeel-new", &[]),
         ]);
         assert_eq!(check(&graph).len(), 2);
     }
 
     #[test]
     fn third_party_deps_are_ignored() {
-        let graph = graph_of(&[("opsward-cli", &["clap", "opsward-core"])]);
+        let graph = graph_of(&[("opskeel-cli", &["clap", "opskeel-core"])]);
         assert!(check(&graph).is_empty());
     }
 

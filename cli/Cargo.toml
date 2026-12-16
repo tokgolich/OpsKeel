@@ -1,19 +1,19 @@
 [package]
-name = "opsward-cli"
-description = "OpsWard（维卫）命令行入口"
+name = "opskeel-cli"
+description = "OpsKeel（维卫）命令行入口"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [[bin]]
-name = "opsward"
+name = "opskeel"
 path = "src/main.rs"
 
-# 入口 crate：按契约只允许依赖 opsward-core 与 opsward-dispatch。
+# 入口 crate：按契约只允许依赖 opskeel-core 与 opskeel-dispatch。
 [dependencies]
-opsward-core.workspace = true
-opsward-dispatch.workspace = true
+opskeel-core.workspace = true
+opskeel-dispatch.workspace = true
 clap = { version = "4.6", features = ["derive"] }
 
 [lints]

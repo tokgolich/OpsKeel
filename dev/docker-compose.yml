@@ -1,17 +1,17 @@
-# OpsWard 本地开发测试环境（仅供本机开发与测试）。
+# OpsKeel 本地开发测试环境（仅供本机开发与测试）。
 # 红线：所有端口只绑定 127.0.0.1；凭据一律为占位值，与仓库根 .env.example 对应；
 # 严禁把这里的地址或凭据替换为任何真实 / 生产 / 他人环境。
 #
 # 启动：docker compose -f dev/docker-compose.yml up -d
 # 停止：docker compose -f dev/docker-compose.yml down        （加 -v 同时清空数据卷）
 
-name: opsward-dev
+name: opskeel-dev
 
 services:
   mysql:
     image: mysql:8.4
     environment:
-      MYSQL_DATABASE: opsward_test
+      MYSQL_DATABASE: opskeel_test
       MYSQL_USER: test
       MYSQL_PASSWORD: change-me
       MYSQL_ROOT_PASSWORD: change-me-root
@@ -28,7 +28,7 @@ services:
   postgres:
     image: postgres:16
     environment:
-      POSTGRES_DB: opsward_test
+      POSTGRES_DB: opskeel_test
       POSTGRES_USER: test
       POSTGRES_PASSWORD: change-me
     ports:
@@ -36,14 +36,14 @@ services:
     volumes:
       - pg-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U test -d opsward_test"]
+      test: ["CMD-SHELL", "pg_isready -U test -d opskeel_test"]
       interval: 5s
       timeout: 5s
       retries: 20
 
   redis:
     image: redis:7
-    # 与 .env.example 的 OPSWARD_TEST_REDIS_URL 一致：本地无密码，仅监听容器内网并只映射到 127.0.0.1。
+    # 与 .env.example 的 OPSKEEL_TEST_REDIS_URL 一致：本地无密码，仅监听容器内网并只映射到 127.0.0.1。
     command: ["redis-server", "--appendonly", "no"]
     ports:
       - "127.0.0.1:6379:6379"

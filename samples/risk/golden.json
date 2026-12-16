@@ -1,5 +1,5 @@
 {
-  "description": "opsward-risk 风险分级回归用例集（T005）。group：contract=契约第 6 节 29 条示例；contract_alt=契约同一行的并列示例；bypass=绕过尝试；safety=安全侧兜底。每条校验：实际等级 >= min_level（给出 max_level 时还须 <= max_level），理由码包含 codes 中全部项，给出 parsed 时解析结果一致。SQL 用例未写 dialects 时在 mysql / postgres / sqlite 三种方言下逐一校验。",
+  "description": "opskeel-risk 风险分级回归用例集（T005）。group：contract=契约第 6 节 29 条示例；contract_alt=契约同一行的并列示例；bypass=绕过尝试；safety=安全侧兜底。每条校验：实际等级 >= min_level（给出 max_level 时还须 <= max_level），理由码包含 codes 中全部项，给出 parsed 时解析结果一致。SQL 用例未写 dialects 时在 mysql / postgres / sqlite 三种方言下逐一校验。",
   "cases": [
     {
       "id": "c-sql-01",

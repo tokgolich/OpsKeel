@@ -1,10 +1,10 @@
 ---
 id: T005
-title: opsward-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
+title: opskeel-risk 风险分级（SQL / Shell / Redis，契约第 6 节）
 owner: claude-subagent
 status: in-progress
 write_scope:
-  - crates/opsward-risk/
+  - crates/opskeel-risk/
   - samples/risk/
   - Cargo.lock
   - outputs/T005/
@@ -16,7 +16,7 @@ reviewer: 用户
 ---
 
 ## 背景与目标
-按契约第 6 节实现纯函数式风险分析：输入语句或命令文本与方言，输出 `opsward_core::RiskAssessment`。不连接任何数据库或服务器。
+按契约第 6 节实现纯函数式风险分析：输入语句或命令文本与方言，输出 `opskeel_core::RiskAssessment`。不连接任何数据库或服务器。
 
 范围：
 - SQL：用 sqlparser 解析 MySQL / PostgreSQL / SQLite 方言；多语句取最高；无 WHERE 写、DDL、TRUNCATE、DROP、GRANT 等按契约分级；解析失败 ≥ L3；无 LIMIT 的 SELECT 标出 `full_table_scan` 类原因（供策略层自动加 LIMIT）。
@@ -25,7 +25,7 @@ reviewer: 用户
 - 影响行数阈值升级（契约 6.1 第 5 条）提供接口，行数由调用方传入（本任务不执行 EXPLAIN）。
 - 回归用例集：把契约第 6 节全部示例（29 条：SQL 12、Shell 12、Redis 5）写成 `samples/risk/golden.toml`（或 JSON），测试逐条校验等级与原因；另补充至少 20 条绕过尝试（大小写、注释、多余空白、引号拼接、换行、反斜杠续行、别名命令如 `\rm`、`command rm` 等）。
 
-依赖：只允许 sqlparser、tree-sitter、tree-sitter-bash（契约第 15 节已确认），以及 serde / serde_json / toml 中解析用例集所需的最少项（toml 若需要，先在留言区申请，未批准前用 JSON）。声明在 `crates/opsward-risk/Cargo.toml`。
+依赖：只允许 sqlparser、tree-sitter、tree-sitter-bash（契约第 15 节已确认），以及 serde / serde_json / toml 中解析用例集所需的最少项（toml 若需要，先在留言区申请，未批准前用 JSON）。声明在 `crates/opskeel-risk/Cargo.toml`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
 - [x] 契约第 6 节 29 条示例全部作为回归用例通过

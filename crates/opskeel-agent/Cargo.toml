@@ -1,0 +1,13 @@
+[package]
+name = "opskeel-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+opskeel-core.workspace = true
+opskeel-dispatch.workspace = true
+
+[lints]
+workspace = true

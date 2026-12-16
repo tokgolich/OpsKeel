@@ -6,7 +6,8 @@
 - **依据**：`docs/design.md` 第 3、5 节；`docs/20261212-oss-landscape.md`（竞品与依赖数据）。
 - **修订记录**：
   - 2026-12-12 用户确认，ID 类型由 ULID 改为 UUID v7（`uuid` crate，按时间排序），下文 `Uuid` 均指 v7。
-  - 2026-12-12 用户确认（T004 实现时提出）：`RiskReason` 改为理由码 + 说明；CLI 一律按自动主体；新增 `InvokeRequest`，`InvokeCtx` 字段私有、环境只能由 Dispatcher 填入。以 `crates/opsward-core` 的实现为准。
+  - 2026-12-12 用户确认（T006 实现时提出）：主体标签规则由 core `Principal::label()` 统一生成；审计新增 `grant_id` 列；未注册能力记为 `meta.unknown`；`prev_hash` 唯一索引；链尾截断需外部锚点（T007）。
+  - 2026-12-12 用户确认（T004 实现时提出）：`RiskReason` 改为理由码 + 说明；CLI 一律按自动主体；新增 `InvokeRequest`，`InvokeCtx` 字段私有、环境只能由 Dispatcher 填入。以 `crates/opskeel-core` 的实现为准。
 - **约定**：下文 Rust 代码是**类型草案**，表达字段与职责，不是最终实现；名称可在实现时微调，但语义变更须走契约修订。
 
 ## 1. 设计原则
@@ -21,21 +22,21 @@
 
 ```text
 crates/
-├── opsward-core      # 共享类型：Capability、Principal、ConnectionRef、RiskLevel、Decision、错误类型
-├── opsward-vault     # 凭据：系统钥匙串读写；连接配置（不含明文）
-├── opsward-conn      # 连接层：mysql / postgres / sqlite / redis / ssh / sftp
-├── opsward-risk      # 风险分析：SQL 解析、shell 解析、规则表
-├── opsward-policy    # 策略引擎：规则加载、判定、审批队列
-├── opsward-audit     # 审计：SQLite 存储、哈希链、检索
-├── opsward-redact    # 脱敏：发给模型和外部客户端前的输出过滤
-├── opsward-caps      # 能力实现：db.* / redis.* / ssh.* / sftp.* 注册到注册中心
-├── opsward-dispatch  # Dispatcher：串起 校验→风险→策略→审批→预览→执行→脱敏→审计
-├── opsward-agent     # 内置 Agent 运行时：模型适配、工具循环、步数与预算上限
-├── opsward-mcp       # MCP Server（对外）与 MCP Client（对内）
-└── opsward-acp       # ACP Client：把外部编程 Agent 当作大脑
+├── opskeel-core      # 共享类型：Capability、Principal、ConnectionRef、RiskLevel、Decision、错误类型
+├── opskeel-vault     # 凭据：系统钥匙串读写；连接配置（不含明文）
+├── opskeel-conn      # 连接层：mysql / postgres / sqlite / redis / ssh / sftp
+├── opskeel-risk      # 风险分析：SQL 解析、shell 解析、规则表
+├── opskeel-policy    # 策略引擎：规则加载、判定、审批队列
+├── opskeel-audit     # 审计：SQLite 存储、哈希链、检索
+├── opskeel-redact    # 脱敏：发给模型和外部客户端前的输出过滤
+├── opskeel-caps      # 能力实现：db.* / redis.* / ssh.* / sftp.* 注册到注册中心
+├── opskeel-dispatch  # Dispatcher：串起 校验→风险→策略→审批→预览→执行→脱敏→审计
+├── opskeel-agent     # 内置 Agent 运行时：模型适配、工具循环、步数与预算上限
+├── opskeel-mcp       # MCP Server（对外）与 MCP Client（对内）
+└── opskeel-acp       # ACP Client：把外部编程 Agent 当作大脑
 ├── xtask             # 工程自检（依赖方向检查），不发布（2026-12-12 补登记）
 app/                  # Tauri 2 + React 前端
-cli/                  # opsward 命令行
+cli/                  # opskeel 命令行
 ```
 
 依赖方向：`core` ← 其余所有；`conn` 可依赖 `vault`（明文凭据只在连接层组装）；`caps` 只依赖 `core / conn`，**不得依赖 `vault`**（2026-12-12 用户确认）；`dispatch` 依赖 `policy / risk / audit / redact / caps / vault`；入口（`app / cli / agent / mcp / acp`）**只依赖 `dispatch` 与 `core`**，不得直接依赖 `caps` 或 `conn`。由 `cargo run -p xtask -- check-deps` 与对应测试强制检查。
@@ -134,7 +135,7 @@ pub enum RiskLevel {
 /// 理由：机器可读的理由码（snake_case，供 5.2 规则匹配）+ 给人看的说明
 pub struct RiskReason { code: RiskCode, message: String }
 /// RiskCode 为封闭枚举（full_table_scan、no_where_write、ddl、parse_failed、remote_script_exec 等，
-/// 完整列表见 crates/opsward-core/src/risk.rs）；新增理由码须先修订本契约
+/// 完整列表见 crates/opskeel-core/src/risk.rs）；新增理由码须先修订本契约
 pub enum RiskCode { /* … */ }
 
 /// 字段私有 + getter，构造与反序列化都保证 parsed = Failed 时 level ≥ L3
@@ -156,7 +157,7 @@ pub enum Decision {
 
 ```text
 invoke(capability_id, params, ctx)
-  1. 查注册中心 → 不存在：Deny
+  1. 查注册中心 → 不存在：Deny（审计中 capability 记为 `meta.unknown`，调用方给出的原始名称经脱敏后写入 payload_redacted）
   2. JSON Schema 校验参数（jsonschema）→ 不合法：Deny
   3. 解析目标连接 → 填入 environment（调用方传入的环境字段一律忽略）
   4. capability.assess() → RiskAssessment
@@ -189,7 +190,7 @@ invoke(capability_id, params, ctx)
 | L4 | 需确认（二次输入连接名） | 需确认（二次输入连接名） | **拒绝** | **拒绝** | **拒绝** | **拒绝** |
 
 - “需确认”与“需审批”都走审批队列，区别只在 UI 文案：人工自己发起叫确认，替 Agent 拍板叫审批。
-- 生产 L4 对人也拒绝：这类操作请用户在自己熟悉的工具里亲手执行，OpsWard 不提供捷径。
+- 生产 L4 对人也拒绝：这类操作请用户在自己熟悉的工具里亲手执行，OpsKeel 不提供捷径。
 - **自动主体在生产只读**：这是默认值，用户可以按连接放宽到“生产 L2 需审批”，但不能放宽 L3、L4。
 
 ### 5.2 规则配置
@@ -197,7 +198,7 @@ invoke(capability_id, params, ctx)
 用户可在默认矩阵之上叠加规则，存为本地 TOML，按以下顺序匹配，**只能收紧不能放宽**的规则先匹配：
 
 ```toml
-# ~/.opsward/policy.toml（示意）
+# ~/.opskeel/policy.toml（示意）
 [[rule]]
 name = "订单库禁止全表扫描"
 match = { connection = "order-prod", capability = "db.query", risk_reason = "full_table_scan" }
@@ -294,7 +295,7 @@ pub struct ApprovalRequest {
 ```
 
 - 审批卡片始终显示在**桌面端**。来自 MCP、ACP、CLI 的调用进入审批时，调用方阻塞等待，桌面端弹出卡片。
-- 桌面端未运行时：需审批的调用直接拒绝，返回“需要在 OpsWard 桌面端批准”。
+- 桌面端未运行时：需审批的调用直接拒绝，返回“需要在 OpsKeel 桌面端批准”。
 - 生产环境 L3 的确认需要手动输入连接名（防误点）。
 - 每张卡片提供“批准 / 拒绝 / 拒绝并告诉 Agent 原因”。
 
@@ -308,8 +309,9 @@ CREATE TABLE audit_events (
   invocation_id   TEXT NOT NULL,
   ts              TEXT NOT NULL,            -- RFC 3339，UTC
   principal_kind  TEXT NOT NULL,            -- human / builtin_agent / acp_agent / mcp_client / cli
-  principal_label TEXT NOT NULL,            -- 例如 "claude-code"、"mcp:cursor"
+  principal_label TEXT NOT NULL,            -- 由 Principal::label() 生成：human:<设备> / builtin:<模型> / <ACP Agent 名> / mcp:<客户端> / cli:tty|cli:notty
   session_id      TEXT,
+  grant_id        TEXT,                     -- 仅 MCP 客户端调用有值：放行所依据的授权记录 id
   capability      TEXT NOT NULL,
   connection_id   TEXT,
   environment     TEXT NOT NULL,
@@ -328,10 +330,13 @@ CREATE TABLE audit_events (
 );
 CREATE INDEX idx_audit_ts ON audit_events(ts);
 CREATE INDEX idx_audit_session ON audit_events(session_id);
+CREATE UNIQUE INDEX idx_audit_prev_hash ON audit_events(prev_hash);  -- 数据库层面防止链分叉
+-- 另有触发器拒绝 UPDATE / DELETE（只追加）
 ```
 
 - 不记录明文凭据；不记录完整结果集，只记录行数与耗时。
 - 提供“校验审计链”命令，任何一行被改动都能发现。
+- 哈希链本身无法发现**链尾若干行被整段删除**：需要外部锚点（定期导出链头哈希与行数、界面展示链头），见 T007。
 
 ## 10. 脱敏
 
@@ -357,8 +362,8 @@ CREATE INDEX idx_audit_session ON audit_events(session_id);
 | GUI | 前端调用 Tauri command `invoke_capability(id, params)`，主体为 `Human`；界面组件按 `result_kind` 渲染 |
 | 内置 Agent | 注册中心生成工具列表（名称、说明、参数 Schema）给模型；模型的每次工具调用都走 `Dispatcher` |
 | MCP Server | 工具名 = 能力 id 把 `.` 换成 `_`（`db.query` → `db_query`）；`Effect::Read` 标 `readOnlyHint: true`，`Admin` 标 `destructiveHint: true`。**默认只暴露 Read 能力**；写能力需用户在桌面端按“客户端 × 连接”逐项授权（比 XPipe 的总开关更细），授权记录即 `grant` |
-| ACP Client | 外部 Agent 作为大脑时，OpsWard 把能力以工具形式提供给它，主体为 `AcpAgent` |
-| CLI | `opsward <domain> <action> --conn <名称> [参数] [--json]`，如 `opsward db query --conn local-mysql "select 1"`；一律按自动主体判定，需要人工确认的操作弹到桌面端审批卡片 |
+| ACP Client | 外部 Agent 作为大脑时，OpsKeel 把能力以工具形式提供给它，主体为 `AcpAgent` |
+| CLI | `opskeel <domain> <action> --conn <名称> [参数] [--json]`，如 `opskeel db query --conn local-mysql "select 1"`；一律按自动主体判定，需要人工确认的操作弹到桌面端审批卡片 |
 
 ## 13. 内置 Agent 运行上限
 
