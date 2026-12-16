@@ -46,3 +46,11 @@ cookies.txt
 *.cookies
 *.token
 .secrets/
+
+# --- RepoKeel managed ignore rules ---
+# Build & dependency caches
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.next/
