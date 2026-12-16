@@ -2,12 +2,12 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-16（antigravity，受用户指令将协作规范升级至 2026-12-13）
+- **最后更新**：2026-12-16（antigravity，受用户指令完成 T010 / T006 / T005 收口合并、清理全部遗留分支并恢复全仓校验全绿）
 - **当前 Lead**：用户
-- **当前阶段**：工程骨架与核心类型已合并到 main（cargo workspace + Tauri 2 客户端 + CLI，测试与 lint 全通过）。T001、T002 已完成；T003 全部通过（Docker 环境在用户局域网 Linux 主机上验证）；T004 核心类型已合并。T005 风险分级、T006 审计存储已交独立复查。T008 桌面 UI 原型已归档至 main，客户端仍为工程骨架。T009 [产品规划](docs/product-roadmap.md) 已合并，候选扩展未立项。
+- **当前阶段**：工程骨架、核心类型、风险分级（`opskeel-risk`，147 条回归集）、审计存储与哈希链（`opskeel-audit`）及桌面前端框架详细设计（T010）均已复审通过并合入 `main`（全 workspace 102/102 测试通过）。3 个历史遗留 worktree 与分支已全部清理，仓库仅剩 `main`；`T007`（审计链头外部锚点）已解锁待认领。
 
-- **前端下一步**：按[设计基线](docs/ui-design.md)中的场景编号和浅深色截图启动 T010 前端框架详细设计，确认后再实施。
-- **既有待办（2026-12-16 独立审查记入，不阻断当前规范升级）**：① 核对 T005、T006、T010 任务分支并同步 `main` 上已过期租约/状态及本看板 T010 登记；② 后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
+- **前端下一步**：按已确认的[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节范围启动第一张桌面外壳实施卡（首批交付 9 入口浅/深/跟随系统外壳，真实联调按「连接列表 → 只读查询 → 审计核对」顺序分卡）。
+- **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
 1. **项目定位与范围**：AI 原生开发运维工作台，面向 IT 从业者；MVP 只做数据库（MySQL / PG / SQLite / Redis）、服务器（SSH / SFTP / 端口转发 / 日志）、AI 底座（工具调用 Agent、MCP Server、BYOK、策略引擎、审计）。详见 `docs/design.md`。
@@ -27,15 +27,18 @@
 12. **集成测试环境**（用户 2026-12-12 指定）：本机无 Docker，`dev/` 环境跑在用户局域网 Linux Docker 主机上，经 SSH 端口转发使用；主机名与地址不入仓，见 `dev/README.md`。
 11. **工程骨架约定**（用户 2026-12-12 确认）：xtask 为第 13 个 workspace 成员；caps 不得依赖 vault；接受 T003 依赖清单（clap、tauri、react、vite 等）及 MPL-2.0 传递依赖（未修改使用）；npm 锁文件使用官方源。
 16. **桌面 UI 设计基线**（用户 2026-12-12 确认，T008）：以[交互原型](outputs/T008/OpsKeel.html)和[对照图集](outputs/T008/Gallery.html)为准。默认浅色，支持深色和跟随系统。主要布局、导航或交互流程调整须先经用户确认。
+17. **桌面前端框架首批范围**（用户 2026-12-16 确认，T010）：批准[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节——首批交付 9 入口浅/深/跟随系统外壳（只持久化白名单外观偏好）；真实联调顺序为「连接列表 → 只读查询 → 审计核对」；暂缓跨连接多标签、分屏、项目切换及 API 调试。
+18. **审计哈希规范化标签**（用户 2026-12-16 确认，T006）：适配项目改名，规范化版本标签更新为 `opskeel-audit/v1`（发布前生效）。
+19. **风险分级边界与依赖**（用户 2026-12-16 确认，T005）：未识别 Shell 命令按契约 §1 最低 L3；暂不扩展 `opskeel-core` 理由码；`full_table_scan` 仅附于无 WHERE/恒真且无有限 LIMIT 查询；`sudo` 对任意命令 +1；`reboot`/L3、`docker volume rm`/L4；接受 `tree-sitter 0.27.x` 与 `ar_archive_writer`（`Apache-2.0 WITH LLVM-exception`）依赖。
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
-- `docs/`：`design.md`（产品设计）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定）、`ui-design.md`（桌面设计基线）、`product-roadmap.md`（产品规划与优先级）
+- `docs/`：`design.md`（产品设计）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定）、`ui-design.md`（桌面设计基线）、`product-roadmap.md`（产品规划与优先级）、`frontend-shell.md`（桌面前端框架详细设计，已确认）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T009 任务卡
+- `tasks/`：T001～T010 任务卡（仅 T007 待认领，其余全部 `done`）
 - `handoff/`：分 Agent 交接日志
-- `samples/`：空，预留回归评测集
-- `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`（验收记录与截图）、`outputs/T004/`（核心类型验收记录）、`outputs/T008/`（交互原型、总览、图集及 30 组浅深色参考图）
+- `samples/`：`samples/risk/golden.json`（147 条风险分级回归用例集）
+- `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`～`outputs/T006/`（各任务验收记录）、`outputs/T008/`（交互原型、总览、图集及 30 组浅深色参考图）
 - `LICENSE`（Apache-2.0 官方原文）、`NOTICE`（版权与商标声明）
 
 ## 3. 任务总览（详情见 `tasks/`）
@@ -45,15 +48,17 @@
 | T002-oss-landscape | done | claude-code | `docs/20261212-oss-landscape.md` |
 | T003-project-scaffold | done | claude-subagent | `Cargo.toml`、`Cargo.lock`、`crates/`、`app/`、`cli/`、`dev/`、`rust-toolchain.toml` |
 | T004-core-types | done | claude-subagent | `crates/opskeel-core/`、`Cargo.lock`、`outputs/T004/` |
-| T005-risk-classify | in-progress | claude-subagent | `crates/opskeel-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
-| T006-audit-store | in-progress | claude-subagent | `crates/opskeel-audit/`、`Cargo.lock`、`outputs/T006/` |
-| T007-audit-anchor | todo（依赖 T006） | — | `crates/opskeel-audit/src/anchor.rs`、`crates/opskeel-audit/tests/anchor.rs`、`outputs/T007/` |
+| T005-risk-classify | done | claude-subagent（antigravity 返工收口） | `crates/opskeel-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
+| T006-audit-store | done | claude-subagent（antigravity 返工收口） | `crates/opskeel-audit/`、`crates/opskeel-core/src/ctx.rs`、`Cargo.lock`、`outputs/T006/` |
+| T007-audit-anchor | todo（前置 T006 已合，已解锁） | — | `crates/opskeel-audit/src/anchor.rs`、`crates/opskeel-audit/tests/anchor.rs`、`outputs/T007/` |
 | T008-ui-baseline | done | codex | `outputs/T008/`、`docs/ui-design.md` |
 | T009-product-roadmap | done | codex | `docs/product-roadmap.md`、`docs/design.md` 第 6 节入口 |
+| T010-frontend-shell | done | codex（antigravity 改名收口） | `docs/frontend-shell.md`、`docs/ui-design.md` |
 
-> `Cargo.lock` 为自动生成文件，T004～T006 共享；合并冲突时由 Lead 取 main 版本后重新生成，不视为写入边界重叠。
+> 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
+- 2026-12-16｜antigravity｜收口合并 T010 / T006 / T005、清理全部遗留 worktree 与分支、修复 audit 1/256 测试隐患并恢复全仓严格校验全绿 → [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-16｜antigravity｜受用户指令将协作规范由 `2026-12-07` 升级至 `2026-12-13`（Parallel / tracked），经 Claude Code 独立只读审查通过并吸收意见修订 → [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-12｜codex｜Claude Opus 5.5 独立复查通过，用户授权合并 T009 → [交接日志](handoff/2026-12-12-codex.md)
 - 2026-12-12｜codex｜用户复查通过，代 Lead 合并 T008 桌面 UI 设计基线 → [交接日志](handoff/2026-12-12-codex.md)

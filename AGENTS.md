@@ -66,13 +66,13 @@ opskeel/
 - 常用命令（仓库根执行；若找不到 cargo，先 `export PATH="$HOME/.cargo/bin:$PATH"`）：
   - 安装前端依赖：`npm --prefix app ci`；桌面端开发：`cd app && cargo tauri dev`；只跑前端：`npm --prefix app run dev`
   - 格式与 Lint：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`npm --prefix app run typecheck`
-  - 测试：`cargo test --workspace`；依赖方向检查：`cargo run -p xtask -- check-deps`（提交前必跑）
+  - 测试：`cargo test --workspace`；风险回归集：`cargo test -p opskeel-risk --test golden`；依赖方向检查：`cargo run -p xtask -- check-deps`（提交前必跑）
   - 构建：`cargo build --workspace`、`npm --prefix app run build`；桌面端调试构建：`cd app && cargo tauri build --debug --no-bundle`
   - 本地测试环境：`docker compose -f dev/docker-compose.yml up -d` / `down`（需 Docker）
 - npm 锁文件统一使用官方源 `registry.npmjs.org`；本机可用 npm 配置走镜像，但不得把镜像地址写进锁文件。
 
 ### 3.2 Git 与改动纪律（Profile A）
-- 功能开发在独立分支，禁止直接在 `main` 裸改；多 Agent 并行一任务一 worktree（`.worktrees/<任务号>/`）。
+- 功能开发在独立分支，禁止直接在 `main` 裸改；多 Agent 并行一任务一 worktree（`.worktrees/<任务号>/`）；存在活跃 worktree 时不在 `main` 执行全仓重命名或目录级大重构，共享生成文件（如 `Cargo.lock`）不列入单任务 `write_scope`。
 - 最小改动：不顺手重格式化、重命名或重构无关文件。
 - 未经用户明确确认，严禁 `git push --force`、`git reset --hard`、`git clean -fd`、删除远程或他人分支。
 - 新增第三方依赖或升级主版本前说明必要性、体积、协议与替代方案并获确认；不擅自删改 `Cargo.lock` / 前端锁文件。
@@ -113,7 +113,7 @@ opskeel/
 ### 4.1 docs/ 归档
 - 9 类：调研、设计、方案、复盘、评测、排错 Runbook、合规风控、路线图、ADR（复盘、Runbook、技术债清单按需启用，不预建空文档）。
 - 命名优先 `YYYYMMDD-主题简称.md` 或稳定主题名；文首写日期、目标与信源；前期保持扁平，超过约 15~20 篇再分子目录。
-- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）。
+- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）、[桌面前端框架详细设计](docs/frontend-shell.md)（首批范围已确认）。
 - 排除：常驻规范留本文件，进度留 `HANDOFF.md`，代码留源码目录，任何密钥严禁入仓。
 
 ### 4.2 文档先行门禁（A/B/C 三挡）

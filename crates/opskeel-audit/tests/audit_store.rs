@@ -424,10 +424,14 @@ async fn nulling_a_nullable_column_is_located() {
 #[tokio::test]
 async fn tampering_hash_columns_is_located() {
     let (_dir, store, mut conn) = tamper_fixture().await;
-    sqlx::query("UPDATE audit_events SET hash = 'ff' || substr(hash, 3) WHERE seq = 3")
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE audit_events \
+         SET hash = CASE WHEN substr(hash, 1, 2) = 'ff' THEN '00' ELSE 'ff' END || substr(hash, 3) \
+         WHERE seq = 3",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         store.verify_chain().await.unwrap(),
         ChainVerification::Broken(ChainBreak {
@@ -437,10 +441,14 @@ async fn tampering_hash_columns_is_located() {
     );
 
     let (_dir, store, mut conn) = tamper_fixture().await;
-    sqlx::query("UPDATE audit_events SET prev_hash = 'ff' || substr(prev_hash, 3) WHERE seq = 3")
-        .execute(&mut conn)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE audit_events \
+         SET prev_hash = CASE WHEN substr(prev_hash, 1, 2) = 'ff' THEN '00' ELSE 'ff' END || substr(prev_hash, 3) \
+         WHERE seq = 3",
+    )
+    .execute(&mut conn)
+    .await
+    .unwrap();
     assert_eq!(
         store.verify_chain().await.unwrap(),
         ChainVerification::Broken(ChainBreak {

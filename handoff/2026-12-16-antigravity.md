@@ -23,3 +23,14 @@
   - `.gitignore`：清理两个空注释标题并移除会跨层匹配源码的宽泛 `build/`（保留原有根目录 `/build/`）。
   - `HANDOFF.md`：按协作协议记入 3 条既有待办（T005/T006/T010 状态与租约核对、看板 T010 补登、`README.md` 过时文案择机更新）；本次仍不动公开 `README.md`。
 - **已验证**：复跑 `validate.py`（`AGENTS.md` 132 行、`docs/AGENT-PROTOCOL.md` 55 行、`CLAUDE.md`/`GEMINI.md` 软链正常、`tracked` 模式与源码防忽略正常、`warnings: []`、`log_deletions: []`、`handoff_index_count: 9`，仅保留既有在途任务卡 `write_scope` 重叠错误）及全部文档相对链接检查（0 断裂），按用户指示提交至 `main`。
+
+## 16:59 会话 1 补充 2（收口合并 T010 / T006 / T005、清理全部遗留分支与全仓终检）
+- **任务**：按用户（Lead）明确决议，依次收口合并 `T010`、`T006`、`T005` 三个历史遗留分支并清理对应 worktree/分支，经验反哺登记至 RepoKeel 待办，同步 OpsKeel 活文档/规范/看板并恢复全仓严格校验全绿。
+- **RepoKeel 经验反哺**：向 `../RepoKeel/HANDOFF.md` 待办写入 4 条符合其边界冻结决策 #5 的底座待办（`validate.py` 依赖下游卡与锁文件误报、模板与规范补漏、`bootstrap.py` `.gitignore` 瑕疵、活跃 worktree 下主干重构防护），RepoKeel `validate.py --strict` 已验证全绿且公开工作树零污染。
+- **三个遗留分支收口与清理**：
+  - **T010**（合并至 `main` `00157bf`）：同步 `main`、修正 `docs/frontend-shell.md` 两处 `OpsWard → OpsKeel` 标题与链接、记录用户批准第 7 节范围并置 `done`，已删 `.worktrees/T010` 与 `agent/codex/T010`。
+  - **T006**（合并至 `main` `7ac3d0c`）：同步 `main` 迁至 `crates/opskeel-audit/`、按用户确认将哈希标签改 `opskeel-audit/v1`，先写失败测试复现并修复 `store.rs` 链首 `seq <= 0` 漏检，因 Claude 5 小时限额已满经用户授权切由 Codex CLI 独立只读复审通过（0 必改项），置 `done` 合并后已删 `.worktrees/T006` 与 `agent/claude-subagent/T006`（`T007` 已解锁）。
+  - **T005**（合并至 `main` `1960f51`）：同步 `main` 迁至 `crates/opskeel-risk/`，按用户确认 5 项边界/依赖决议并先写失败测试复现修复三项退回问题（嵌套查询行锁、未知 Shell 命令升 L3、`OFFSET`/`LIMIT ALL` 限行），经 Codex CLI 独立只读复审通过并采纳其非阻断建议（`is_finite_limit_expr` 收紧为静态非负整数字面量，防范 SQLite `LIMIT (0 - 1)`，golden 扩至 147 条），置 `done` 合并后已删 `.worktrees/T005` 与 `agent/claude-subagent/T005`。
+- **顺手修补**：修复全仓测试期间抓到的 `crates/opskeel-audit/tests/audit_store.rs` 1/256 偶发失败（原 `'ff' || substr(...)` 当随机哈希以 `ff` 开头时未改变原值，改为 `CASE WHEN substr(..., 1, 2) = 'ff' THEN '00' ELSE 'ff' END` 确保必改）。
+- **DoD 同步**：更新 `AGENTS.md`（补风险回归集测试命令、登记 `docs/frontend-shell.md`、补活跃 worktree 下主干重构与锁文件约定）与 `HANDOFF.md`（同步当前阶段、新增决策 17～19、更新目录与任务总览、索引保持 10 条）。
+- **已验证**：`main` 全仓实跑 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`（0 告警）、`cargo test --workspace`（102/102 通过，含 `opskeel-risk` 147 条 golden 用例）、`cargo run -p xtask -- check-deps`（15 成员）、`validate.py --strict`（`ok: true`，0 告警 0 错误，`task_scope_overlaps: []`、`handoff_index_count: 10`）、全部文档相对链接 0 断裂；`git worktree list` 仅剩主工作区、`git branch -a` 仅剩 `main`。（本次未改动前端源码，`app/node_modules` 未安装故未运行前端 typecheck/build。）
