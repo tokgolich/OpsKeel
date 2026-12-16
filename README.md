@@ -1,4 +1,4 @@
-# OpsWard（维卫）
+# OpsKeel（维卫）
 
 > AI 原生的开发运维工作台：人、AI 与外部 Agent 共用同一套连接与能力，每一步可见、可审批、可回滚、可审计。
 
@@ -23,7 +23,7 @@
 ## 目录（规划）
 
 ```
-opsward/
+opskeel/
 ├── docs/            # 设计文档
 ├── crates/          # Rust 核心（连接层、能力注册、策略引擎、Agent 运行时、MCP）
 ├── tasks/ handoff/  # 多 Agent 协作：任务卡与交接日志
@@ -42,4 +42,4 @@ opsward/
 
 ## 开源协议
 
-[Apache License 2.0](LICENSE)。“OpsWard / 维卫”名称不随协议授权使用，详见 [NOTICE](NOTICE)。
+[Apache License 2.0](LICENSE)。“OpsKeel / 维卫”名称不随协议授权使用，详见 [NOTICE](NOTICE)。

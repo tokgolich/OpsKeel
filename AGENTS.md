@@ -1,6 +1,6 @@
-# OpsWard 总控规范（AGENTS.md）
+# OpsKeel 总控规范（AGENTS.md）
 
-> 框架版本：2026-12-07｜已启用扩展包：Core + Profile A（软件研发）+ Profile D（AI 与自动化）｜协作协议见 `docs/AGENT-PROTOCOL.md`｜完整扩展规范见全局技能 `agent-workspace-init`（后续新任务跨领域时自动按需激活对应 Profile）。
+> 框架版本：2026-12-13｜治理等级：Parallel｜OSS 模式：tracked｜已启用扩展包：Core + Profile A（软件研发）+ Profile D（AI 与自动化）｜协作协议见 `docs/AGENT-PROTOCOL.md`｜完整扩展规范见全局技能 `RepoKeel`（后续新任务跨领域时自动按需激活对应 Profile）。
 
 ## 0. 跨 Agent 接手、交接与并行防冲突协议
 
@@ -8,11 +8,11 @@
 `AGENTS.md` → `docs/AGENT-PROTOCOL.md` → `HANDOFF.md` → 自己认领的 `tasks/` 任务卡 → 相关 `docs/` 与子模块 `AGENTS.md`。
 
 ### 0.2 协作铁律摘要（细则见 `docs/AGENT-PROTOCOL.md`）
-- 先在 `main` 上认领任务卡再动手；只写自己任务卡 `write_scope` 内的路径。
+- 先在 `main` 上认领任务卡（优先用 `claim.py` 原子认领、`task.py new` 建卡）再动手；只写自己任务卡 `write_scope` 内的路径。
 - 会话日志写 `handoff/YYYY-MM-DD-<agent>.md`，只追加，不改他人日志。
 - `AGENTS.md`、`HANDOFF.md`、`docs/AGENT-PROTOCOL.md`、已锁定的共享契约仅 Lead 改写。
 - `HANDOFF.md` 中已敲定的决策要推翻，须先写 ADR 并经用户确认。
-- Reviewer 不得与 Worker 为同一 Agent；Worker 自称完成不算完成。
+- `Reviewer ≠ Worker`（按去掉 `#<id>` 后的主体名比较；单 Agent 或敏感白名单仅剩 1 人时由用户本人复查防死锁）；Worker 自称完成不算完成。
 - 同一问题连续失败 3 次、需要越权或命中 A 档门禁：立即置 `blocked` 上报。
 - commit 一律 `git -c user.name=<agent> -c user.email=<agent>@agents.local commit`，尾注 `Agent: <agent>`。
 
@@ -24,7 +24,7 @@
 
 ## 1. 项目定位与核心原则
 
-**OpsWard（维卫）**：AI 原生的开发运维工作台，面向程序员、运维、测试等 IT 从业者。开源项目，位于 `projects-oss/`，计划公开发布。
+**OpsKeel（维卫）**：AI 原生的开发运维工作台，面向程序员、运维、测试等 IT 从业者。开源项目，位于 `projects-oss/`，计划公开发布。
 
 核心原则（详见 `docs/design.md`）：
 1. **一份能力，四个入口**：每项能力只在 Rust 核心实现一次，同时提供给 GUI、内置 Agent、MCP Server、CLI。
@@ -36,7 +36,7 @@
 ## 2. 目录结构与卫生规范
 
 ```text
-opsward/
+opskeel/
 ├── AGENTS.md                 # 总控规范（本文件）；CLAUDE.md / GEMINI.md 为软链接
 ├── HANDOFF.md                # 状态看板（仅 Lead 改写）
 ├── README.md                 # 项目介绍 + 跨 Agent 速查
@@ -48,9 +48,9 @@ opsward/
 ├── tmp/                      # 临时文件（被忽略，不入库，用后清理）
 ├── .worktrees/               # 并行任务 worktree（被忽略，合并后即删）
 ├── outputs/                  # 任务正式产出（验收记录、截图），按任务号分子目录，入库
-├── crates/                   # Rust 核心：12 个 opsward-* crate（划分见契约第 2 节）+ xtask（工程自检，不发布）
+├── crates/                   # Rust 核心：12 个 opskeel-* crate（划分见契约第 2 节）+ xtask（工程自检，不发布）
 ├── app/                      # Tauri 2 桌面客户端：React 前端 + src-tauri/ Rust 端
-├── cli/                      # 命令行工具（二进制名 opsward）
+├── cli/                      # 命令行工具（二进制名 opskeel）
 └── dev/                      # 本地测试环境（docker compose：MySQL / PG / Redis / sshd，仅绑定 127.0.0.1）
 ```
 - 新目录须由任务卡登记后创建，禁止在根目录擅自新建 `test/`、`output/` 等未登记目录。
@@ -77,10 +77,11 @@ opsward/
 - 未经用户明确确认，严禁 `git push --force`、`git reset --hard`、`git clean -fd`、删除远程或他人分支。
 - 新增第三方依赖或升级主版本前说明必要性、体积、协议与替代方案并获确认；不擅自删改 `Cargo.lock` / 前端锁文件。
 - 依赖协议必须与项目开源协议兼容（GPL/AGPL 类依赖须先确认）。
+- 提交遵循 Conventional Commits，先读懂并遵循仓库既有约定。
 
 ### 3.3 研发闭环与测试门禁（Profile A）
-- 新模块 / 大重构（A 档）：先在 `docs/` 写接口契约、数据结构、边界条件与验收用例，确认后再写代码。
-- 修 Bug：先写最小复现或失败测试，确认复现后再修。
+- 新模块 / 大重构（A 档）：优先用 `spec.py new` 写需求规格（含验收标准与防护边界）与技术设计，经用户确认后执行 `spec.py confirm-design` 再拆任务卡编码；未装脚本时在 `docs/` 写规格与设计并由用户在文档或任务卡记录确认（既有已锁定契约与已启动的 T010 沿用旧流程）。
+- 测试门禁：新逻辑须带测试；修 Bug 先写最小复现或在旧代码上失败的测试，确认复现后再修；CI 建成前以 3.1 节本地检查、测试、依赖方向检查与构建全通过并留存记录为准，CI 建成后须 CI 全绿才能合并或发版。
 - 交付前按层实跑：`cargo fmt --check` / `cargo clippy` → 受影响单元测试 → 构建 → 核心链路集成实测。
 - 禁止用写死的 Mock 数据冒充已联调功能；前端改动覆盖真实数据流与加载态、空态、报错态。
 - 严禁删测试、放宽断言、硬编码绕过、`#[allow]` 滥用或吞异常来让测试通过。
@@ -110,9 +111,9 @@ opsward/
 ## 4. 文档归档、门禁与交付验收规范
 
 ### 4.1 docs/ 归档
-- 9 类：调研、设计、方案、复盘、评测、排错 Runbook、合规风控、路线图、ADR。
+- 9 类：调研、设计、方案、复盘、评测、排错 Runbook、合规风控、路线图、ADR（复盘、Runbook、技术债清单按需启用，不预建空文档）。
 - 命名优先 `YYYYMMDD-主题简称.md` 或稳定主题名；文首写日期、目标与信源；前期保持扁平，超过约 15~20 篇再分子目录。
-- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）。
+- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）。
 - 排除：常驻规范留本文件，进度留 `HANDOFF.md`，代码留源码目录，任何密钥严禁入仓。
 
 ### 4.2 文档先行门禁（A/B/C 三挡）
@@ -128,4 +129,4 @@ opsward/
 - 宣告完成前逐项核对 3 项 DoD：
   1. 活文档正文（流程图、目录树、配置示例、已推翻的旧规则）已改齐；
   2. 规范入口（本文件与子模块 `AGENTS.md`）已同步新增模块、命令或红线；
-  3. `HANDOFF.md` 已刷新阶段、目录状态、下一步与当日日志索引。
+  3. `HANDOFF.md` 已刷新阶段、目录状态、下一步与当日日志索引（由 Lead 执行，其他 Agent 只在任务卡提议）。
