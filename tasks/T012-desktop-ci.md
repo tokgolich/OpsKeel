@@ -2,7 +2,7 @@
 id: T012
 title: "公开仓库脱敏关联及桌面构建"
 owner: codex
-status: claimed
+status: review
 write_scope:
   - .github/workflows/desktop.yml
   - docs/desktop-ci.md
@@ -25,6 +25,11 @@ reviewer: claude-code
 
 ## 进度记录（owner 追加）
 - 2026-12-18｜codex｜用户确认备份后在副本脱敏并公开 main，使用官方 Actions 自动检查和构建，保留手动入口。
+
+- 2026-12-18｜codex｜备份校验通过，脱敏后 66 条提交含合并历史通过 Gitleaks，检查依赖许可清单、开源边界和根目录文档。创建公开仓库并关联 origin。
+- 本地通过 actionlint、fmt、Clippy、102 项测试、依赖方向、工作区构建、前端类型与构建、Tauri 调试构建。CI 操作见 docs/desktop-ci.md。建议 Lead 将该入口和首次运行结果同步至规范及看板。
+
+- Claude Code 独立只读复核工作流与文档通过，确认官方提交、触发条件、平台、权限和说明一致。保留并行检查与打包，同一分支连续推送优先构建最新提交。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
