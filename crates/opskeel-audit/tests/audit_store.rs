@@ -193,6 +193,8 @@ async fn denied_and_expired_invocations_are_audited() {
         RiskLevel::L3,
         AuditDecision::Denied,
     );
+    // 固定亚微秒部分，避免结果依赖操作系统时钟精度。
+    denied.ts = denied.ts.replace_nanosecond(123_456_789).unwrap();
     denied.risk_reasons = vec![RiskReason::new(RiskCode::NoWhereWrite, "UPDATE 没有 WHERE")];
     let expired = AuditEvent::from_ctx(
         &ctx(human(), Environment::Test),
@@ -211,7 +213,10 @@ async fn denied_and_expired_invocations_are_audited() {
     };
     let d = store.search(&by(AuditDecision::Denied)).await.unwrap();
     assert_eq!(d.records.len(), 1);
-    assert_eq!(d.records[0].event, denied);
+    // 存储契约要求截断到微秒，不能四舍五入。
+    let mut expected = denied;
+    expected.ts = expected.ts.replace_nanosecond(123_456_000).unwrap();
+    assert_eq!(d.records[0].event, expected);
     assert_eq!(d.records[0].event.outcome, None, "被拒绝的调用没有执行结果");
     assert_eq!(d.records[0].event.principal_label, "claude-code");
     assert_eq!(d.records[0].event.principal_kind, "acp_agent");
