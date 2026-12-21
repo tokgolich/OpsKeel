@@ -1,7 +1,25 @@
-//! MCP Server（对外）与 MCP Client（对内）；只经 Dispatcher 调用能力。
+//! `opskeel-mcp`：OpsKeel 对外 MCP Server 默认只读入口实现。
 //!
-//! 当前为 T003 工程骨架占位，业务类型与实现由后续任务按
-//! `docs/20261212-capability-policy-contract.md` 补齐。
+//! 依据已锁定[能力与策略契约](../../docs/20261212-capability-policy-contract.md)（§2、§8、§12、§17 用例 #9）
+//! 与[产品规划](../../docs/product-roadmap.md)（`v0.1-alpha` 场景 C4）实现：
+//! - 严格遵守依赖方向红线：仅直接依赖内部 crate `opskeel-core` 与 `opskeel-dispatch`，
+//!   绝不绕过 [`opskeel_dispatch::Dispatcher`] 直接调用能力或连接层；
+//! - 基于官方 Rust SDK `rmcp`（Apache-2.0）提供标准 stdio 与内存双工（`tokio::io::DuplexStream`）MCP 服务端；
+//! - 自动由 `Dispatcher` 能力注册中心映射工具名（`.` → `_`）、输入 JSON Schema 与 MCP 注解
+//!   （`Effect::Read` → `readOnlyHint: true`，`Effect::Admin` → `destructiveHint: true`）；
+//! - 默认只暴露 `Effect::Read` 能力，`meta.audit_search` / `ssh.tunnel_*` / `session.*` 绝不暴露；
+//!   写能力仅在存在有效连接级 `McpGrant` 时可见，撤权后下一次请求立即失效。
+
+mod error;
+mod mapping;
+mod server;
+
+pub use error::McpServerError;
+pub use mapping::{
+    PARAM_CONNECTION_ID, annotations_for_spec, capability_id_to_tool_name,
+    capability_requires_target, resolve_capability_id, spec_to_mcp_tool,
+};
+pub use server::{McpGrantMode, McpServerConfig, OpskeelMcpServer, RunningMcpServer};
 
 /// 本 crate 的包名，用于骨架冒烟测试与诊断输出。
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");

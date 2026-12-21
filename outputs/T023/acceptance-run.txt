@@ -1,0 +1,65 @@
+T023 验收实跑记录（opskeel-mcp MCP Server 默认只读入口实现）
+================================================================================
+日期（UTC）：2026-12-21T16:08:10Z
+分支：agent/antigravity/T023
+工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+依据：docs/20261212-capability-policy-contract.md（§2、§8、§12、§17 用例 #9）、
+      docs/product-roadmap.md（v0.1-alpha 场景 C4）、tasks/T023-mcp-server-readonly.md
+
+一、命令实跑结果
+--------------------------------------------------------------------------------
+1. `cargo fmt --all --check`
+   结果：通过（exit 0，零格式差异）
+
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+   结果：通过（exit 0，0 warnings）
+
+3. `cargo test --workspace`
+   结果：通过（exit 0，全仓合计 292 passed; 0 failed; 2 ignored［opskeel-conn 需 Docker 的 MySQL/PG 沙箱用例］）
+   其中 `opskeel-mcp` 共 12 passed; 0 failed：
+   - 单元测试（`crates/opskeel-mcp/src/`，7 passed）：
+     * tests::smoke_crate_identity
+     * mapping::tests::maps_capability_ids_to_underscore_tool_names
+     * mapping::tests::maps_effect_to_mcp_annotations
+     * mapping::tests::injects_connection_id_schema_for_target_capabilities_only
+     * mapping::tests::extracts_and_strips_connection_id_and_rejects_invalid_uuid
+     * server::tests::rejects_empty_client_name
+     * server::tests::server_info_declares_tools_only_without_resources_or_prompts
+   - 端到端 MCP 协议集成测试（`crates/opskeel-mcp/tests/mcp_e2e.rs`，5 passed，全部经真实 rmcp Server + tokio::io::duplex JSON-RPC 2.0 通道完成 initialize → notifications/initialized → tools/list → tools/call）：
+     * mcp_tool_mapping_annotations_and_forbidden_filtering
+       - 验证能力 ID `.` → `_` 映射（db_list_connections / db_schema / db_query / db_explain）
+       - 验证 Effect::Read → readOnlyHint: true / destructiveHint: false，Effect::Admin → destructiveHint: true
+       - 验证连接型工具自动注入 connection_id Schema，db_list_connections 不注入
+       - 验证默认只读过滤及绝不暴露 meta.audit_search / ssh.tunnel_* / session.*
+       - 验证忽略外部客户端在 initialize 中伪造的 clientInfo.name，严格绑定宿主权威客户端名
+     * contract_09_unauthorized_write_denied_audited_and_instant_revoke
+       - 覆盖契约 §17 用例 #9：未授权 sftp.write 不可见，强行 tools/call 经 Dispatcher 拒绝并落审计
+       - 验证强行调用 meta_audit_search / ssh_tunnel_open / session_open / 未注册工具（记 meta.unknown）均被拒且落审计
+       - 验证按「客户端 × 单一连接 × 能力」精细授权仅对该连接生效、跨连接拒绝
+       - 验证在 McpGrantStore 撤销写授权与只读授权后下一次 tools/list 与 tools/call 即刻失效
+     * pinned_grant_enforces_strict_isolation_and_instant_revoke
+       - 验证 McpGrantMode::PinnedGrant 单授权隔离与撤权后即刻失效
+     * dynamic_sql_write_intercepted_and_desktop_offline_rejects_approval
+       - 验证静态 Effect::Read 的 db.query 携带 UPDATE/DELETE/DROP 在只读 MCP 授权下被 Dispatcher 第 4b 步拦截并落审计
+       - 验证桌面端未运行时触发 RequireApproval（Prod L1 全表扫描）直接返回 desktop_offline 与标准提示语「需要在 OpsKeel 桌面端批准」并落审计
+       - 验证桌面端上线批准 / 拒绝并附理由（DenyWithReason）闭环及非法 UUID connection_id 参数拒绝
+     * scenario_c4_prod_sqlite_sandbox_e2e_redaction_auto_limit_audit_no_secret_leak
+       - 覆盖产品规划 v0.1-alpha 场景 C4 MCP 侧：本地临时 SQLite 沙箱在 Vault 标记为 Environment::Prod
+       - 完整执行 db_list_connections → db_schema → db_explain → db_query（无 LIMIT 联表查 520 行订单 + 敏感列）
+       - 验证 password / phone / email 列全部脱敏为 ***（masked_values >= 600）
+       - 验证无 LIMIT 查询双层限行截断（默认 Redactor 200 行裁剪 + 放宽 Redactor 后 DbQueryCapability 自动 LIMIT 500 截断，均标记 truncated = true）
+       - 验证尝试写 SQL 与伪造 environment 参数均被拒绝、生产沙箱数据零变更
+       - 验证审计日志按 principal_kind = mcp_client、grant_id 与 invocation_id 精确可追溯且哈希链完整（ChainVerification::Intact）
+       - 验证全部 JSON-RPC 往返报文与审计记录全文零凭据（含邻接连接随机密码）与零敏感明文泄露
+
+4. `cargo run -p xtask -- check-deps`
+   结果：`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`
+
+二、依赖与卫生红线核查
+--------------------------------------------------------------------------------
+- 内部依赖：仅 `opskeel-core` 与 `opskeel-dispatch`（无任何 `caps`/`conn`/`vault` 直接依赖，normal/build/dev 全受 `xtask check-deps` 守护）。
+- 第三方依赖：
+  * `[dependencies]`：`rmcp = "3.16.0"`（Apache-2.0，T002 已确认，精简特性 `default-features = false, features = ["server", "transport-io", "transport-async-rw"]`）、`serde`、`serde_json`、`thiserror`、`tokio`、`uuid`。
+  * `[dev-dependencies]`：仅复用 workspace 已锁定的 `async-trait`、`sqlx`（仅 `sqlite` + `runtime-tokio` 用于本地临时沙箱夹具）、`tokio`。
+- 代码红线：`crates/opskeel-mcp/src` 与 `crates/opskeel-mcp/tests` 中 0 `unsafe`、0 `#[allow]`。
+- 修改范围核查：仅改动 `crates/opskeel-mcp/`、`outputs/T023/acceptance-run.txt`、`tasks/T023-mcp-server-readonly.md`（进度记录）与 `Cargo.lock`；未修改 `HANDOFF.md`、`AGENTS.md` 或任何其他 crate。

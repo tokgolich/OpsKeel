@@ -44,6 +44,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T023` 完成 `opskeel-mcp` 基于 `rmcp 3.16.0` 的 MCP Server 实现（支持 stdio / async-rw / 内存双工通道，能力 ID `.`→`_`、Schema 注入与 `readOnlyHint`/`destructiveHint` 注解、默认只读与禁暴露过滤、实时撤权失效与统一经 `Dispatcher` 审计）及 7 项单元测试 + 5 项双工 JSON-RPC 端到端协议测试（覆盖用例 #9、动态写拦截、桌面未运行拒审与场景 C4 生产标记本地 SQLite 沙箱脱敏/自动 `LIMIT`/审计追溯/零凭据泄露）；`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（292 passed, 0 failed, 2 ignored）与 `cargo run -p xtask -- check-deps` 全绿，摘要已落盘 `outputs/T023/acceptance-run.txt`，待 Reviewer 复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
