@@ -18,19 +18,22 @@ use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opskeel_core::{ConnectionRef, Uuid};
+use opskeel_core::{ConnectionRef, Environment, Uuid};
 use opskeel_vault::{
-    ConnectionRecord, ConnectionSummary, ResolvedConnection, SecretStore, Vault, VaultError,
+    ConnectionKind, ConnectionRecord, ConnectionSummary, ResolvedConnection, SecretStore, Vault,
+    VaultError,
 };
 use serde_json::Value;
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
 use sqlx::sqlite::SqlitePool;
 use sqlx::{AssertSqlSafe, Column, Executor, SqlSafeStr, Statement, TypeInfo};
+use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
 use crate::decode::{
@@ -141,6 +144,131 @@ impl<S: SecretStore + 'static> VaultBridge for Vault<S> {
     }
 }
 
+/// 本地只读 SQLite 连接条目（不含任何凭据，供无需直接依赖 `opskeel-vault` 的调用方或集成测试构造只读管理器）。
+///
+/// 建连时仍完全经过既有 `build_sqlite_readonly_options` 校验（强制 `SQLITE_OPEN_READONLY`、
+/// 禁止 `:memory:` 与 `file:` URI、要求普通文件存在）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSqliteEntry {
+    /// 连接引用（UUID v7）。
+    pub connection_ref: ConnectionRef,
+    /// 连接名称。
+    pub name: String,
+    /// 环境标签。
+    pub environment: Environment,
+    /// 本地 SQLite 数据库文件路径。
+    pub file_path: PathBuf,
+}
+
+impl LocalSqliteEntry {
+    /// 构造本地只读 SQLite 连接条目。
+    pub fn new(
+        connection_ref: ConnectionRef,
+        name: impl Into<String>,
+        environment: Environment,
+        file_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self {
+            connection_ref,
+            name: name.into(),
+            environment,
+            file_path: file_path.into(),
+        }
+    }
+}
+
+/// 仅供 [`DbConnectionManager::from_local_sqlite`] 使用的静态本地 SQLite 只读桥接实现（绝不含凭据）。
+struct StaticSqliteVaultBridge {
+    ordered: Vec<ConnectionRecord>,
+    by_id: HashMap<Uuid, ConnectionRecord>,
+}
+
+impl StaticSqliteVaultBridge {
+    fn from_entries(entries: impl IntoIterator<Item = LocalSqliteEntry>) -> Self {
+        let now = OffsetDateTime::now_utc();
+        let mut ordered: Vec<ConnectionRecord> = Vec::new();
+        let mut by_id = HashMap::new();
+        for entry in entries {
+            let file_path = entry.file_path.to_str().map(str::to_owned);
+            let record = ConnectionRecord {
+                id: entry.connection_ref.id,
+                name: entry.name,
+                kind: ConnectionKind::Sqlite,
+                host: None,
+                port: None,
+                database: None,
+                username: None,
+                file_path,
+                ssh_options: None,
+                environment: entry.environment,
+                has_secret: false,
+                created_at: now,
+                updated_at: now,
+            };
+            if let Some(existing) = ordered.iter_mut().find(|r| r.id == record.id) {
+                *existing = record.clone();
+            } else {
+                ordered.push(record.clone());
+            }
+            by_id.insert(record.id, record);
+        }
+        Self { ordered, by_id }
+    }
+}
+
+impl VaultBridge for StaticSqliteVaultBridge {
+    fn list_summaries(&self) -> BoxFuture<'_, Result<Vec<ConnectionSummary>, VaultError>> {
+        let summaries = self
+            .ordered
+            .iter()
+            .map(ConnectionRecord::to_summary)
+            .collect();
+        Box::pin(async move { Ok(summaries) })
+    }
+
+    fn get_summary(
+        &self,
+        conn: ConnectionRef,
+    ) -> BoxFuture<'_, Result<ConnectionSummary, VaultError>> {
+        let res = self
+            .by_id
+            .get(&conn.id)
+            .map(ConnectionRecord::to_summary)
+            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
+        Box::pin(async move { res })
+    }
+
+    fn get_connection(
+        &self,
+        conn: ConnectionRef,
+    ) -> BoxFuture<'_, Result<ConnectionRecord, VaultError>> {
+        let res = self
+            .by_id
+            .get(&conn.id)
+            .cloned()
+            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
+        Box::pin(async move { res })
+    }
+
+    fn resolve_for_connect(
+        &self,
+        conn: ConnectionRef,
+    ) -> BoxFuture<'_, Result<ResolvedConnection, VaultError>> {
+        let res = self
+            .by_id
+            .get(&conn.id)
+            .cloned()
+            .map(|record| ResolvedConnection {
+                record,
+                password: None,
+                ssh_passphrase: None,
+                token: None,
+            })
+            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
+        Box::pin(async move { res })
+    }
+}
+
 /// 缓存的单个连接池条目。
 #[derive(Clone)]
 struct CachedPool {
@@ -186,8 +314,23 @@ impl DbConnectionManager {
     /// 使用自定义连接池与超时配置创建管理器。
     pub fn with_config<S: SecretStore + 'static>(
         vault: Arc<Vault<S>>,
-        mut config: DbPoolConfig,
+        config: DbPoolConfig,
     ) -> Self {
+        Self::from_bridge(vault, config)
+    }
+
+    /// 使用一组本地只读 SQLite 文件条目构建管理器（不含凭据、不暴露 `Vault` 类型）。
+    ///
+    /// 建连时仍严格执行 `SQLITE_OPEN_READONLY` 只读打开与既有路径安全校验。
+    pub fn from_local_sqlite(
+        entries: impl IntoIterator<Item = LocalSqliteEntry>,
+        config: DbPoolConfig,
+    ) -> Self {
+        let bridge: Arc<dyn VaultBridge> = Arc::new(StaticSqliteVaultBridge::from_entries(entries));
+        Self::from_bridge(bridge, config)
+    }
+
+    fn from_bridge(vault: Arc<dyn VaultBridge>, mut config: DbPoolConfig) -> Self {
         // 强制守住 ADR-001 §2.3 的 ≤ 5 秒 EXPLAIN 默认超时上限。
         if config.default_explain_timeout > MAX_EXPLAIN_TIMEOUT
             || config.default_explain_timeout.is_zero()
@@ -1161,5 +1304,40 @@ mod tests {
         };
         let mgr = DbConnectionManager::with_config(vault, cfg);
         assert_eq!(mgr.config().default_explain_timeout, MAX_EXPLAIN_TIMEOUT);
+    }
+
+    #[tokio::test]
+    async fn from_local_sqlite_lists_summaries_clamps_timeout_and_rejects_missing_ref() {
+        let ref_a = ConnectionRef::generate();
+        let ref_b = ConnectionRef::generate();
+        let mgr = DbConnectionManager::from_local_sqlite(
+            [LocalSqliteEntry::new(
+                ref_a,
+                "local-ro",
+                Environment::Unknown,
+                "/tmp/nonexistent-opskeel-test.sqlite",
+            )],
+            DbPoolConfig {
+                default_explain_timeout: Duration::from_secs(60),
+                ..Default::default()
+            },
+        );
+        assert_eq!(mgr.config().default_explain_timeout, MAX_EXPLAIN_TIMEOUT);
+
+        let summaries = mgr.list_connections().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "local-ro");
+        assert_eq!(summaries[0].kind, ConnectionKind::Sqlite);
+        assert_eq!(summaries[0].environment, Environment::Unknown);
+        assert_eq!(summaries[0].effective_environment, Environment::Prod);
+        assert!(!summaries[0].has_secret);
+        assert_eq!(
+            mgr.connection_engine(ref_a).await.unwrap(),
+            DbEngine::Sqlite
+        );
+        assert!(matches!(
+            mgr.connection_engine(ref_b).await,
+            Err(ConnError::ConnectionNotFound { id }) if id == ref_b.id
+        ));
     }
 }

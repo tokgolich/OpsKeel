@@ -44,7 +44,9 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity（caps-dev）｜在分支 `agent/antigravity/T021` 完成 `opskeel-caps` 首批 4 项 `v0.1-alpha` 数据库能力（`db.list_connections`、`db.schema`、`db.explain`、`db.query`）、依赖倒置 `SqlRiskAssessor` 与 `DbBackend`、方言感知只读守卫与自动主体 `LIMIT 500` 注入、写语句 ≤5s 只读 `EXPLAIN` 估算预览及 `v0.1-alpha` 写执行硬门控；经协调者授权（板 #43）在 `opskeel-conn` 最小追加无凭据 `DbConnectionManager::from_local_sqlite` 以在 `opskeel-caps` 端到端实测真实本地 SQLite。全工作区 `fmt --check`、`clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（41 套件 251 passed / 0 failed / 2 ignored，含 `opskeel-caps` 单测 14 + 本地 SQLite 集成测试 4）与 `cargo run -p xtask -- check-deps` 全绿，摘要已存入 `outputs/T021/acceptance-run.txt`，待 Reviewer（verifier-2）独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+- 2026-12-21｜antigravity（caps-dev）｜记录协调者特别授权（板 #43）：因 `xtask check-deps` 禁止 `opskeel-caps`（含 `dev-dependencies`）直接依赖 `opskeel-vault` 而 `DbConnectionManager` 原构造器均依赖 `Arc<Vault<S>>`，经 `@coordinator` 批准方案 A：① 仅在 `crates/opskeel-conn/src/manager.rs`（及 `lib.rs` 导出）最小追加不含凭据、不暴露 `Vault` 的 `DbConnectionManager::from_local_sqlite` + `LocalSqliteEntry`（严格沿用既有 `SQLITE_OPEN_READONLY` 与路径安全校验，未改动 T020 其他逻辑）；② 在 `crates/opskeel-caps/Cargo.toml` `[dev-dependencies]` 复用 workspace 已锁定 `sqlx 0.9.1`（`sqlite` + `runtime-tokio`）构建本地临时 `.sqlite` 测试夹具；③ 在 `opskeel-caps` 再导出 `DbConnectionManager` / `DbEngine` / `DbPoolConfig` / `ConnError` 等非凭据类型，便于下游 T022（`opskeel-dispatch` 不直接依赖 `opskeel-conn`）无缝组装。
 
 ## 复查结论（Reviewer 填写）
