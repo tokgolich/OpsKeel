@@ -1,8 +1,8 @@
 ---
 id: T016
 title: "opskeel-risk 按 ADR-001 修订提权分级与只读排障白名单"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-risk/
   - crates/opskeel-core/src/risk.rs
@@ -35,11 +35,11 @@ reviewer:
 **依赖约束**：不新增任何第三方依赖。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
-- [ ] ADR-001 §2.1 全部 8 类提权规则及严格 `+1` 兜底均有测试覆盖（含 `c-sh-12`、`a-sh-12a`、`a-sh-12b`、`b-sh-44`、`b-sh-38`、`b-sh-43` 及新增 L4/凭据读守护用例）
-- [ ] 高频只读排障白名单补齐且 `jmap -histo:live` 等高危项被排除、`nginx -T` 不再被误判 L0
-- [ ] `docs/20261221-risk-adr001-regression.md` 记录修订前后 `golden.json` 回归对比（含用例数、升降级明细与零漏拦核验）
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p opskeel-risk --test golden`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T016/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [x] ADR-001 §2.1 全部 8 类提权规则及严格 `+1` 兜底均有测试覆盖（含 `c-sh-12`、`a-sh-12a`、`a-sh-12b`、`b-sh-44`、`b-sh-38`、`b-sh-43` 及新增 L4/凭据读守护用例）
+- [x] 高频只读排障白名单补齐且 `jmap -histo:live` 等高危项被排除、`nginx -T` 不再被误判 L0
+- [x] `docs/20261221-risk-adr001-regression.md` 记录修订前后 `golden.json` 回归对比（含用例数、升降级明细与零漏拦核验）
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p opskeel-risk --test golden`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T016/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -50,3 +50,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-1（首轮退回 #26 → 复审通过 #30）｜首轮独立审查捕获 6 项高/中危安全绕过（`arthas -c` 换行注入与 `logger` 短参、`sudo --chroot`/`-R` 与 `su --shell`、`service -l`、`systemctl` 粘连选项、`grep -rf<path>`、`nginx -e`/`jstack -m`）；Author 于 `4f9c6ca7` 全部修复并补齐 12 条守护用例（`golden.json` 达 212 条）。复审逐条核实并实跑 `fmt` / `clippy -D warnings` / `golden`（212/212）/ `cargo test --workspace` / `xtask check-deps` 全绿，回归对比报告 `docs/20261221-risk-adr001-regression.md` 完整有效。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
