@@ -39,7 +39,7 @@
    - **SQLite**：强制 `SqliteConnectOptions::read_only(true)`（`SQLITE_OPEN_READONLY`）与 `create_if_missing(false)`，拒绝 `:memory:` 与 `file:` URI，校验目标为普通文件；
    - **MySQL**：`MySqlPoolOptions::after_connect` 在每条新建会话设置 `SET SESSION TRANSACTION READ ONLY`，查询前再次确保只读会话并以 `START TRANSACTION READ ONLY` + `ROLLBACK` 包裹，且 1295 文本协议回退仅限无分号、无 `/*!` 的 `SHOW`/`DESCRIBE`/`DESC`/`EXPLAIN` 白名单；
    - **PostgreSQL**：`PgConnectOptions::new_without_pgpass()` 禁用宿主机 `.pgpass` 并设置连接选项 `default_transaction_read_only=on`，查询与 Schema 探测显式运行于 `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` 事务内并在结束后 `ROLLBACK`；
-   - 方言感知词法与注释校验：块注释嵌套仅限 PG（SQLite/MySQL 遇首个 `*/` 即闭合）、`#` 行注释仅限 MySQL、MySQL 可执行版本注释 `/*!...*/` 不按无害注释跳过、`EXPLAIN (...)` 按方言词法匹配闭合 `)` 且拦截 `ANALYZE`/`ANALYSE`、SQLite/标准 PG 不把单引号 `\'` 当转义：
+   - 方言感知词法与注释校验：块注释嵌套仅限 PG（SQLite/MySQL 遇首个 `*/` 即闭合）、`#` 行注释仅限 MySQL、MySQL 可执行版本注释 `/*!...*/` 不按无害注释跳过、`EXPLAIN (...)` 按方言词法匹配闭合 `)` 且拦截 `ANALYZE`/`ANALYSE`、`strip_safe_explain_prefix` 出口兜底拒绝无 `EXPLAIN` 前缀的 `ANALYZE`/`ANALYSE`/`/*!...*/`/`FORMAT=`/`(ANALYZE)`（封堵 MySQL 降级路径拼出 `EXPLAIN ANALYZE`，同时放行合法括号子查询）、SQLite/标准 PG 不把单引号 `\'` 当转义：
      - `pool::tests::pg_connect_options_enables_default_transaction_read_only`
      - `pool::tests::mysql_connect_options_sets_structured_fields`
      - `pool::tests::sqlite_rejects_file_uri_and_memory_paths`

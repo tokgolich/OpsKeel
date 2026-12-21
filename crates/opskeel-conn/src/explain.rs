@@ -299,6 +299,42 @@ fn strip_safe_explain_prefix(engine: DbEngine, sql: &str) -> Result<&str, ConnEr
     loop {
         let upper = current.to_ascii_uppercase();
         if !starts_with_keyword(&upper, "EXPLAIN") {
+            // 兜底拦截：防止调用方传入无 `EXPLAIN` 前缀的 `ANALYZE ...`、`ANALYSE ...`、
+            // `/* c */ ANALYZE ...`、`/*!80018 ANALYZE */ ...` 或 `FORMAT=... ANALYZE ...`，
+            // 在拼接 `EXPLAIN <target>`（尤其是 MySQL 降级路径）后意外执行 `EXPLAIN ANALYZE`。
+            if is_analyze_keyword(&upper) {
+                return Err(ConnError::InvalidInput {
+                    detail: "explain_readonly 禁止对 ANALYZE/ANALYSE 语句构造或执行 EXPLAIN".into(),
+                });
+            }
+            if engine == DbEngine::Mysql && current.starts_with("/*!") {
+                return Err(ConnError::InvalidInput {
+                    detail: "explain_readonly 禁止以 MySQL 可执行版本注释开头构造 EXPLAIN".into(),
+                });
+            }
+            if starts_with_keyword(&upper, "FORMAT") {
+                let after_format = skip_ws_and_comments(engine, &current["FORMAT".len()..])?;
+                if after_format.starts_with('=') {
+                    return Err(ConnError::InvalidInput {
+                        detail: "explain_readonly 禁止传入裸 EXPLAIN FORMAT=... 选项片段".into(),
+                    });
+                }
+            }
+            if current.starts_with('(') {
+                let close_idx = find_matching_paren(engine, current)?;
+                let inner_clean =
+                    strip_comments_in_segment(engine, &current[1..close_idx])?.to_ascii_uppercase();
+                let looks_like_subquery = starts_with_keyword(inner_clean.trim_start(), "SELECT")
+                    || starts_with_keyword(inner_clean.trim_start(), "WITH")
+                    || starts_with_keyword(inner_clean.trim_start(), "VALUES")
+                    || starts_with_keyword(inner_clean.trim_start(), "TABLE");
+                if !looks_like_subquery && contains_analyze_keyword(&inner_clean) {
+                    return Err(ConnError::InvalidInput {
+                        detail: "explain_readonly 禁止传入包含 ANALYZE/ANALYSE 的选项括号片段"
+                            .into(),
+                    });
+                }
+            }
             return Ok(current);
         }
 
@@ -900,13 +936,47 @@ mod tests {
             "EXPLAIN FORMAT=TREE /*!80018 ANALYZE */ SELECT 1",
             "EXPLAIN FORMAT=TREE ANALYZE SELECT 1",
             "EXPLAIN /* c */ ANALYZE DELETE FROM users",
+            // 无 EXPLAIN 前缀绕过（防止 MySQL 降级路径拼出 `EXPLAIN ANALYZE`）。
+            "ANALYZE DELETE FROM users",
+            "ANALYSE DELETE FROM users",
+            "/* c */ ANALYZE DELETE FROM users",
+            "/*!80018 ANALYZE */ DELETE FROM users",
+            "FORMAT=TREE ANALYZE DELETE FROM users",
+            "EXPLAIN (COSTS true) ANALYZE DELETE FROM users",
+            "(ANALYZE) DELETE FROM users",
         ];
         for sql in blocked_mysql {
             assert!(
                 build_explain_sql(DbEngine::Mysql, sql).is_err(),
-                "MySQL 应拒绝危险 EXPLAIN：{sql}"
+                "MySQL build_explain_sql 应拒绝危险 EXPLAIN：{sql}"
+            );
+            assert!(
+                build_mysql_fallback_explain_sql(sql).is_err(),
+                "MySQL build_mysql_fallback_explain_sql 应拒绝危险 EXPLAIN：{sql}"
             );
         }
+
+        // 无 EXPLAIN 前缀的 ANALYZE/ANALYSE 在 PG / SQLite 同样拦截，且合法括号子查询保持放行。
+        for sql in [
+            "ANALYZE DELETE FROM users",
+            "ANALYSE DELETE FROM users",
+            "/* c */ ANALYZE SELECT 1",
+            "EXPLAIN (COSTS true) ANALYZE DELETE FROM users",
+            "(ANALYZE) DELETE FROM users",
+        ] {
+            assert!(
+                build_explain_sql(DbEngine::Postgres, sql).is_err(),
+                "PostgreSQL 应拒绝无前缀 ANALYZE：{sql}"
+            );
+            assert!(
+                build_explain_sql(DbEngine::Sqlite, sql).is_err(),
+                "SQLite 应拒绝无前缀 ANALYZE：{sql}"
+            );
+        }
+        assert_eq!(
+            build_explain_sql(DbEngine::Postgres, "(SELECT 1) UNION (SELECT 2)").unwrap(),
+            "EXPLAIN (FORMAT JSON) (SELECT 1) UNION (SELECT 2)"
+        );
     }
 
     #[test]
