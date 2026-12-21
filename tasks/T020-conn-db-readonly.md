@@ -46,6 +46,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity（conn-dev）｜在分支 `agent/antigravity/T020` 完成 `opskeel-conn` 首批只读数据库连接层实现与自测：① 基于 `opskeel-vault` 最小作用域读取凭据、结构化组装 `sqlx` 选项后立即丢弃明文，统一清洗驱动错误为安全 `ConnError` 并通过类型擦除的 `DbConnectionManager` 与手写 `Debug` 阻断凭据外泄；② 按引擎启用只读保护（SQLite `SQLITE_OPEN_READONLY` + 拒 `file:` URI、MySQL `after_connect` `SET SESSION TRANSACTION READ ONLY` + 只读事务、PostgreSQL `new_without_pgpass()` + `default_transaction_read_only=on` + `BEGIN TRANSACTION READ ONLY`）及方言感知单语句校验；③ 实现 `list_connections`、`query_readonly`（含 SQLite `progress_handler` 真中断超时与单连接池复原）、`explain_readonly`（强制 ≤ 5s 超时、封堵注释混淆 `EXPLAIN ANALYZE`、解析三引擎可选 `estimated_rows`）、`inspect_schema`（三引擎库/表/视图/列/主键/索引探测）；④ 编写 `sqlite_e2e`（6 项）、`secret_leak`（4 项，含本机 `127.0.0.1` 模拟异常协议帧回显密码拦截）与 `sandbox_mysql_pg`（2 项 `#[ignore]` 本地容器测试）；⑤ `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（171 passed / 0 failed / 2 ignored，含 `opskeel-conn` 27 passed / 2 ignored）、`cargo run -p xtask -- check-deps` 全绿，摘要已落盘 `outputs/T020/acceptance-run.txt`。DoD 提议（待 Lead 合并时统一刷新）：活文档正文与规范入口无新增违规依赖，合并后在 `HANDOFF.md` 同步 T020 状态与 `opskeel-conn` 进度。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
