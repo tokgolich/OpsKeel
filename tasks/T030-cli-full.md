@@ -1,8 +1,8 @@
 ---
 id: T030
 title: "opskeel-cli 命令行入口完整实现（db/redis/ssh/sftp/audit 及 --json）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - cli/
   - outputs/T030/
@@ -34,10 +34,10 @@ reviewer:
 3. 编写端到端 CLI 集成测试（以临时 `--data-dir` + 本地 SQLite 生产标记沙箱实测：`db list`、`db schema`、`db query` 只读成功且脱敏限行、`db query` 生产写语句被拒返回退出码 3 且审计留痕 `cli:notty`、`--json` 输出合法、审计 `verify` 通过、无凭据泄露）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 完整子命令树 `clap` 校验通过，所有命令固定以 `Principal::Cli { tty }` 经 `Dispatcher` 执行（无论 tty 与否均按自动主体判定）
-- [ ] 端到端集成测试覆盖本地 SQLite 生产标记沙箱：`db list`/`schema`/`query` 只读脱敏限行、生产写拒执行退出码 3 且写审计、`--json` 输出与 `audit verify` 通过
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T030/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 完整子命令树 `clap` 校验通过，所有命令固定以 `Principal::Cli { tty }` 经 `Dispatcher` 执行（无论 tty 与否均按自动主体判定）
+- [x] 端到端集成测试覆盖本地 SQLite 生产标记沙箱：`db list`/`schema`/`query` 只读脱敏限行、生产写拒执行退出码 3 且写审计、`--json` 输出与 `audit verify` 通过
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T030/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -48,3 +48,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-2（首轮退回 #80 → 复审通过 #84）｜首轮拦截非 ASCII 时间戳切片 panic、`policy.toml` `Path::exists()` fail-open 及 `read_bounded_utf8` TOCTOU/FIFO OOM 3 项阻断缺陷；Author 于 `07843f5d` 全部修复并补齐全套回归。复审独立核验 `write_scope`、0 `unsafe`/0 `#[allow]`、跨平台 `IsTerminal` 自动主体边界与 `fmt`/`clippy -D warnings`/`cargo test --workspace`（309 passed / 2 ignored）/`xtask check-deps` 全绿。代码已合入 `main`，待批次收口同步 `HANDOFF.md` 后置 `done`。
