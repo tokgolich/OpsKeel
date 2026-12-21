@@ -1,8 +1,8 @@
 ---
 id: T029
 title: "opskeel-agent 内置 Agent 运行时（BYOK/本地模型/多步工具循环/安全上限）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-agent/
   - outputs/T029/
@@ -38,11 +38,11 @@ reviewer:
    - 覆盖全部 4 类 §13 运行上限（步数超限、同工具连错 3 次、总时长超时、token 预算耗尽）及中途人工一键停止；API Key 零泄露全文断言。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] OpenAI 兼容 / Anthropic / Ollama 三协议适配器经本机 `127.0.0.1` Mock HTTP 服务实测工具调用与结果回传通过
-- [ ] 契约 §13 四项运行上限（30 步、同工具连错 3 次、总时长、token 预算）与人工一键停止均有确定性测试验证
-- [ ] 端到端集成测试验证所有工具调用固定为 `Principal::BuiltinAgent` 经 `Dispatcher` 走策略/脱敏/审计，且 API Key 绝不泄露到错误/Debug/审计日志
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T029/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] OpenAI 兼容 / Anthropic / Ollama 三协议适配器经本机 `127.0.0.1` Mock HTTP 服务实测工具调用与结果回传通过
+- [x] 契约 §13 四项运行上限（30 步、同工具连错 3 次、总时长、token 预算）与人工一键停止均有确定性测试验证
+- [x] 端到端集成测试验证所有工具调用固定为 `Principal::BuiltinAgent` 经 `Dispatcher` 走策略/脱敏/审计，且 API Key 绝不泄露到错误/Debug/审计日志
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T029/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -53,3 +53,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-2（首轮退回 #83 → 复审通过 #88）｜首轮拦截 `reqwest` 默认 3xx 重定向泄露 `x-api-key`、无目标能力继承 `default_target` 导致环境降级与审计污染、无界响应体 OOM 及 `Authorization: Basic` 脱敏缺口 3 项阻断缺陷；Author 于 `51e3e595` 全部修复并补齐本机 307 重定向/流式超限/Basic 脱敏与审计断言回归测试。复审独立核验 `write_scope`、0 新增外部 crate、0 `unsafe`/0 `#[allow]` 及全仓 `fmt`/`clippy -D warnings`/`cargo test --workspace`（326 passed / 2 ignored）/`xtask check-deps` 全绿。代码已合入 `main`（`f3165c9`），待批次收口同步 `HANDOFF.md` 后置 `done`。
