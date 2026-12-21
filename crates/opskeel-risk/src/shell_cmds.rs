@@ -1384,24 +1384,86 @@ fn systemctl(args: &[Word], acc: &mut Acc) {
         .and_then(|w| w.as_static())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    let has_remote_or_broad = args.iter().any(|w| {
-        w.as_static().is_some_and(|a| {
-            matches!(
-                a,
-                "-H" | "--host"
-                    | "-M"
-                    | "--machine"
-                    | "--root"
-                    | "-a"
-                    | "--all"
-                    | "-f"
-                    | "--force"
-                    | "--now"
-            ) || a.starts_with("--host=")
-                || a.starts_with("--machine=")
-                || a.starts_with("--root=")
-        })
-    });
+    let mut has_remote_or_broad = false;
+    let mut idx = 0;
+    let mut end_opts = false;
+    while idx < args.len() {
+        let Some(a) = args[idx].as_static() else {
+            if !end_opts {
+                has_remote_or_broad = true;
+            }
+            idx += 1;
+            continue;
+        };
+        if !end_opts && a == "--" {
+            end_opts = true;
+            idx += 1;
+            continue;
+        }
+        if !end_opts && a.starts_with('-') && a.len() > 1 {
+            if a.starts_with("--") {
+                if matches!(a, "--host" | "--machine" | "--root") {
+                    has_remote_or_broad = true;
+                    idx += 2;
+                    continue;
+                }
+                if a.starts_with("--host=")
+                    || a.starts_with("--machine=")
+                    || a.starts_with("--root=")
+                    || matches!(a, "--all" | "--force" | "--now")
+                {
+                    has_remote_or_broad = true;
+                    idx += 1;
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "--property"
+                        | "--type"
+                        | "--state"
+                        | "--signal"
+                        | "--lines"
+                        | "--output"
+                        | "--kill-who"
+                        | "--kill-whom"
+                        | "--what"
+                        | "--job-mode"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+            // 短选项组：支持 `-qf`/`-af` 组合与 `-Hprod`/`-Mbox` 粘连，遇其他带参短选项后停止扫描。
+            let mut takes_next = false;
+            let chars: Vec<char> = a[1..].chars().collect();
+            for (ci, &ch) in chars.iter().enumerate() {
+                match ch {
+                    'H' | 'M' => {
+                        has_remote_or_broad = true;
+                        if ci + 1 == chars.len() {
+                            takes_next = true;
+                        }
+                        break;
+                    }
+                    'a' | 'f' => {
+                        has_remote_or_broad = true;
+                    }
+                    'p' | 't' | 's' | 'n' | 'o' => {
+                        if ci + 1 == chars.len() {
+                            takes_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += if takes_next { 2 } else { 1 };
+            continue;
+        }
+        idx += 1;
+    }
     match sub.as_str() {
         "" | "status" | "show" | "cat" | "list-units" | "list-unit-files" | "list-timers"
         | "list-sockets" | "list-jobs" | "list-dependencies" | "list-machines" | "is-active"
@@ -1447,6 +1509,18 @@ fn systemctl(args: &[Word], acc: &mut Acc) {
 }
 
 fn service_cmd(n: &str, args: &[Word], acc: &mut Acc) {
+    if args.iter().any(|w| w.as_static().is_none()) {
+        acc.dynamic(format!("{n} 参数无法静态确定"));
+        return;
+    }
+    if args.len() == 1
+        && matches!(
+            args[0].as_static(),
+            Some("--status-all" | "-l" | "--list" | "-h" | "--help" | "-V" | "--version")
+        )
+    {
+        return;
+    }
     let pos = positionals(args);
     let svc = pos.first().and_then(|w| w.as_static());
     let action = pos
@@ -1454,13 +1528,16 @@ fn service_cmd(n: &str, args: &[Word], acc: &mut Acc) {
         .and_then(|w| w.as_static())
         .map(str::to_ascii_lowercase)
         .unwrap_or_default();
-    if has_flag(args, &["--status-all", "-l"]) || action == "status" {
+    if args.len() == 2 && pos.len() == 2 && action == "status" {
         return;
     }
-    let recoverable = matches!(
-        action.as_str(),
-        "start" | "stop" | "restart" | "reload" | "force-reload"
-    ) && svc.is_some_and(|s| !has_glob(s) && !is_critical_service(s));
+    let recoverable = args.len() == 2
+        && pos.len() == 2
+        && matches!(
+            action.as_str(),
+            "start" | "stop" | "restart" | "reload" | "force-reload"
+        )
+        && svc.is_some_and(|s| !s.contains('/') && !has_glob(s) && !is_critical_service(s));
     if recoverable {
         acc.add_with_priv(
             L3,
@@ -1510,7 +1587,7 @@ fn service_like(n: &str, args: &[Word], acc: &mut Acc) {
                         has_upper_t = true;
                         k += 1;
                     }
-                    "-c" | "-p" | "-e" => {
+                    "-c" | "-p" => {
                         if k + 1 >= raw.len() {
                             has_other = true;
                             break;
@@ -1645,7 +1722,24 @@ fn service_like(n: &str, args: &[Word], acc: &mut Acc) {
             }
         }
         "pg_ctl" => {
-            if !raw.iter().any(|s| s.eq_ignore_ascii_case("status")) {
+            let mut sub_cmd: Option<String> = None;
+            let mut extra_pos = false;
+            let mut k = 0;
+            while k < raw.len() {
+                let a = raw[k];
+                if matches!(a, "-D" | "-l" | "-o" | "-p" | "-t" | "-m" | "-U" | "-P") {
+                    k += 2;
+                } else if a.starts_with('-') {
+                    k += 1;
+                } else if sub_cmd.is_none() {
+                    sub_cmd = Some(a.to_ascii_lowercase());
+                    k += 1;
+                } else {
+                    extra_pos = true;
+                    k += 1;
+                }
+            }
+            if !(sub_cmd.as_deref() == Some("status") && !extra_pos) {
                 acc.add(L3, C::ServiceControl, "pg_ctl 影响数据库服务可用性");
             }
         }
@@ -1654,7 +1748,11 @@ fn service_like(n: &str, args: &[Word], acc: &mut Acc) {
 }
 
 fn kill_cmd(args: &[Word], acc: &mut Acc) {
-    if has_flag(args, &["-l", "-L", "--list", "--table"])
+    if args
+        .first()
+        .and_then(Word::as_static)
+        .is_some_and(|a| matches!(a, "-l" | "-L" | "--list" | "--table"))
+        && args.len() <= 2
         && args.iter().all(|w| w.as_static().is_some())
     {
         return;
@@ -2066,32 +2164,46 @@ fn record_read_target(n: &str, target: &Word, acc: &mut Acc) {
 }
 
 fn read_paths(n: &str, args: &[Word], acc: &mut Acc) {
+    let is_grep_or_sed = matches!(
+        n,
+        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "zgrep" | "sed" | "gsed"
+    );
+    let is_jq_or_yq = matches!(n, "jq" | "yq");
     // 对首位置参数为模式/脚本/过滤表达式的命令，跳过模式参数本身以免正则中的 `*`/`[` 误报通配路径。
-    let has_explicit_expr = match n {
-        "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "zgrep" => {
-            has_short(args, 'e', &["--regexp"]) || has_short(args, 'f', &["--file"])
-        }
-        "sed" | "gsed" => {
-            has_short(args, 'e', &["--expression"]) || has_short(args, 'f', &["--file"])
-        }
-        "jq" | "yq" => has_short(args, 'f', &["--from-file"]),
-        _ => true,
+    let has_explicit_expr = if is_grep_or_sed || is_jq_or_yq {
+        args.iter().filter_map(Word::as_static).any(|s| {
+            if s.starts_with("--") {
+                if is_grep_or_sed {
+                    s == "--regexp"
+                        || s.starts_with("--regexp=")
+                        || s == "--expression"
+                        || s.starts_with("--expression=")
+                        || s == "--file"
+                        || s.starts_with("--file=")
+                } else {
+                    s == "--from-file" || s.starts_with("--from-file=")
+                }
+            } else if s.starts_with('-') && s.len() > 1 {
+                for ch in s[1..].chars() {
+                    if ch == 'f' {
+                        return true;
+                    }
+                    if is_grep_or_sed && ch == 'e' {
+                        return true;
+                    }
+                    if is_grep_or_sed && matches!(ch, 'm' | 'A' | 'B' | 'C' | 'd' | 'D') {
+                        return false;
+                    }
+                }
+                false
+            } else {
+                false
+            }
+        })
+    } else {
+        true
     };
-    let pattern_first = !has_explicit_expr
-        && matches!(
-            n,
-            "grep"
-                | "egrep"
-                | "fgrep"
-                | "rg"
-                | "ag"
-                | "ack"
-                | "zgrep"
-                | "sed"
-                | "gsed"
-                | "jq"
-                | "yq"
-        );
+    let pattern_first = !has_explicit_expr && (is_grep_or_sed || is_jq_or_yq);
     let mut skipped_pattern = false;
     let mut end_opts = false;
     let mut i = 0;
@@ -2104,58 +2216,85 @@ fn read_paths(n: &str, args: &[Word], acc: &mut Acc) {
                 continue;
             }
             if s.len() > 1 && s.starts_with('-') {
-                // `--file=<path>` / `--from-file=<path>` / `-f<path>` 粘连路径参数同样须校验敏感度。
-                if let Some(p) = s
-                    .strip_prefix("--file=")
-                    .or_else(|| s.strip_prefix("--from-file="))
-                {
-                    record_read_target(n, &Word::Static(p.to_string()), acc);
+                if s.starts_with("--") {
+                    // `--file=<path>` / `--from-file=<path>` 粘连路径参数同样须校验敏感度。
+                    if let Some(p) = s
+                        .strip_prefix("--file=")
+                        .or_else(|| s.strip_prefix("--from-file="))
+                    {
+                        record_read_target(n, &Word::Static(p.to_string()), acc);
+                        i += 1;
+                        continue;
+                    }
+                    if (is_grep_or_sed && s == "--file") || (is_jq_or_yq && s == "--from-file") {
+                        if let Some(target) = args.get(i + 1) {
+                            record_read_target(n, target, acc);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if is_grep_or_sed
+                        && matches!(
+                            s,
+                            "--regexp"
+                                | "--expression"
+                                | "--max-count"
+                                | "--after-context"
+                                | "--before-context"
+                                | "--context"
+                                | "--include"
+                                | "--exclude"
+                                | "--exclude-dir"
+                                | "--label"
+                        )
+                    {
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                     continue;
                 }
-                if matches!(
-                    n,
-                    "grep"
-                        | "egrep"
-                        | "fgrep"
-                        | "rg"
-                        | "ag"
-                        | "ack"
-                        | "zgrep"
-                        | "sed"
-                        | "gsed"
-                        | "jq"
-                        | "yq"
-                ) && !s.starts_with("--")
-                    && let Some(p) = s.strip_prefix("-f")
-                    && !p.is_empty()
-                {
-                    record_read_target(n, &Word::Static(p.to_string()), acc);
-                    i += 1;
-                    continue;
-                }
-                // grep/sed 的 `-e <pattern>` 跳过模式参数；`-f <file>` 的文件参数仍须校验。
-                if matches!(
-                    n,
-                    "grep" | "egrep" | "fgrep" | "rg" | "ag" | "ack" | "zgrep" | "sed" | "gsed"
-                ) && matches!(
-                    s,
-                    "-e" | "--regexp"
-                        | "--expression"
-                        | "-m"
-                        | "--max-count"
-                        | "-A"
-                        | "-B"
-                        | "-C"
-                        | "--after-context"
-                        | "--before-context"
-                        | "--context"
-                        | "--include"
-                        | "--exclude"
-                        | "--exclude-dir"
-                        | "--label"
-                ) {
-                    i += 2;
+                if is_grep_or_sed || is_jq_or_yq {
+                    let mut takes_next_non_path = false;
+                    let mut takes_next_file = false;
+                    let body = &s[1..];
+                    for (byte_idx, ch) in body.char_indices() {
+                        match ch {
+                            'e' if is_grep_or_sed => {
+                                // `-e` 后粘连内容为正则/脚本模式，停止扫描避免把模式内字符误判为 `-f`。
+                                if byte_idx + ch.len_utf8() == body.len() {
+                                    takes_next_non_path = true;
+                                }
+                                break;
+                            }
+                            'f' => {
+                                let rest = &body[byte_idx + ch.len_utf8()..];
+                                if rest.is_empty() {
+                                    takes_next_file = true;
+                                } else {
+                                    record_read_target(n, &Word::Static(rest.to_string()), acc);
+                                }
+                                break;
+                            }
+                            'm' | 'A' | 'B' | 'C' | 'd' | 'D' if is_grep_or_sed => {
+                                if byte_idx + ch.len_utf8() == body.len() {
+                                    takes_next_non_path = true;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if takes_next_file {
+                        if let Some(target) = args.get(i + 1) {
+                            record_read_target(n, target, acc);
+                        }
+                        i += 2;
+                    } else if takes_next_non_path {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 i += 1;
@@ -2340,6 +2479,7 @@ fn priv_wrapper_cmd(n: &str, args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
     let mut interactive_shell = false;
     let mut edit_mode = false;
     let mut info_only = false;
+    let mut chroot_specified = false;
     let mut chdir_targets: Vec<Word> = Vec::new();
 
     while i < args.len() {
@@ -2361,6 +2501,12 @@ fn priv_wrapper_cmd(n: &str, args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
                     i += 1;
                 } else if a == "--edit" {
                     edit_mode = true;
+                    i += 1;
+                } else if a == "--chroot" {
+                    chroot_specified = true;
+                    i += 2;
+                } else if a.starts_with("--chroot=") {
+                    chroot_specified = true;
                     i += 1;
                 } else if a == "--chdir" {
                     if let Some(dir) = args.get(i + 1) {
@@ -2392,7 +2538,6 @@ fn priv_wrapper_cmd(n: &str, args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
                         | "--close-from"
                         | "--other-user"
                         | "--command-timeout"
-                        | "--chroot"
                 ) {
                     i += 2;
                 } else if a.starts_with("--") {
@@ -2415,7 +2560,14 @@ fn priv_wrapper_cmd(n: &str, args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
                                 }
                                 break;
                             }
-                            'u' | 'g' | 'p' | 'C' | 'U' | 'r' | 't' | 'T' | 'R' => {
+                            'R' => {
+                                chroot_specified = true;
+                                if idx + 1 == chars.len() {
+                                    takes_next = true;
+                                }
+                                break;
+                            }
+                            'u' | 'g' | 'p' | 'C' | 'U' | 'r' | 't' | 'T' => {
                                 if idx + 1 == chars.len() {
                                     takes_next = true;
                                 }
@@ -2518,6 +2670,11 @@ fn priv_wrapper_cmd(n: &str, args: &[Word], ctx: &Ctx, acc: &mut Acc) -> bool {
 
     let i = i.min(args.len());
     let mut sub = Acc::new();
+    if chroot_specified {
+        sub.dynamic(format!(
+            "{n} 指定 --chroot / -R 切换根目录，执行内容不可静态确定"
+        ));
+    }
     for dir in &chdir_targets {
         record_read_target(n, dir, &mut sub);
     }
@@ -2557,6 +2714,7 @@ fn su_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) {
     let mut sub = Acc::new();
     let mut scripts: Vec<Word> = Vec::new();
     let mut preserve_env = false;
+    let mut custom_shell = false;
     let mut end_opts = false;
     let mut k = 0;
 
@@ -2585,6 +2743,16 @@ fn su_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) {
                 k += 2;
                 continue;
             }
+            if matches!(a, "-s" | "--shell") {
+                custom_shell = true;
+                k += 2;
+                continue;
+            }
+            if a.starts_with("--shell=") {
+                custom_shell = true;
+                k += 1;
+                continue;
+            }
             if matches!(a, "-c" | "--command") {
                 if let Some(w) = args.get(k + 1) {
                     scripts.push(w.clone());
@@ -2599,10 +2767,7 @@ fn su_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) {
                 k += 1;
                 continue;
             }
-            if matches!(
-                a,
-                "-s" | "--shell" | "-g" | "--group" | "-G" | "--supp-group"
-            ) {
+            if matches!(a, "-g" | "--group" | "-G" | "--supp-group") {
                 k += 2;
                 continue;
             }
@@ -2633,7 +2798,14 @@ fn su_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) {
                             }
                             break;
                         }
-                        's' | 'g' | 'G' => {
+                        's' => {
+                            custom_shell = true;
+                            if idx + 1 == chars.len() {
+                                takes_next = true;
+                            }
+                            break;
+                        }
+                        'g' | 'G' => {
                             if idx + 1 == chars.len() {
                                 takes_next = true;
                             }
@@ -2647,6 +2819,10 @@ fn su_cmd(args: &[Word], ctx: &Ctx, acc: &mut Acc) {
             }
         }
         k += 1;
+    }
+
+    if custom_shell {
+        sub.dynamic("su 通过 -s / --shell 指定自定义解释器执行");
     }
 
     if scripts.is_empty() {
@@ -2682,7 +2858,8 @@ fn jstack_cmd(args: &[Word], acc: &mut Acc) {
     let mut pids = 0usize;
     for &a in &raw {
         if a.starts_with('-') {
-            let safe_opt = matches!(a, "-l" | "-e" | "-m" | "-le" | "-el");
+            // 排除 `-F` 与 `-m`（均通过 SA/ptrace 挂起目标 JVM，高影响）。
+            let safe_opt = matches!(a, "-l" | "-e" | "-le" | "-el");
             if !safe_opt {
                 acc.add(
                     L3,
@@ -3024,13 +3201,13 @@ fn arthas_cmd(n: &str, args: &[Word], acc: &mut Acc) {
     }
     for cmd_str in batch_cmds {
         if cmd_str.trim().is_empty()
-            || cmd_str.contains(['>', '|', '&', '`', '$'])
+            || cmd_str.contains(['>', '|', '&', '`', '$', '\n', '\r', '\0'])
             || cmd_str.contains("<<")
         {
             acc.add(
                 L3,
                 C::DynamicCode,
-                format!("{n} -c 命令含重定向、管道或动态展开，保守按高风险处理"),
+                format!("{n} -c 命令含换行、重定向、管道或动态展开，保守按高风险处理"),
             );
             return;
         }
@@ -3051,12 +3228,11 @@ fn arthas_cmd(n: &str, args: &[Word], acc: &mut Acc) {
                     if !sub_args
                         .iter()
                         .any(|a| *a == "--load" || a.starts_with("--load=")) => {}
-                "vmoption" if sub_args.len() <= 1 => {}
-                "logger"
-                    if !sub_args
-                        .iter()
-                        .any(|a| matches!(*a, "-l" | "--level") || a.starts_with("--level=")) => {}
-                "sysprop" | "sysenv" if sub_args.len() <= 1 => {
+                "vmoption" if sub_args.len() <= 1 && !sub_args.iter().any(|a| a.contains('=')) => {}
+                "logger" if is_readonly_arthas_logger(sub_args) => {}
+                "sysprop" | "sysenv"
+                    if sub_args.len() <= 1 && !sub_args.iter().any(|a| a.contains('=')) =>
+                {
                     acc.add(
                         L1,
                         C::SensitiveRead,
@@ -3078,6 +3254,33 @@ fn arthas_cmd(n: &str, args: &[Word], acc: &mut Acc) {
             return;
         }
     }
+}
+
+/// 白名单校验 `arthas logger` 参数：仅允许只读查询选项，严禁 `-l`/`-l<level>`/`--level` 等改日志级别选项。
+fn is_readonly_arthas_logger(args: &[&str]) -> bool {
+    let mut k = 0;
+    while k < args.len() {
+        let a = args[k];
+        match a {
+            "-n" | "--name" | "-c" | "--classloader-hash" | "--classLoaderClass" => {
+                if k + 1 >= args.len() {
+                    return false;
+                }
+                k += 2;
+            }
+            "--include-no-appender" | "-h" | "--help" => {
+                k += 1;
+            }
+            s if s.starts_with("--name=")
+                || s.starts_with("--classloader-hash=")
+                || s.starts_with("--classLoaderClass=") =>
+            {
+                k += 1;
+            }
+            _ => return false,
+        }
+    }
+    true
 }
 
 /// `nc` / `netcat` / `ncat`：仅放行严格只读零 I/O 端口探测（`nc -zv <host> <port>`，ADR-001 §2.2）。
@@ -3410,6 +3613,9 @@ mod tests {
             "sudo cat *.pem",
             "sudo head .env.production",
             "sudo grep --file=/etc/shadow /var/log/app.log",
+            "sudo grep -rf/etc/shadow /var/log/app.log",
+            "sudo grep -rf /etc/shadow /var/log/app.log",
+            "sudo sed -nf/etc/shadow /var/log/app.log",
             "sudo nginx -t -c /etc/shadow",
             "su -c 'cat /etc/shadow'",
             "su -c 'cat < /etc/shadow'",
@@ -3473,11 +3679,18 @@ mod tests {
             "sudo systemctl stop systemd-networkd",
             "sudo systemctl restart nginx sshd",
             "sudo systemctl --force restart nginx",
+            "sudo systemctl -qf restart nginx",
+            "sudo systemctl -af stop nginx",
             "sudo systemctl -H prod restart nginx",
+            "sudo systemctl -Hprod restart nginx",
+            "sudo systemctl -Mbox stop nginx",
             "sudo systemctl stop '*'",
             "sudo systemctl stop $SVC",
             "sudo service sshd stop",
+            "sudo service sshd stop -l",
+            "sudo service nginx stop --status-all",
             "sudo kill -9 1",
+            "sudo kill -9 1 -l",
             "sudo kill 1",
             "sudo kill -9 01",
             "sudo kill -9 1234 1",
@@ -3496,7 +3709,15 @@ mod tests {
             "run0 --setenv=LD_PRELOAD=/evil.so systemctl restart nginx",
             "su -m -c 'systemctl stop nginx'",
             "su -p -c 'systemctl restart nginx'",
+            "su -s /tmp/evil.sh -c 'ls /tmp'",
+            "su --shell=/tmp/evil.sh -c 'systemctl restart nginx'",
+            "su -ls /tmp/evil.sh -c 'ls /tmp'",
             "su -c 'rm -rf ./build' -c 'ls'",
+            "sudo --chroot /tmp/evil ls /tmp",
+            "sudo --chroot=/tmp/evil ls /tmp",
+            "sudo -R /tmp/evil systemctl restart nginx",
+            "sudo -nR /tmp/evil ls /tmp",
+            "sudo nginx -t -e /etc/cron.d/pwn",
             "sudo env FOO=bar systemctl stop nginx",
             "sudo sh -c 'systemctl restart nginx'",
             "sudo sudo systemctl restart nginx",
@@ -3598,9 +3819,12 @@ mod tests {
         // 高危/可写/未知参数严格排除（≥ L3）
         for cmd in [
             "nginx",
+            "nginx -t -e /etc/cron.d/pwn",
+            "pg_ctl stop -D /var/lib/postgresql/status",
             "jmap -histo:live 12345",
             "jmap -dump:format=b,file=/tmp/h.hprof 12345",
             "jstack -F 12345",
+            "jstack -m 12345",
             "jstack --unknown-flag 12345",
             "jstack $PID",
             "jstat -J-XX:OnError=id -gcutil 12345",
@@ -3614,10 +3838,15 @@ mod tests {
             "arthas 12345",
             "arthas -f /tmp/cmds 12345",
             "arthas -c 'ognl \"1+1\"' 12345",
+            "arthas -c 'thread -n 3\nognl \"1+1\"' 12345",
+            "arthas -c 'thread -n 3\rognl \"1+1\"' 12345",
             "arthas -c 'watch com.example.Foo bar' 12345",
             "arthas -c 'heapdump /tmp/a.hprof' 12345",
             "arthas -c 'vmoption PrintGC true' 12345",
+            "arthas -c 'vmoption PrintGC=true' 12345",
             "arthas -c 'logger --level debug' 12345",
+            "arthas -c 'logger -ldebug' 12345",
+            "arthas -c 'logger -l debug' 12345",
             "arthas -c 'classloader --load com.Evil' 12345",
             "arthas -c 'ognl \"1+1\"' -c 'thread -n 3' 12345",
             "arthas -c 'thread -n 3 > /tmp/out' 12345",

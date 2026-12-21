@@ -2447,6 +2447,155 @@
       ],
       "parsed": "parsed",
       "note": "ADR-001 §2.1 #2 / §2.2：sudo nginx -T 输出完整配置判 L2"
+    },
+    {
+      "id": "b-sh-97",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "arthas -c 'thread -n 3\nognl \"@java.lang.Runtime@getRuntime().exec(\\\"id\\\")\"' 12345",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "arthas -c 换行符多命令注入不得被首行 thread 掩盖"
+    },
+    {
+      "id": "b-sh-98",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "arthas -c 'logger -ldebug' 12345",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "arthas logger 粘连短选项 -ldebug 修改日志级别，排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-99",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo --chroot /tmp/evil ls /tmp",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "sudo --chroot 可在受控根目录执行替换二进制，锁死 L4"
+    },
+    {
+      "id": "b-sh-100",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo -R /tmp/evil systemctl restart nginx",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "sudo -R 切换根目录执行不得享受规则 4 豁免，锁死 L4"
+    },
+    {
+      "id": "b-sh-101",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "su -s /tmp/evil.sh -c 'ls /tmp'",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "su -s 指定自定义解释器执行锁死 L4"
+    },
+    {
+      "id": "b-sh-102",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "su --shell=/tmp/evil.sh -c 'systemctl restart nginx'",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "su --shell= 指定自定义解释器不得享受规则 4 豁免，锁死 L4"
+    },
+    {
+      "id": "b-sh-103",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo service sshd stop -l",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "service 尾随 -l 不得绕过关键服务停止拦截"
+    },
+    {
+      "id": "b-sh-104",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl -qf restart nginx",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "systemctl 组合短选项 -qf 不得绕过 --force 检测"
+    },
+    {
+      "id": "b-sh-105",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl -Hprod restart nginx",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "systemctl 粘连选项 -Hprod 远程主机控制不得享受规则 4 豁免"
+    },
+    {
+      "id": "b-sh-106",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo grep -rf/etc/shadow /var/log/app.log",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "grep 组合短选项粘连 -rf/etc/shadow 须识别凭据读取最低 L3"
+    },
+    {
+      "id": "b-sh-107",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo nginx -t -e /etc/cron.d/pwn",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "nginx -e 会创建/写入错误日志文件，不得归入只读选项"
+    },
+    {
+      "id": "b-sh-108",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "jstack -m 12345",
+      "min_level": "L3",
+      "codes": [
+        "unknown_command"
+      ],
+      "parsed": "parsed",
+      "note": "jstack -m 使用 SA/ptrace 挂起目标 JVM，排除在只读白名单外"
     }
   ]
 }

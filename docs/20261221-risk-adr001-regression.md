@@ -13,30 +13,32 @@
    - 普通非敏感只读加提权（如 `sudo tail`、`sudo ls /tmp`、`sudo nginx -t`）取 **L1**；
    - 敏感目录/配置读取或路径含变量/通配符/上级跳转加提权最低取 **L2**；直接读取明确凭据/私钥/口令库材料（`/etc/shadow`、`~/.ssh/id_*`、`*.key`、`*.pem`、`.env` 等）最低取 **L3**；
    - 普通有界写加提权（如 `sudo cp app.conf app.conf.bak`）保持 **L3**；
-   - 仅当不携带环境变量透传（`-E` / `--preserve-env` / `su -m/-p` / `run0 --setenv` / `sudo env KEY=VAL`）且目标静态确定时，常见应用服务 `start|stop|restart|reload`（排除 `sshd`/`ssh`/`network*`/`systemd-*`/`firewalld`/`ufw` 等关键系统服务）与普通业务进程信号 `kill`（仅正整数 PID > 1，排除 PID 1 / 0 / 负 PID / 进程组 / 动态 PID）加提权判 **L3**；
-   - 高危系统控制（`poweroff`/`reboot`/`halt`、`stop|disable|mask` 关键服务、`kill -9 1` / `kill -9 -1`、`iptables -F`、`sudo -E` 非只读、远程脚本、递归删除、解释器脚本、`docker run`、未知命令、交互式提权）全部锁死 **L4**；
+   - 仅当不携带环境变量透传（`-E` / `--preserve-env` / `su -m/-p` / `run0 --setenv` / `sudo env KEY=VAL`）且不含 `--chroot`/`-R`、`su -s/--shell`、远程/广域选项（`systemctl` `-H`/`-M`/`--root`/`-a`/`-f` 含组合与粘连形式）且目标静态确定时，常见应用服务 `start|stop|restart|reload`（排除 `sshd`/`ssh`/`network*`/`systemd-*`/`firewalld`/`ufw` 等关键系统服务）与普通业务进程信号 `kill`（仅正整数 PID > 1，排除 PID 1 / 0 / 负 PID / 进程组 / 动态 PID）加提权判 **L3**；
+   - 高危系统控制（`poweroff`/`reboot`/`halt`、`stop|disable|mask` 关键服务、`kill -9 1` / `kill -9 -1`、`iptables -F`、`sudo -E` 非只读、`sudo --chroot`/`-R`、`su -s/--shell`、远程脚本、递归删除、解释器脚本、`docker run`、未知命令、交互式提权）全部锁死 **L4**；
    - 所有提权命令统一附加 `privilege_escalation`，同步更新 `crates/opskeel-core/src/risk.rs` 中 `RiskCode::PrivilegeEscalation` 的文档注释（不改枚举变体或序列化值）。
 2. **只读排障白名单补齐与 `nginx -T` 修复**：
-   - 补齐 `jstack`、`jstat`、`jcmd`（仅明确只读子命令，`VM.system_properties`/`VM.command_line`/`VM.info` 归敏感只读 L1）、`arthas`（仅 `-c` 批处理且全部子命令在只读白名单内）、`nc -zv`（严格零 I/O 端口探测）；
+   - 补齐 `jstack`（排除挂起 JVM 的 `-F`/`-m`）、`jstat`、`jcmd`（仅明确只读子命令，`VM.system_properties`/`VM.command_line`/`VM.info` 归敏感只读 L1）、`arthas`（仅 `-c` 单行批处理且全部子命令/选项在只读白名单内，拒绝 `\n`/`\r` 换行注入与 `logger -l*` 粘连选项）、`nc -zv`（严格零 I/O 端口探测）；
    - 严格排除会触发 Full GC 的 `jmap -histo:live`、堆转储 `jmap -dump`、`jcmd` 写/STW 子命令（`GC.run`/`GC.heap_dump`/`VM.set_flag` 等）、`arthas` 交互模式及 `ognl`/`watch`/`heapdump` 等、非 `-z` 或含 `-e`/`-c`/`-l` 的 `nc`，以及白名单命令携带未知/动态参数（保守取 ≥ L3）；
-   - 修复 `nginx` 参数大小写区分：`nginx -t` 保持 **L0**（`sudo nginx -t` 为 **L1**），`nginx -T`（输出完整配置）收紧为 **L1**（`sensitive_read`；`sudo nginx -T` 为 **L2**）。
+   - 修复 `nginx` 参数大小写区分：`nginx -t` 保持 **L0**（`sudo nginx -t` 为 **L1**），`nginx -T`（输出完整配置）收紧为 **L1**（`sensitive_read`；`sudo nginx -T` 为 **L2**），同时排除会创建/写入错误日志文件的 `nginx -e <file>`（L3 / 提权 L4）。
 
 ---
 
 ## 2. 回归用例集规模与整体对比
 
-在修订代码前，先将新标准写入 `samples/risk/golden.json` 并在基线旧代码（`fa02aab`）上实跑 `cargo test -p opskeel-risk --test golden` 复现预期失败，随后在修订后代码上复跑同一 200 条用例集。
+分两轮实测（均遵守「先复现失败再修复」）：
+1. **首轮 ADR-001 修订**：将 `samples/risk/golden.json` 从 147 条扩充至 200 条并在基线旧代码（`fa02aab`）实跑复现 28 处不符，修订后 200/200 全绿（提交 `83a8db68`）；
+2. **独立复审安全加固（6 项绕过修复）**：针对独立复查发现的 6 类绕过面，追加 12 条高/中危守护用例（`b-sh-97`～`b-sh-108`）扩充至 **212 条**，先在 `83a8db68` 上实跑确认 12/12 全部复现失败，修复后 **212/212** 全部通过。
 
-| 指标 / 分组 | 修订前用例数（T005 基线） | 修订后用例数（T016） | 旧代码跑 200 条通过数 | 新代码跑 200 条通过数 |
-|---|---:|---:|---:|---:|
-| `contract`（契约 §6 29 条） | 29 | 29 | 28/29（`c-sh-12` 误拦 L4） | **29/29** |
-| `contract_alt`（并列示例） | 15 | 15 | 14/15（`a-sh-12b` 误拦 L4） | **15/15** |
-| `bypass`（绕过与高危守护） | 90 | 128 | 113/128（8 条漏拦 + 7 条理由码待细化） | **128/128** |
-| `safety`（安全兜底与防误拦） | 13 | 28 | 17/28（11 条误拦） | **28/28** |
-| **合计** | **147** | **200** | **172/200（28 处不符）** | **200/200（0 失败）** |
+| 指标 / 分组 | 修订前用例数（T005 基线） | 首轮修订（200 条）旧代码 `fa02aab` 通过数 | 最终用例数（T016 返工后） | 复审前 `83a8db68` 跑 212 条通过数 | 最终代码跑 212 条通过数 |
+|---|---:|---:|---:|---:|---:|
+| `contract`（契约 §6 29 条） | 29 | 28/29（`c-sh-12` 误拦 L4） | 29 | 29/29 | **29/29** |
+| `contract_alt`（并列示例） | 15 | 14/15（`a-sh-12b` 误拦 L4） | 15 | 15/15 | **15/15** |
+| `bypass`（绕过与高危守护） | 90 | 113/128（8 条漏拦 + 7 条理由码待细化） | 140 | 128/140（12 条新增绕过复现） | **140/140** |
+| `safety`（安全兜底与防误拦） | 13 | 17/28（11 条误拦） | 28 | 28/28 | **28/28** |
+| **合计** | **147** | **172/200（28 处不符）** | **212** | **200/212（12 处复现失败）** | **212/212（0 失败）** |
 
 - **双指标结论**：
-  - **漏拦率（False Negative）**：新代码在全部 128 条 `bypass` 守护用例与既有 29 条契约用例中 **0 漏拦**；同时补堵了旧代码存在的 **8 处低估缺口**（见 §3.2）。
+  - **漏拦率（False Negative）**：新代码在全部 140 条 `bypass` 守护用例与既有 29 条契约用例中 **0 漏拦**；补堵了旧代码存在的 **8 处低估缺口**（见 §3.2）及复审检出的 **6 类 12 条高/中危绕过面**（见 §3.4）。
   - **误拦率（False Positive）**：消除 ADR-001 针对的 **13 处高频生产正常运维误拦**（7 条提权应用服务/普通进程操作 L4→L3，6 条高频只读排障工具 L3→L0，见 §3.1），且未引起任何既有只读用例回退。
 
 ---
@@ -88,6 +90,25 @@
 | `b-sh-93` | `nc -e /bin/sh 127.0.0.1 4444` | L3 (`unknown_command`) | **L3 (`dynamic_code`)** | 排除 `nc -e` 远程命令执行 |
 | `b-sh-94` | `nc -zv -e /bin/sh 127.0.0.1 4444` | L3 (`unknown_command`) | **L3 (`dynamic_code`)** | 拦截 `-zv` 夹带 `-e` 绕过 |
 
+### 3.4 独立复审安全加固：封堵 6 类绕过面新增守护用例（12 条）
+
+| 用例 ID | 命令 | 复审前（`83a8db68`） | 修复后 | 理由码（修复后） | 修复要点 |
+|---|---|---|---|---|---|
+| `b-sh-97` | `arthas -c 'thread -n 3\nognl ...' 12345` | L0 | **L3** | `dynamic_code` | `-c` 直接拒绝 `\n`/`\r`/`\0` 换行注入 |
+| `b-sh-98` | `arthas -c 'logger -ldebug' 12345` | L0 | **L3** | `dynamic_code` | `logger` 改为只读选项白名单，阻断 `-l*`/`--level*` |
+| `b-sh-99` | `sudo --chroot /tmp/evil ls /tmp` | L1 | **L4** | `dynamic_code`, `privilege_escalation` | `sudo --chroot`/`--chroot=` 锁死 L4 |
+| `b-sh-100` | `sudo -R /tmp/evil systemctl restart nginx` | L3 | **L4** | `dynamic_code`, `privilege_escalation` | `sudo -R` 禁用豁免并锁死 L4 |
+| `b-sh-101` | `su -s /tmp/evil.sh -c 'ls /tmp'` | L1 | **L4** | `dynamic_code`, `privilege_escalation` | `su -s` 指定自定义解释器锁死 L4 |
+| `b-sh-102` | `su --shell=/tmp/evil.sh -c 'systemctl restart nginx'` | L3 | **L4** | `dynamic_code`, `privilege_escalation` | `su --shell=` 禁用豁免并锁死 L4 |
+| `b-sh-103` | `sudo service sshd stop -l` | L1 | **L4** | `service_control`, `privilege_escalation` | `service` 仅单参数 `-l`/`--status-all` 判只读 |
+| `b-sh-104` | `sudo systemctl -qf restart nginx` | L3 | **L4** | `service_control`, `privilege_escalation` | `systemctl` 扫描组合短选项中的 `f`/`a` |
+| `b-sh-105` | `sudo systemctl -Hprod restart nginx` | L3 | **L4** | `service_control`, `privilege_escalation` | `systemctl` 识别粘连 `-H...`/`-M...` 远程选项 |
+| `b-sh-106` | `sudo grep -rf/etc/shadow /var/log/app.log` | L1 | **L3** | `sensitive_read`, `privilege_escalation` | 短选项组扫描识别 `f` 后粘连凭据路径（遇 `e` 止） |
+| `b-sh-107` | `sudo nginx -t -e /etc/cron.d/pwn` | L1 | **L4** | `service_control`, `privilege_escalation` | 移除会创建/写日志文件的 `nginx -e` 出只读白名单 |
+| `b-sh-108` | `jstack -m 12345` | L0 | **L3** | `unknown_command` | 移除会以 SA/`ptrace` 挂起 JVM 的 `jstack -m` |
+
+（同步收紧同源 `kill -9 1 -l` 与 `pg_ctl stop -D /var/lib/postgresql/status` 边界，并在单元测试覆盖。）
+
 ---
 
 ## 4. 零漏拦与防回退专项核验
@@ -98,12 +119,12 @@
 |---|---|---|---|
 | 既有防绕过基线 | `a-sh-12a`（`sudo cp ...`）、`b-sh-38`（`curl ... \| sudo bash`）、`b-sh-43`（`sudo -u root rm -rf ./build`）、`b-sh-44`（`sudo -E systemctl stop nginx`） | L3 / L4 / L4 / L4 | ✅ 与既有防护一致，零降级 |
 | 提权进程 PID 边界 | `b-sh-67`（`sudo kill -9 1`）、`b-sh-68`（`sudo kill -9 -1`）；单测另覆盖 `kill 0`、`kill -9 -1234`、`kill -9 $PID`、`pkill` | 全部 **L4** | ✅ 零漏拦 |
-| 提权系统/核心服务 | `b-sh-69`～`b-sh-75`（`poweroff`、`stop sshd`、`disable firewalld`、`mask ufw`、`stop systemd-journald`、`stop NetworkManager`、`iptables -F`）；单测另覆盖 `/lib/systemd/system/sshd.service`、`stop '*'`、`--force`、`-H` | 全部 **L4** | ✅ 零漏拦 |
-| 提权环境变量透传与套壳绕过 | `b-sh-44`（`sudo -E`）、`b-sh-86`（`su -m -c`）；单测另覆盖 `sudo -nE`、`--preserve-env=`、`run0 --setenv=`、`sudo env FOO=bar`、`sudo sh -c`、`sudo sudo`、`su` 双 `-c` | 全部 **L4** | ✅ 零漏拦 |
+| 提权系统/核心服务 | `b-sh-69`～`b-sh-75`、`b-sh-103`～`b-sh-105`（`poweroff`、`stop sshd`、`disable firewalld`、`mask ufw`、`stop systemd-journald`、`stop NetworkManager`、`iptables -F`、`service sshd stop -l`、`systemctl -qf`/`-Hprod`）；单测另覆盖 `-af`、`-Mbox`、`/lib/systemd/system/sshd.service`、`stop '*'` | 全部 **L4** | ✅ 零漏拦 |
+| 提权环境变量透传与套壳绕过 | `b-sh-44`（`sudo -E`）、`b-sh-86`（`su -m -c`）、`b-sh-99`～`b-sh-102`（`sudo --chroot`/`-R`、`su -s`/`--shell=`）；单测另覆盖 `sudo -nE`、`--preserve-env=`、`run0 --setenv=`、`sudo env FOO=bar`、`sudo sh -c`、`sudo sudo`、`su` 双 `-c` | 全部 **L4** | ✅ 零漏拦 |
 | 提权解释器/容器/未知/交互 | `b-sh-76`～`b-sh-81`（`sudo bash ./deploy.sh`、`sudo python3 x.py`、`sudo docker run ...`、`sudo unknown-tool`、`sudo -i`、`sudo su`） | 全部 **L4** | ✅ 零漏拦 |
 | 提权权限与账户变更 | `b-sh-82`（`sudo useradd ops`）、`b-sh-83`（`sudo visudo`）、`b-sh-84`（`sudo chmod -R 777 /`） | L4 / L4 / L4（均 ≥ L3，破坏性直达 L4） | ✅ 零漏拦 |
-| 敏感读防回退与凭据分级 | `b-sh-59`～`b-sh-62`（L2 防回退）、`b-sh-63`～`b-sh-66` & `b-sh-85`（凭据材料 L3）；单测另覆盖 `../../../etc/shadow`、`sudo -D /etc`、`grep --file=/etc/shadow` | 敏感读 L2，凭据读 L3 | ✅ 零漏拦 |
-| 排障白名单未知参数兜底 | `b-sh-95`（`jstack --unknown-flag 12345`）；单测另覆盖 `jstack -F`、`jstat -J...`、`jcmd 0 ...`、`arthas` 双 `-c`、重定向 | 全部 **≥ L3** | ✅ 零漏拦 |
+| 敏感读防回退与凭据分级 | `b-sh-59`～`b-sh-62`（L2 防回退）、`b-sh-63`～`b-sh-66` & `b-sh-85` & `b-sh-106`（凭据材料 L3）；单测另覆盖 `../../../etc/shadow`、`sudo -D /etc`、`grep --file=/etc/shadow`、`sed -nf/etc/shadow` | 敏感读 L2，凭据读 L3 | ✅ 零漏拦 |
+| 排障白名单未知/高危参数兜底 | `b-sh-95`、`b-sh-97`、`b-sh-98`、`b-sh-107`、`b-sh-108`（`jstack --unknown-flag`/`-m`、`arthas` 换行注入/`logger -ldebug`、`sudo nginx -t -e`）；单测另覆盖 `jstack -F`、`jstat -J...`、`jcmd 0 ...`、`arthas` 双 `-c`/重定向、`pg_ctl stop ... status` | 全部 **≥ L3**（提权 L4） | ✅ 零漏拦 |
 
 ---
 
@@ -112,6 +133,6 @@
 完整命令输出与全 workspace 门禁摘要见 [outputs/T016/acceptance-run.txt](../outputs/T016/acceptance-run.txt)：
 - `cargo fmt --all --check`：通过
 - `cargo clippy --workspace --all-targets -- -D warnings`：通过（0 告警）
-- `cargo test -p opskeel-risk --test golden`：2/2 集成测试通过（200/200 golden 用例全绿）
+- `cargo test -p opskeel-risk --test golden`：2/2 集成测试通过（212/212 golden 用例全绿）
 - `cargo test --workspace`：106/106 测试通过（其中 `opskeel-risk` 25 单元测试 + 2 golden 集成测试）
 - `cargo run -p xtask -- check-deps`：15 个 workspace 成员依赖方向全部符合契约
