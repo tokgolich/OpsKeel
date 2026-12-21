@@ -48,6 +48,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在分支 `agent/antigravity/T029` 完成 `opskeel-agent` 实现（`secret.rs`、`error.rs`、`provider.rs`、`runtime.rs`、`lib.rs` 及本机 `127.0.0.1` Mock HTTP 端到端测试 `tests/agent_e2e.rs`），`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（322 passed，其中 `opskeel-agent` 24 passed）、`cargo run -p xtask -- check-deps` 全绿，摘要已落盘 `outputs/T029/acceptance-run.txt`，待独立复查。
+- 2026-12-22｜antigravity｜按独立复查意见闭环全部 3 项安全缺陷与 3 项建议（禁用 HTTP 3xx 重定向、鉴权头标 `sensitive`、拒绝含 `userinfo` 的 `base_url`；无目标能力强制 `target=None` 并拒绝未声明 `connection_id`；`send_once` 改为 `content_length` + `chunk()` 8 MiB 硬上限防 OOM 并强化 `Authorization: Basic/Digest` 全段脱敏；清理 `empty_turn_streak` 死代码、统一 OpenAI 非对象 `arguments` 归一化及测试 `SqliteConnectOptions`），复跑全仓 326 passed（`opskeel-agent` 28 passed）全绿，刷新 `outputs/T029/acceptance-run.txt`，待复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

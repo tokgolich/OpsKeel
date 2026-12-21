@@ -121,11 +121,86 @@ pub(crate) fn sanitize_error_text(raw: &str, api_key: Option<&ApiKey>) -> String
         }
     }
 
+    cleaned = redact_authorization_header(&cleaned);
     cleaned = redact_header_token(&cleaned, "bearer ");
+    cleaned = redact_header_token(&cleaned, "basic ");
     cleaned = redact_header_token(&cleaned, "x-api-key:");
-    cleaned = redact_header_token(&cleaned, "authorization:");
 
     truncate_chars(&cleaned, MAX_ERROR_EXCERPT_CHARS)
+}
+
+/// 对 `Authorization: <scheme> <credentials>` 整段鉴权头值脱敏，覆盖 `Basic` / `Bearer` / `Digest` / 自定义方案与裸令牌。
+fn redact_authorization_header(input: &str) -> String {
+    const PREFIX: &str = "authorization:";
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+
+    while let Some(pos) = find_ascii_case_insensitive(rest, PREFIX) {
+        let end_prefix = pos + PREFIX.len();
+        out.push_str(&rest[..end_prefix]);
+        let after = &rest[end_prefix..];
+
+        let ws_len = after
+            .bytes()
+            .take_while(|b| *b == b' ' || *b == b'\t')
+            .count();
+        out.push_str(&after[..ws_len]);
+
+        let val_slice = &after[ws_len..];
+        let first_len = take_token_len(val_slice);
+        if first_len == 0 {
+            rest = val_slice;
+            continue;
+        }
+
+        let first_token = &val_slice[..first_len];
+        let after_first = &val_slice[first_len..];
+
+        // Digest / AWS4 等多键值认证头延续至行尾或安全结构分隔符；其余 `<scheme> <credentials>` 吞掉 scheme + 凭据两段
+        let consumed = if first_token.eq_ignore_ascii_case("digest")
+            || first_token.to_ascii_lowercase().starts_with("aws4-")
+        {
+            let tail_len = after_first
+                .bytes()
+                .take_while(|b| !matches!(b, b'\r' | b'\n' | b';' | b'}' | b')'))
+                .count();
+            first_len + tail_len
+        } else {
+            let mid_ws = after_first
+                .bytes()
+                .take_while(|b| *b == b' ' || *b == b'\t')
+                .count();
+            if mid_ws > 0 {
+                let cred_slice = &after_first[mid_ws..];
+                let cred_len = take_token_len(cred_slice);
+                if cred_len > 0 {
+                    first_len + mid_ws + cred_len
+                } else {
+                    first_len
+                }
+            } else {
+                first_len
+            }
+        };
+
+        out.push_str("[REDACTED]");
+        rest = &val_slice[consumed..];
+    }
+
+    out.push_str(rest);
+    out
+}
+
+fn take_token_len(slice: &str) -> usize {
+    slice
+        .bytes()
+        .take_while(|b| {
+            !matches!(
+                b,
+                b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b')' | b';'
+            )
+        })
+        .count()
 }
 
 /// 将大小写不敏感前缀后的非空白敏感值替换为 `[REDACTED]`。
@@ -146,15 +221,7 @@ fn redact_header_token(input: &str, prefix_lower: &str) -> String {
         out.push_str(&after[..ws_len]);
 
         let token_slice = &after[ws_len..];
-        let token_len = token_slice
-            .bytes()
-            .take_while(|b| {
-                !matches!(
-                    b,
-                    b' ' | b'\t' | b'\r' | b'\n' | b'"' | b'\'' | b',' | b'}' | b')' | b';'
-                )
-            })
-            .count();
+        let token_len = take_token_len(token_slice);
 
         if token_len > 0 {
             out.push_str("[REDACTED]");
@@ -222,12 +289,21 @@ mod tests {
         let raw_key = "sk-ant-api03-SuperSecretToken_774123";
         let key = ApiKey::new(raw_key);
         let leaky = format!(
-            "upstream error: invalid key {raw_key}; header Authorization: Bearer another_tok_888, x-api-key: extra_tok_999"
+            "上游错误：invalid key {raw_key}; Authorization: Bearer another_tok_888, Authorization: Basic dXNlcjpwYXNzMTIz, x-api-key: extra_tok_999; Basic c2VjcmV0X2Jhc2lj"
         );
         let cleaned = sanitize_error_text(&leaky, Some(&key));
         assert!(!cleaned.contains(raw_key));
         assert!(!cleaned.contains("another_tok_888"));
+        assert!(!cleaned.contains("dXNlcjpwYXNzMTIz"));
         assert!(!cleaned.contains("extra_tok_999"));
+        assert!(!cleaned.contains("c2VjcmV0X2Jhc2lj"));
         assert!(cleaned.contains("[REDACTED]"));
+
+        // Digest 等多键值 Authorization 头也须全段遮盖
+        let digest =
+            "上游返回 Authorization: Digest username=\"ops\", response=\"deadbeef9988\"\n下一步";
+        let cleaned_digest = sanitize_error_text(digest, None);
+        assert!(!cleaned_digest.contains("deadbeef9988"));
+        assert!(cleaned_digest.contains("下一步"));
     }
 }

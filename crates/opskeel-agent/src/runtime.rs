@@ -1099,7 +1099,6 @@ impl AgentRuntime {
         let mut last_assistant_note: Option<String> = None;
         let mut last_invocation_id: Option<Uuid> = None;
         let mut consecutive_failure: Option<(String, usize)> = None;
-        let mut empty_turn_streak: usize = 0;
         let max_model_turns = request.limits.max_steps.saturating_add(2);
 
         let stop_reason: StopReason = 'agent_loop: loop {
@@ -1183,28 +1182,12 @@ impl AgentRuntime {
 
             // 4. 模型未请求工具调用 → 正常结束
             if turn_response.tool_calls.is_empty() {
-                if turn_response
-                    .content
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty())
-                {
-                    messages.push(ChatMessage::Assistant {
-                        content: turn_response.content,
-                        tool_calls: Vec::new(),
-                    });
-                    break 'agent_loop StopReason::Completed;
-                }
-                empty_turn_streak += 1;
-                if empty_turn_streak >= 2 {
-                    break 'agent_loop StopReason::Completed;
-                }
                 messages.push(ChatMessage::Assistant {
-                    content: Some(String::new()),
+                    content: turn_response.content.or_else(|| Some(String::new())),
                     tool_calls: Vec::new(),
                 });
                 break 'agent_loop StopReason::Completed;
             }
-            empty_turn_streak = 0;
 
             // 5. 校验本轮首个工具调用前是否已达步数上限（避免把未执行的 tool_calls 挂进对话历史）
             if steps.len() >= request.limits.max_steps {

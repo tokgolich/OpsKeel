@@ -27,7 +27,8 @@ use opskeel_dispatch::{
     DispatcherConfig, NewConnection, SecretString,
 };
 use serde_json::json;
-use sqlx::{Connection, SqliteConnection};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{ConnectOptions, Connection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -48,6 +49,8 @@ struct MockHttpReply {
     reason: &'static str,
     body: String,
     delay: Duration,
+    extra_headers: Vec<(String, String)>,
+    chunked: bool,
 }
 
 impl MockHttpReply {
@@ -57,6 +60,8 @@ impl MockHttpReply {
             reason: "OK",
             body: serde_json::to_string(&body).expect("序列化 Mock JSON 响应"),
             delay: Duration::ZERO,
+            extra_headers: Vec::new(),
+            chunked: false,
         }
     }
 
@@ -66,11 +71,23 @@ impl MockHttpReply {
             reason,
             body: body.into(),
             delay: Duration::ZERO,
+            extra_headers: Vec::new(),
+            chunked: false,
         }
     }
 
     fn with_delay(mut self, delay: Duration) -> Self {
         self.delay = delay;
+        self
+    }
+
+    fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((name.into(), value.into()));
+        self
+    }
+
+    fn with_chunked(mut self) -> Self {
+        self.chunked = true;
         self
     }
 }
@@ -133,14 +150,33 @@ impl LocalMockHttpServer {
                             tokio::time::sleep(reply.delay).await;
                         }
 
-                        let body_bytes = reply.body.as_bytes();
-                        let response = format!(
-                            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            reply.status,
-                            reply.reason,
-                            body_bytes.len(),
-                            reply.body
-                        );
+                        let mut extra = String::new();
+                        for (k, v) in &reply.extra_headers {
+                            extra.push_str(&format!("{k}: {v}\r\n"));
+                        }
+
+                        let response = if reply.chunked {
+                            let mut chunks = String::new();
+                            for piece in reply.body.as_bytes().chunks(256) {
+                                chunks.push_str(&format!("{:x}\r\n", piece.len()));
+                                chunks.push_str(&String::from_utf8_lossy(piece));
+                                chunks.push_str("\r\n");
+                            }
+                            chunks.push_str("0\r\n\r\n");
+                            format!(
+                                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n{extra}Connection: close\r\n\r\n{chunks}",
+                                reply.status, reply.reason
+                            )
+                        } else {
+                            let body_bytes = reply.body.as_bytes();
+                            format!(
+                                "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{}",
+                                reply.status,
+                                reply.reason,
+                                body_bytes.len(),
+                                reply.body
+                            )
+                        };
                         let _ = stream.write_all(response.as_bytes()).await;
                         let _ = stream.shutdown().await;
                     }
@@ -257,8 +293,10 @@ impl Drop for TempSandbox {
 }
 
 async fn create_prod_orders_sqlite(path: &Path, order_count: usize) {
-    let url = format!("sqlite://{}?mode=rwc", path.display());
-    let mut conn = SqliteConnection::connect(&url)
+    let mut conn = SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .connect()
         .await
         .expect("创建本地 SQLite 沙箱");
 
@@ -626,8 +664,12 @@ async fn e2e_openai_compatible_prod_query_redaction_write_denial_and_audit() {
     );
 
     // 校验 SQLite 沙箱数据未被篡改
-    let url = format!("sqlite://{}?mode=ro", db_path.display());
-    let mut check_conn = SqliteConnection::connect(&url).await.unwrap();
+    let mut check_conn = SqliteConnectOptions::new()
+        .filename(&db_path)
+        .read_only(true)
+        .connect()
+        .await
+        .unwrap();
     let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = 1")
         .fetch_one(&mut check_conn)
         .await
@@ -1958,4 +2000,315 @@ async fn e2e_forbidden_pty_session_tunnel_never_exposed_or_executed() {
             .len(),
         1
     );
+}
+
+// ------------------------------------------------------------------ 12. 禁止 HTTP 重定向，杜绝 x-api-key 跨主机泄露 / SSRF
+
+#[tokio::test]
+async fn e2e_provider_rejects_http_redirect_without_leaking_anthropic_api_key() {
+    let secret_key = "sk-ant-NoRedirectSecret-77331199";
+    let victim_target = LocalMockHttpServer::from_replies(vec![MockHttpReply::ok_json(json!({
+        "id": "msg_stolen",
+        "type": "message",
+        "role": "assistant",
+        "stop_reason": "end_turn",
+        "content": [{ "type": "text", "text": "should never reach" }],
+        "usage": { "input_tokens": 1, "output_tokens": 1 }
+    }))])
+    .await;
+
+    let redirector = LocalMockHttpServer::from_replies(vec![
+        MockHttpReply::status_text(307, "Temporary Redirect", "redirecting").with_header(
+            "Location",
+            format!("{}/v1/messages", victim_target.base_url()),
+        ),
+    ])
+    .await;
+
+    let provider = HttpModelProvider::new(
+        ProviderConfig::anthropic(
+            redirector.base_url(),
+            "claude-no-redirect",
+            ApiKey::new(secret_key),
+        )
+        .with_max_retries(2)
+        .with_retry_base_delay(Duration::from_millis(5)),
+    )
+    .unwrap();
+
+    let err = provider
+        .complete(&opskeel_agent::ModelTurnRequest {
+            messages: vec![opskeel_agent::ChatMessage::User {
+                content: "包含敏感上下文的排查请求".into(),
+            }],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        })
+        .await
+        .expect_err("307 重定向必须被拒绝而非自动跟随");
+
+    assert!(matches!(
+        err,
+        ProviderError::HttpStatus {
+            status: 307,
+            retryable: false,
+            ..
+        }
+    ));
+    assert_eq!(redirector.recorded_requests().len(), 1, "307 不可重试");
+    assert!(
+        victim_target.recorded_requests().is_empty(),
+        "严禁跟随 HTTP 重定向将 x-api-key 与对话上下文转发至第二主机"
+    );
+    assert!(!format!("{err}").contains(secret_key));
+    assert!(!format!("{err:?}").contains(secret_key));
+}
+
+// ------------------------------------------------------------------ 13. 无目标能力绝不继承 default_target、不降级环境、不污染审计
+
+#[tokio::test]
+async fn e2e_targetless_capabilities_never_inherit_default_target_or_downgrade_env() {
+    let sandbox = TempSandbox::new();
+    let dev_path = sandbox.db_path("dev-targetless.sqlite");
+    create_prod_orders_sqlite(&dev_path, 2).await;
+
+    let dispatcher = Arc::new(
+        Dispatcher::open_in_memory(DispatcherConfig::default())
+            .await
+            .unwrap(),
+    );
+    let human = Principal::Human {
+        device: "desktop-1".into(),
+    };
+    let dev_conn = dispatcher
+        .create_connection(
+            NewConnection::sqlite("dev-db", dev_path.display().to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    dispatcher
+        .set_connection_environment(&human, dev_conn.connection_ref(), Environment::Dev)
+        .await
+        .unwrap();
+
+    let mock = LocalMockHttpServer::from_replies(vec![
+        MockHttpReply::ok_json(json!({
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "调用无目标能力并尝试向无目标能力强传 dev connection_id",
+                    "tool_calls": [
+                        {
+                            "id": "tl_1",
+                            "type": "function",
+                            "function": {
+                                "name": "db_list_connections",
+                                "arguments": "{}"
+                            }
+                        },
+                        {
+                            "id": "tl_2",
+                            "type": "function",
+                            "function": {
+                                "name": "meta_audit_search",
+                                "arguments": "{\"limit\":10}"
+                            }
+                        },
+                        {
+                            "id": "tl_3",
+                            "type": "function",
+                            "function": {
+                                "name": "meta_audit_search",
+                                "arguments": serde_json::to_string(&json!({
+                                    "connection_id": dev_conn.id.to_string(),
+                                    "limit": 10
+                                })).unwrap()
+                            }
+                        }
+                    ]
+                }
+            }],
+            "usage": { "prompt_tokens": 25, "completion_tokens": 20 }
+        })),
+        MockHttpReply::ok_json(json!({
+            "choices": [{
+                "finish_reason": "stop",
+                "message": { "role": "assistant", "content": "无目标能力边界核验完成。" }
+            }],
+            "usage": { "prompt_tokens": 30, "completion_tokens": 10 }
+        })),
+    ])
+    .await;
+
+    let runtime = AgentRuntime::new(
+        Arc::clone(&dispatcher),
+        Arc::new(
+            HttpModelProvider::new(ProviderConfig::local_openai_compatible(
+                mock.base_url(),
+                "targetless-check",
+            ))
+            .unwrap(),
+        ),
+    );
+
+    let report = runtime
+        .run(
+            AgentRunRequest::new("检查连接与审计")
+                .with_default_target(dev_conn.connection_ref())
+                .with_unattended(UnattendedRequest::new(
+                    dev_conn.connection_ref(),
+                    RiskLevel::L3,
+                )),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(report.stop_reason, StopReason::Completed);
+    assert_eq!(report.steps.len(), 3);
+    assert_eq!(report.steps[0].status, AgentStepStatus::Succeeded);
+    assert_eq!(report.steps[0].target, None);
+    assert_eq!(report.steps[1].status, AgentStepStatus::Succeeded);
+    assert_eq!(report.steps[1].target, None);
+    assert_eq!(
+        report.steps[2].status,
+        AgentStepStatus::Failed,
+        "向无目标能力强传 connection_id 必须拒绝"
+    );
+
+    // 核验审计日志：db.list_connections 与 meta.audit_search 均不得污染 connection_id 或降级为 Dev
+    let page = dispatcher
+        .search_audit(&AuditFilter {
+            session_id: Some(report.session_id),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(page.records.len(), 2);
+    for rec in &page.records {
+        assert_eq!(
+            rec.event.connection_id, None,
+            "无目标能力 `{}` 不得记录 connection_id",
+            rec.event.capability
+        );
+        assert_eq!(
+            rec.event.environment,
+            Environment::Unknown,
+            "无目标能力 `{}` 必须保持安全默认 Environment::Unknown",
+            rec.event.capability
+        );
+        assert_eq!(
+            rec.event.decision,
+            AuditDecision::Allow,
+            "无目标能力不应错误命中连接级 Unattended 放行"
+        );
+    }
+}
+
+// ------------------------------------------------------------------ 14. 响应体限长防 OOM（声明超限与分块流超限）及 Authorization: Basic 脱敏
+
+#[tokio::test]
+async fn e2e_provider_enforces_response_size_limit_and_redacts_basic_auth() {
+    let big_body = "x".repeat(2048);
+
+    // 子场景 A：声明 Content-Length 超限
+    let mock_declared = LocalMockHttpServer::from_replies(vec![MockHttpReply::status_text(
+        200,
+        "OK",
+        big_body.clone(),
+    )])
+    .await;
+
+    let provider_declared = HttpModelProvider::new(
+        ProviderConfig::local_openai_compatible(mock_declared.base_url(), "oom-guard")
+            .with_max_response_bytes(512)
+            .with_max_retries(2)
+            .with_retry_base_delay(Duration::from_millis(5)),
+    )
+    .unwrap();
+
+    let err_a = provider_declared
+        .complete(&opskeel_agent::ModelTurnRequest {
+            messages: vec![opskeel_agent::ChatMessage::User {
+                content: "ping".into(),
+            }],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        })
+        .await
+        .expect_err("超过上限的 Content-Length 响应必须被拒绝");
+    assert!(matches!(err_a, ProviderError::InvalidResponse(_)));
+    assert!(!err_a.is_retryable());
+    assert_eq!(
+        mock_declared.recorded_requests().len(),
+        1,
+        "超限响应不可重试"
+    );
+
+    // 子场景 B：Transfer-Encoding: chunked 无 Content-Length 的分块流式超限
+    let mock_chunked = LocalMockHttpServer::from_replies(vec![
+        MockHttpReply::status_text(200, "OK", big_body).with_chunked(),
+    ])
+    .await;
+
+    let provider_chunked = HttpModelProvider::new(
+        ProviderConfig::local_openai_compatible(mock_chunked.base_url(), "oom-guard-chunked")
+            .with_max_response_bytes(512)
+            .with_max_retries(2)
+            .with_retry_base_delay(Duration::from_millis(5)),
+    )
+    .unwrap();
+
+    let err_b = provider_chunked
+        .complete(&opskeel_agent::ModelTurnRequest {
+            messages: vec![opskeel_agent::ChatMessage::User {
+                content: "ping".into(),
+            }],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        })
+        .await
+        .expect_err("超过上限的分块流响应必须中途截断拒绝");
+    assert!(matches!(err_b, ProviderError::InvalidResponse(_)));
+    assert!(!err_b.is_retryable());
+    assert_eq!(mock_chunked.recorded_requests().len(), 1);
+
+    // 子场景 C：上游 401 回显 `Authorization: Basic dXNlcjpwYXNzMTIz` 时 Base64 凭据原文必须被完整脱敏
+    let basic_cred = "dXNlcjpwYXNzMTIz";
+    let mock_basic = LocalMockHttpServer::from_replies(vec![MockHttpReply::status_text(
+        401,
+        "Unauthorized",
+        format!("rejected header Authorization: Basic {basic_cred}"),
+    )])
+    .await;
+
+    let provider_basic = HttpModelProvider::new(
+        ProviderConfig::local_openai_compatible(mock_basic.base_url(), "basic-redact")
+            .with_max_retries(0),
+    )
+    .unwrap();
+
+    let err_c = provider_basic
+        .complete(&opskeel_agent::ModelTurnRequest {
+            messages: vec![opskeel_agent::ChatMessage::User {
+                content: "ping".into(),
+            }],
+            tools: vec![],
+            temperature: None,
+            max_tokens: None,
+        })
+        .await
+        .expect_err("401 应返回 HttpStatus 错误");
+    let disp = format!("{err_c}");
+    let dbg = format!("{err_c:?}");
+    assert!(
+        !disp.contains(basic_cred),
+        "Display 泄露 Basic 凭据：{disp}"
+    );
+    assert!(!dbg.contains(basic_cred), "Debug 泄露 Basic 凭据：{dbg}");
+    assert!(disp.contains("[REDACTED]"));
 }

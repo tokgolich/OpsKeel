@@ -53,6 +53,9 @@ pub const MAX_PROVIDER_RETRIES: u8 = 2;
 /// 瞬态重试指数退避基础间隔。
 pub const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(200);
 
+/// 模型单次 HTTP 响应体读取硬上限（8 MiB，防止恶意或异常上游返回超大响应体导致 OOM）。
+pub const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
 /// 确保 `rustls` 默认加密提供方（基于已锁定的 `ring`）在进程内一次性安装，支撑 `reqwest` 的 `rustls-no-provider` 模式。
 static RUSTLS_PROVIDER_INIT: Once = Once::new();
 
@@ -358,7 +361,11 @@ pub fn resolve_tool_capability(
 /// 从模型输出的工具参数对象中提取 `InvokeRequest.target` 与清洗后的能力参数。
 ///
 /// 安全约束：
-/// - 若模型传入 `connection_id`，必须为合法 UUID 字符串，严禁静默忽略；
+/// - 对于无目标能力（`!capability_requires_target(spec)`，如 `meta.*` 与 `db.list_connections`），
+///   **强制 `target = None`**，绝不继承 `default_target`（防止将无目标能力降级为非生产环境或污染审计
+///   `connection_id`）；且若其原生 Schema 未声明 `connection_id`，模型强行传入 `connection_id` 直接拒绝；
+/// - 对于未注册能力（`spec == None`），同样不继承 `default_target`，保持安全默认 `Environment::Unknown`；
+/// - 若需要目标连接且模型传入 `connection_id`，必须为合法 UUID 字符串，严禁静默忽略；
 /// - 若能力原生 Schema 未声明 `connection_id`，转发前剥离该路由字段以免触发 `deny_unknown_fields`；
 /// - 绝不信任或传递任何模型伪造的环境信息（环境由 `Dispatcher` 从 Vault 权威解析）。
 pub(crate) fn extract_target_and_params(
@@ -373,6 +380,21 @@ pub(crate) fn extract_target_and_params(
     };
 
     let keep_in_params = spec.is_some_and(schema_declares_connection_id);
+    let requires_target = spec.is_some_and(capability_requires_target);
+
+    if !requires_target {
+        if let Some(raw_val) = map.get(PARAM_CONNECTION_ID)
+            && !keep_in_params
+        {
+            if raw_val.is_null() {
+                map.remove(PARAM_CONNECTION_ID);
+            } else {
+                return Err("该能力为无目标能力，禁止传入 `connection_id` 参数".to_owned());
+            }
+        }
+        return Ok((None, Value::Object(map)));
+    }
+
     let explicit_target = if let Some(raw_val) = map.get(PARAM_CONNECTION_ID) {
         if raw_val.is_null() {
             if !keep_in_params {
@@ -591,6 +613,8 @@ pub struct ProviderConfig {
     pub max_retries: u8,
     /// 瞬态重试指数退避基础间隔。
     pub retry_base_delay: Duration,
+    /// 单次 HTTP 响应体最大读取字节数（默认且硬上限 [`MAX_RESPONSE_BODY_BYTES`] = 8 MiB，可收紧不可无界）。
+    pub max_response_bytes: usize,
 }
 
 impl ProviderConfig {
@@ -610,6 +634,7 @@ impl ProviderConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -625,6 +650,7 @@ impl ProviderConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -644,6 +670,7 @@ impl ProviderConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -659,6 +686,7 @@ impl ProviderConfig {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             max_retries: DEFAULT_MAX_RETRIES,
             retry_base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_response_bytes: MAX_RESPONSE_BODY_BYTES,
         }
     }
 
@@ -704,6 +732,13 @@ impl ProviderConfig {
         self
     }
 
+    /// 收紧单次 HTTP 响应体读取字节数上限（须满足 `1..=MAX_RESPONSE_BODY_BYTES`）。
+    #[must_use]
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
     /// 校验配置完整性与安全边界。
     pub fn validate(&self) -> Result<(), ProviderError> {
         if self.model.trim().is_empty() {
@@ -725,6 +760,11 @@ impl ProviderConfig {
                 "端点地址缺少有效主机名".into(),
             ));
         }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ProviderError::InvalidConfig(
+                "端点 URL 禁止嵌入用户名或密码（userinfo），请改用防泄露 ApiKey 字段".into(),
+            ));
+        }
         if self.request_timeout.is_zero() {
             return Err(ProviderError::InvalidConfig("请求超时必须大于 0".into()));
         }
@@ -738,6 +778,12 @@ impl ProviderConfig {
             return Err(ProviderError::InvalidConfig(
                 "default_max_tokens 必须大于 0".into(),
             ));
+        }
+        if self.max_response_bytes == 0 || self.max_response_bytes > MAX_RESPONSE_BODY_BYTES {
+            return Err(ProviderError::InvalidConfig(format!(
+                "max_response_bytes 必须在 1..={MAX_RESPONSE_BODY_BYTES} 范围内（收到 {}）",
+                self.max_response_bytes
+            )));
         }
         let has_key = self.api_key.as_ref().is_some_and(|k| !k.is_empty());
         let is_local = is_loopback_url(&parsed);
@@ -834,7 +880,10 @@ impl HttpModelProvider {
         let parsed = reqwest::Url::parse(&endpoint)
             .map_err(|_| ProviderError::InvalidConfig("归一化后的端点 URL 非法".into()))?;
 
-        let mut builder = reqwest::Client::builder().timeout(config.request_timeout);
+        // 严禁跟随 HTTP 重定向（防止 3xx 将 x-api-key 与上下文转发至任意第三方或内网 SSRF 目标）
+        let mut builder = reqwest::Client::builder()
+            .timeout(config.request_timeout)
+            .redirect(reqwest::redirect::Policy::none());
         // 本机回环端点（如 Ollama / 本地 vLLM / 集成测试 Mock）显式跳过系统代理，避免被环境代理劫持
         if is_loopback_url(&parsed) {
             builder = builder.no_proxy();
@@ -872,10 +921,11 @@ impl HttpModelProvider {
                 if let Some(ref key) = self.config.api_key
                     && !key.is_empty()
                 {
-                    let val = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
+                    let mut val = HeaderValue::from_str(&format!("Bearer {}", key.expose_secret()))
                         .map_err(|_| {
                             ProviderError::InvalidConfig("API Key 包含非法 HTTP 请求头字符".into())
                         })?;
+                    val.set_sensitive(true);
                     headers.insert(AUTHORIZATION, val);
                 }
             }
@@ -883,9 +933,10 @@ impl HttpModelProvider {
                 if let Some(ref key) = self.config.api_key
                     && !key.is_empty()
                 {
-                    let val = HeaderValue::from_str(key.expose_secret()).map_err(|_| {
+                    let mut val = HeaderValue::from_str(key.expose_secret()).map_err(|_| {
                         ProviderError::InvalidConfig("Anthropic API Key 包含非法请求头字符".into())
                     })?;
+                    val.set_sensitive(true);
                     headers.insert("x-api-key", val);
                 }
                 let ver =
@@ -921,7 +972,7 @@ impl HttpModelProvider {
         headers: &HeaderMap,
         body: &Value,
     ) -> Result<ModelTurnResponse, ProviderError> {
-        let resp = self
+        let mut resp = self
             .client
             .post(&self.endpoint)
             .headers(headers.clone())
@@ -946,7 +997,17 @@ impl HttpModelProvider {
             })?;
 
         let status = resp.status();
-        let raw_text = resp.text().await.map_err(|err| {
+        let max_bytes = self.config.max_response_bytes.min(MAX_RESPONSE_BODY_BYTES);
+        if let Some(declared_len) = resp.content_length()
+            && declared_len > max_bytes as u64
+        {
+            return Err(ProviderError::InvalidResponse(format!(
+                "模型响应体声明大小（{declared_len} 字节）超出安全上限（{max_bytes} 字节），已拒绝读取"
+            )));
+        }
+
+        let mut buf: Vec<u8> = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
             if err.is_timeout() {
                 ProviderError::Timeout {
                     timeout: self.config.request_timeout,
@@ -957,7 +1018,15 @@ impl HttpModelProvider {
                     retryable: true,
                 }
             }
-        })?;
+        })? {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(ProviderError::InvalidResponse(format!(
+                    "模型响应体流式大小超出安全上限（{max_bytes} 字节），已中止读取"
+                )));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        let raw_text = String::from_utf8_lossy(&buf).into_owned();
 
         if !status.is_success() {
             let code = status.as_u16();
@@ -1057,8 +1126,12 @@ fn build_openai_request_body(config: &ProviderConfig, request: &ModelTurnRequest
                     let calls: Vec<Value> = tool_calls
                         .iter()
                         .map(|call| {
-                            let args_str = serde_json::to_string(&call.arguments)
-                                .unwrap_or_else(|_| "{}".to_owned());
+                            let args_str = if call.arguments.is_object() {
+                                serde_json::to_string(&call.arguments)
+                                    .unwrap_or_else(|_| "{}".to_owned())
+                            } else {
+                                "{}".to_owned()
+                            };
                             json!({
                                 "id": call.id,
                                 "type": "function",
@@ -1795,15 +1868,100 @@ mod tests {
             Err(ProviderError::InvalidConfig(_))
         ));
 
+        // 严禁在 base_url 中嵌入 userinfo（防止 Debug 与 URL 拼装泄露凭据）
+        for url_with_userinfo in [
+            "http://user:secret@127.0.0.1:8080",
+            "https://onlyuser@api.openai.com",
+        ] {
+            let bad = ProviderConfig::openai_compatible(url_with_userinfo, "gpt-4o", key.clone());
+            assert!(
+                matches!(bad.validate(), Err(ProviderError::InvalidConfig(_))),
+                "含 userinfo 的 URL 必须拒绝：{url_with_userinfo}"
+            );
+        }
+
+        // 响应体大小上限校验（不可为 0 或超过硬上限）
+        assert!(matches!(
+            ProviderConfig::ollama("http://127.0.0.1:11434", "qwen")
+                .with_max_response_bytes(0)
+                .validate(),
+            Err(ProviderError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            ProviderConfig::ollama("http://127.0.0.1:11434", "qwen")
+                .with_max_response_bytes(MAX_RESPONSE_BODY_BYTES + 1)
+                .validate(),
+            Err(ProviderError::InvalidConfig(_))
+        ));
+
         let provider = HttpModelProvider::new(ProviderConfig::openai_compatible(
             "http://127.0.0.1:8080",
             "gpt-4o",
             key,
         ))
         .unwrap();
+        let headers = provider.build_headers().unwrap();
+        assert!(
+            headers.get(AUTHORIZATION).unwrap().is_sensitive(),
+            "Authorization 请求头必须标记 sensitive"
+        );
+        let ant_provider = HttpModelProvider::new(ProviderConfig::anthropic(
+            "http://127.0.0.1:8080",
+            "claude-sonnet",
+            ApiKey::new("sk-ant-sens"),
+        ))
+        .unwrap();
+        let ant_headers = ant_provider.build_headers().unwrap();
+        assert!(
+            ant_headers.get("x-api-key").unwrap().is_sensitive(),
+            "x-api-key 请求头必须标记 sensitive"
+        );
         let dbg = format!("{provider:?}");
         assert!(dbg.contains("[REDACTED]"));
         assert!(!dbg.contains("sk-valid-key"));
+    }
+
+    #[test]
+    fn extract_target_and_params_never_attaches_target_to_targetless_capabilities() {
+        let dev_conn = ConnectionRef::generate();
+        let meta_spec = DummyCap::new("meta.audit_search", Domain::Meta, Effect::Read).spec;
+        let list_spec = DummyCap::new("db.list_connections", Domain::Db, Effect::Read).spec;
+        let query_spec = DummyCap::new("db.query", Domain::Db, Effect::Read).spec;
+
+        // 即使绑定了 default_target，无目标能力强制返回 target = None
+        let (target_meta, params_meta) =
+            extract_target_and_params(Some(&meta_spec), json!({"limit": 10}), Some(dev_conn))
+                .unwrap();
+        assert_eq!(target_meta, None);
+        assert_eq!(params_meta, json!({"limit": 10}));
+
+        let (target_list, _) =
+            extract_target_and_params(Some(&list_spec), json!({}), Some(dev_conn)).unwrap();
+        assert_eq!(target_list, None);
+
+        // 模型强行向无目标能力传入 connection_id 必须直接拒绝
+        let err_meta = extract_target_and_params(
+            Some(&meta_spec),
+            json!({"connection_id": dev_conn.id.to_string(), "limit": 5}),
+            Some(dev_conn),
+        )
+        .expect_err("无目标能力强传 connection_id 必须拒绝");
+        assert!(err_meta.contains("connection_id"));
+
+        // 未注册能力（spec == None）也不得继承 default_target
+        let (target_unknown, _) =
+            extract_target_and_params(None, json!({}), Some(dev_conn)).unwrap();
+        assert_eq!(target_unknown, None);
+
+        // 连接型能力正常继承 default_target 并剥离未声明的 connection_id
+        let (target_query, params_query) = extract_target_and_params(
+            Some(&query_spec),
+            json!({"cmd": "SELECT 1"}),
+            Some(dev_conn),
+        )
+        .unwrap();
+        assert_eq!(target_query, Some(dev_conn));
+        assert_eq!(params_query, json!({"cmd": "SELECT 1"}));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模型/多步工具循环/安全上限）
 ================================================================================
-日期（UTC）：2026-12-21T23:42:26Z
+日期（UTC）：2026-12-21T23:51:32Z（第 2 轮复验，已闭环 #83 全部审查意见）
 分支：agent/antigravity/T029
 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
 依据：docs/design.md（§3、§4）、docs/20261212-capability-policy-contract.md（§4、§5、§12、§13）、
@@ -15,19 +15,20 @@ T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模�
 2. `cargo fmt --all --check`
    结果：通过（exit 0，零格式差异）
 
-3. `cargo clippy --workspace --all-targets -- -D warnings`
+3. `cargo clippy --locked --workspace --all-targets -- -D warnings`
    结果：通过（exit 0，全 workspace lib 与 tests 目标 0 warnings）
 
-4. `cargo test --workspace`
-   结果：通过（exit 0，全仓合计 322 passed; 0 failed; 2 ignored［opskeel-conn 需 Docker 的 MySQL/PG 沙箱用例］）
-   其中 `opskeel-agent` 共 24 passed; 0 failed; 0 ignored：
-   - 单元测试（`crates/opskeel-agent/src/`，11 passed）：
+4. `cargo test --locked --workspace`
+   结果：通过（exit 0，全仓合计 326 passed; 0 failed; 2 ignored［opskeel-conn 需 Docker 的 MySQL/PG 沙箱用例］）
+   其中 `opskeel-agent` 共 28 passed; 0 failed; 0 ignored：
+   - 单元测试（`crates/opskeel-agent/src/`，12 passed）：
      * tests::smoke_crate_identity
      * secret::tests::api_key_debug_is_always_redacted_and_constant_time_eq_works
-     * secret::tests::sanitize_error_text_removes_exact_key_and_auth_headers
+     * secret::tests::sanitize_error_text_removes_exact_key_and_auth_headers（含 `Authorization: Basic`、`Digest`、`Bearer`、`x-api-key` 全段脱敏）
      * provider::tests::build_agent_tools_excludes_human_only_sessions_and_injects_connection_id
      * provider::tests::endpoint_url_normalizes_all_three_protocols
-     * provider::tests::config_validation_enforces_retry_ceiling_and_api_key_rules
+     * provider::tests::config_validation_enforces_retry_ceiling_and_api_key_rules（含禁止 `userinfo` URL、响应体上限校验、`AUTHORIZATION`/`x-api-key` `is_sensitive()` 断言）
+     * provider::tests::extract_target_and_params_never_attaches_target_to_targetless_capabilities
      * provider::tests::anthropic_request_merges_system_and_adjacent_tool_results
      * provider::tests::parses_invalid_openai_tool_arguments_without_panicking
      * runtime::tests::agent_limits_validation_blocks_zero_and_unbounded_values
@@ -36,7 +37,7 @@ T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模�
    - 编译期防泄露文档测试（Doc-tests，2 passed）：
      * secret::ApiKey 禁止 Display 格式化（compile_fail）
      * secret::ApiKey 禁止 serde 序列化（compile_fail）
-   - 本机 `127.0.0.1` Mock HTTP 端到端集成测试（`crates/opskeel-agent/tests/agent_e2e.rs`，11 passed，零外部网络/付费 API 调用）：
+   - 本机 `127.0.0.1` Mock HTTP 端到端集成测试（`crates/opskeel-agent/tests/agent_e2e.rs`，14 passed，零外部网络/付费 API 调用）：
      * e2e_openai_compatible_prod_query_redaction_write_denial_and_audit
        - OpenAI 兼容（`/v1/chat/completions` + Bearer 鉴权）经真实 `Dispatcher` 查询本地 SQLite 生产标记沙箱，
          验证 `password`/`phone`/`email` 列脱敏为 `***`、生产 `UPDATE` 写操作被策略硬拒绝并回传拒绝原因、
@@ -72,8 +73,18 @@ T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模�
      * e2e_forbidden_pty_session_tunnel_never_exposed_or_executed
        - 验证 `pty.write` / `session.open` / `ssh.tunnel_open` 绝不暴露给模型工具列表，模型强行调用时被 Agent
          安全守卫直接拒绝（执行次数恒为 0）；同时验证 `TerminalCommandSuggestion` 无换行与 `auto_execute_in_pty = false`
+     * e2e_provider_rejects_http_redirect_without_leaking_anthropic_api_key
+       - 验证 `HttpModelProvider` 禁用 HTTP 3xx 重定向：上游返回 307 + `Location` 时立即拒跳（不重试），
+         第二台本机监听收到 0 请求，杜绝 `x-api-key` 与上下文跨主机泄露/SSRF
+     * e2e_targetless_capabilities_never_inherit_default_target_or_downgrade_env
+       - 验证绑定 `Dev` `default_target`（并启用无人值守）时，`db.list_connections` 与 `meta.audit_search`
+         强制 `target = None`、审计 `connection_id == None` 且保持 `Environment::Unknown`（未降级、未污染）；
+         模型强行向无目标能力传入 `connection_id` 直接拒绝
+     * e2e_provider_enforces_response_size_limit_and_redacts_basic_auth
+       - 验证声明 `Content-Length` 超限与 `Transfer-Encoding: chunked` 流式超限均立即返回不可重试的
+         `ProviderError::InvalidResponse` 防 OOM；验证上游 401 回显 `Authorization: Basic <base64>` 时凭据完整脱敏
 
-5. `cargo run -p xtask -- check-deps`
+5. `cargo run --locked -p xtask -- check-deps`
    结果：通过（exit 0，输出：`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
 
 二、依赖与架构红线核对
@@ -83,5 +94,6 @@ T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模�
   一致的 `json` + `rustls-no-provider` 搭配已锁定 `rustls 0.23.49` / `ring 0.17.14` / `rustls-webpki 0.103.17`，
   零新增外部 crate，`Cargo.lock` 仅增加 `opskeel-agent` 依赖边）。
 - 工具调用主体：100% 经 `Dispatcher::invoke` 且固定 `Principal::BuiltinAgent { session, model }`。
-- 凭据与密钥隔离：`ApiKey` 实现 `Debug -> [REDACTED]`、禁止 `Display`/`Serialize`、`Drop` 清零，
-  并通过全链路错误与响应体清洗测试。
+- 凭据与密钥隔离：`ApiKey` 实现 `Debug -> [REDACTED]`、禁止 `Display`/`Serialize`、`Drop` 清零；
+  HTTP 客户端禁用 3xx 重定向、`AUTHORIZATION`/`x-api-key` 标记 `sensitive`、禁止含 `userinfo` 的 `base_url`、
+  响应体硬上限 8 MiB 防 OOM、全链路错误与鉴权头（含 Basic/Bearer/Digest/x-api-key）完整脱敏。
