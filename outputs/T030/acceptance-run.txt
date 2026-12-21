@@ -1,0 +1,73 @@
+T030 验收实跑记录（opskeel-cli 命令行入口完整实现：db/redis/ssh/sftp/audit/mcp 及 --json）
+================================================================================
+日期（UTC）：2026-12-21T23:46:16Z
+分支：agent/antigravity/T030
+工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+依据：docs/20261212-capability-policy-contract.md（§1、§5.1、§12）、
+      docs/product-roadmap.md（v0.1.x）、tasks/T030-cli-full.md
+
+一、命令实跑结果（严格 `&&` 串联全通过）
+--------------------------------------------------------------------------------
+1. `cargo fmt --all --check`
+   结果：通过（exit 0，零格式差异）
+
+2. `cargo clippy --workspace --all-targets -- -D warnings`
+   结果：通过（exit 0，全仓 15 个成员 lib/bin/tests 0 warnings）
+
+3. `cargo test --workspace`
+   结果：通过（exit 0，全仓合计 309 passed; 0 failed; 2 ignored［opskeel-conn 需 Docker 的 MySQL/PG 沙箱用例］）
+   其中 `opskeel-cli` 共 12 passed; 0 failed：
+   - 单元测试（`cli/src/`，7 passed）：
+     * cli::tests::cli_definition_is_valid（`clap` 完整子命令树 `debug_assert` 校验）
+     * cli::tests::parses_all_required_subcommands_with_global_flags（覆盖 db/redis/ssh/sftp/audit/mcp 全 19 子动作、全局参数及 `PrincipalKindArg` 的 `builtin_agent`/`acp_agent`/`mcp_client` snake_case 别名）
+     * error::tests::exit_codes_match_contract（0 / 2 / 3 / 4 退出码映射与审计阻断标记）
+     * exec::tests::read_bounded_utf8_enforces_size_limit_and_validates_utf8（单句柄流式 `Read::take(max + 1)` 上限拦截、非 UTF-8 校验与 Unix `/dev/zero` 防 OOM 验证）
+     * rfc3339::tests::parses_utc_and_offset_timestamps（UTC / 时区偏移 / 闰年 RFC 3339 解析）
+     * rfc3339::tests::rejects_invalid_timestamps（非法日期/越界时间/缺时区/含多字节中文非 ASCII 字符串安全报错不 panic）
+     * tests::smoke_crate_identity（内部依赖仅 `opskeel-core` 与 `opskeel-dispatch`）
+   - 冒烟测试（`cli/tests/version.rs`，1 passed）：
+     * version_flag_prints_name_and_version（真实 `opskeel --version` 二进制校验）
+   - 端到端沙箱集成测试（`cli/tests/cli_e2e.rs`，4 passed，临时 `--data-dir` + 本地 SQLite 生产/开发/未标注标记沙箱 + 真实 `opskeel` 二进制）：
+     * e2e_prod_sqlite_sandbox_readonly_redaction_write_deny_and_audit
+       - `db list`（人类表格 + `--json` + `--env`/`--kind` 过滤，验证邻接连接哨兵密码零泄露）
+       - `db schema`（分别按连接名与 UUID 解析 `ConnectionRef`，不自报环境）
+       - `db explain`（生产只读执行计划，`--json` 解析合法）
+       - `db query` 生产 L0 只读 230 行：验证 `password`/`api_token` 列掩码为 `***`、JWT 值内容脱敏为 `[已脱敏:...]`、自动主体 200 行限行截断（`truncated: true` + `truncation_summary`）
+       - `db query` 开发环境 L1 全表扫描放行并自动限行脱敏
+       - `db query` 生产环境 L1 全表扫描无桌面审批在线 → 退出码 3（`desktop_offline`）
+       - `db query` 生产写语句（L2/L3）与未标注连接写语句 → 策略硬拒绝退出码 3（`policy_denied`），直查底层 SQLite 确认数据零改动，审计日志精准记录 `cli:notty` 且内联密码已脱敏
+       - `audit search`（过滤 + `--before-seq` 游标分页）、`audit verify`（完整通过）、`audit anchor-export` + 追加审计 + `audit anchor-verify`（校验 `appended_rows == 1`）、`mcp grants` 只读查询
+     * tty_true_is_still_automated_and_logged_as_cli_tty
+       - 验证 `tty = true`（模拟交互式终端）同样按自动主体 `Principal::Cli { tty: true }` 判定：生产写被硬拒绝（退出码 3）、生产只读依然强制脱敏、审计精准记录 `cli:tty`
+     * exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_wave_b_caps
+       - 验证退出码 2（连接名不存在、UUID 不存在落审计、参数非法、`clap` 缺参输出合法 `--json` 错误、跨平台缺失锚点文件、含多字节中文非法 `--since` 返回合法 JSON 错误绝不 panic、非 UTF-8 本地导入文件返回 `invalid_argument`）
+       - 验证退出码 3（越界 `policy.toml` 拒绝生效覆盖契约用例 #12；语法非法 TOML、目录与 Unix 悬空软链 `policy.toml` 一律 fail-closed 返回 `policy_config_error`）
+       - 验证退出码 4（`redis.*`/`ssh.*`/`sftp.*`/`db.edit_rows`/`db.export`/`db.import` 共 11 项 Wave B 能力均经 `Dispatcher::invoke` 写入 `meta.unknown` 审计；模拟链尾截断后 `audit anchor-verify` 检出 `audit_chain_truncated`；模拟篡改历史哈希后 `audit verify` 检出 `audit_chain_broken`）
+     * mcp_grants_readonly_filters_active_revoked_and_client
+       - 验证 `mcp grants` 只读查看默认过滤有效授权、`--all` 显示已撤销记录、`--client` 按客户端过滤及人类/JSON 渲染
+
+4. `cargo run -p xtask -- check-deps`
+   结果：`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`
+
+二、初审返工修复闭环（reviewer-2 板 #80）
+--------------------------------------------------------------------------------
+1. `rfc3339::parse_rfc3339` 多字节非 ASCII 切片 panic 修复（`cli/src/rfc3339.rs`）：
+   - 切片前强制校验 `!s.is_ascii()` 直接返回 `Err`，杜绝非字符边界切片 panic；
+   - 新增单测多字节样本及真实二进制 `opskeel audit search --since "2026-12-22T10:00:1中" --json` 返回退出码 2 回归断言。
+2. `open_dispatcher` 探测 `policy.toml` fail-closed 加固（`cli/src/config.rs`）：
+   - 由 `Path::exists()` 改为 `std::fs::symlink_metadata(&paths.policy_toml)`，仅 `ErrorKind::NotFound` 视为未配置，目录/悬空软链/权限受限/路径循环/语法错误/越界规则一律经 `PolicyConfig::from_toml_file` 报错返回退出码 3；
+   - 新增目录、非法 TOML 及 Unix 悬空软链 `policy.toml` fail-closed 端到端回归测试。
+3. `read_bounded_utf8` 流式限长防 TOCTOU/FIFO/OOM 加固（`cli/src/exec.rs`）：
+   - 改为单句柄 `File::open` + `Read::take(max_bytes + 1)` 限长读入再 `String::from_utf8` 校验，超限与非 UTF-8 均返回 `CliError::InvalidArg`（退出码 2）；
+   - 新增边界/超限/非 UTF-8/Unix `/dev/zero` 单测与真实二进制非 UTF-8 导入文件回归测试。
+4. 易用性与跨平台确定性完善：
+   - 为 `PrincipalKindArg` 补充 `builtin_agent`/`acp_agent`/`mcp_client` snake_case 别名并加单测；
+   - 将缺失锚点测试路径改为 `sb.data_dir.join("missing-anchor.json")` 确保跨平台一致。
+
+三、架构、安全与卫生红线核查
+--------------------------------------------------------------------------------
+- 内部依赖：`opskeel-cli` 仅直接依赖 `opskeel-core` 与 `opskeel-dispatch`（绝无 `caps`/`conn`/`vault`/`audit`/`mcp` 依赖，受 `xtask check-deps` 全目标守护）。
+- 外部依赖：复用 `clap 4.6` 及 `Cargo.lock` 既有 `serde`、`serde_json`、`thiserror`、`tokio`、`uuid`；`[dev-dependencies]` 仅复用 `Cargo.lock` 已锁定的 `sqlx`（仅 `sqlite` + `runtime-tokio` 用于测试夹具）；`Cargo.lock` 零新增外部 crate。
+- 跨平台与主体红线：使用 Rust 标准库 `std::io::IsTerminal` 跨平台检测 macOS/Linux/Windows 终端状态，仅作 `Principal::Cli { tty }` 审计标签；绝不按 `Human` 放行，不提供自报环境、修改环境标签或读取明文凭据的 CLI 开关。
+- 代码红线：`cli/` 全目录 0 `unsafe`、0 `#[allow]`。
+- 修改范围核查：仅修改 `cli/`、`outputs/T030/acceptance-run.txt`、`tasks/T030-cli-full.md`（仅追加进度记录，未勾选验收复选框）及 `Cargo.lock`（仅新增 workspace 既有锁定依赖边）；未修改 `HANDOFF.md`、`AGENTS.md` 或任何其他 crate。

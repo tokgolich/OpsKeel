@@ -1,31 +1,23 @@
-//! OpsKeel（维卫）命令行入口：`opskeel <domain> <action> --conn <名称> [参数] [--json]`。
+//! OpsKeel（维卫）命令行二进制入口：`opskeel <domain> <action> [参数] [--json]`。
 //!
-//! 当前为 T003 工程骨架，只提供 `--version` / `--help`；
-//! 子命令由后续任务接入，且只能经 `opskeel-dispatch` 调用能力。
+//! 使用 Rust 标准库 [`std::io::IsTerminal`] 跨平台检测交互终端（macOS / Linux / Windows），
+//! 仅用于审计主体标签（`cli:tty` / `cli:notty`）；无论 tty 与否一律按自动主体 `Principal::Cli`
+//! 经 `opskeel-dispatch` 执行。
 
-use clap::Parser;
+use std::io::{self, IsTerminal, Write};
+use std::process::ExitCode;
 
-/// OpsKeel（维卫）：AI 原生的开发运维工作台命令行。
-#[derive(Debug, Parser)]
-#[command(name = "opskeel", version, about, long_about = None)]
-struct Cli {}
+#[tokio::main]
+async fn main() -> ExitCode {
+    let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let outcome = opskeel_cli::run_args(std::env::args_os(), tty).await;
 
-fn main() {
-    let _cli = Cli::parse();
-    println!(
-        "OpsKeel（维卫）— 工程骨架（{} / {}），子命令尚未接入，见 `opskeel --help`。",
-        opskeel_core::CRATE_NAME,
-        opskeel_dispatch::CRATE_NAME
-    );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Cli;
-    use clap::CommandFactory;
-
-    #[test]
-    fn cli_definition_is_valid() {
-        Cli::command().debug_assert();
+    if !outcome.stdout.is_empty() {
+        let _ = io::stdout().write_all(outcome.stdout.as_bytes());
     }
+    if !outcome.stderr.is_empty() {
+        let _ = io::stderr().write_all(outcome.stderr.as_bytes());
+    }
+
+    ExitCode::from(outcome.exit_code)
 }

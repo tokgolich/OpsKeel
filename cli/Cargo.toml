@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "opskeel_cli"
+path = "src/lib.rs"
+
 [[bin]]
 name = "opskeel"
 path = "src/main.rs"
@@ -15,6 +19,15 @@ path = "src/main.rs"
 opskeel-core.workspace = true
 opskeel-dispatch.workspace = true
 clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+[dev-dependencies]
+# 复用 workspace 已锁定的 SQLite 驱动，仅用于在本地临时沙箱构造 .sqlite 测试夹具。
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
 
 [lints]
 workspace = true
