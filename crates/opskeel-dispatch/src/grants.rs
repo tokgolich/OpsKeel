@@ -164,6 +164,8 @@ pub enum McpGrantDenial {
     },
     /// 授权不包含被调用的能力。
     CapabilityNotGranted,
+    /// 当前授权仅为只读授权，不允许执行写/执行/管理或动态升档至 ≥ L2 的高危操作。
+    WriteNotGranted,
     /// 授权与调用目标连接不匹配（或写能力缺少目标连接绑定）。
     ConnectionNotGranted,
 }
@@ -181,6 +183,10 @@ impl McpGrantDenial {
             }
             McpGrantDenial::CapabilityNotGranted => {
                 "当前 MCP 授权未包含该能力（写能力须按客户端 × 连接显式授权）".into()
+            }
+            McpGrantDenial::WriteNotGranted => {
+                "当前 MCP 授权仅为只读授权，拒绝写/高危（≥ L2）操作；请按客户端 × 单一连接显式授予写权限"
+                    .into()
             }
             McpGrantDenial::ConnectionNotGranted => "当前 MCP 授权未覆盖目标连接".into(),
         }
@@ -223,6 +229,30 @@ impl McpGrantStore {
             note,
         };
         self.insert_grant(grant)
+    }
+
+    /// 按「客户端 × 单一连接 × 单项能力」显式授予写/高危执行权限（包括静态 `Effect::Read` 但会动态升档至 ≥ L2 的读写能力，如 `db.query`、`redis.command`）。
+    ///
+    /// 安全约束：
+    /// - 强制绑定单一具体 `connection: ConnectionRef`，严禁跨连接通配；
+    /// - 严禁授权 `meta.audit_search`、`ssh.tunnel_*`、`session.*`；
+    /// - 授予后仍完全受策略矩阵、预览与桌面端审批约束。
+    pub fn grant_write_capability(
+        &self,
+        client: impl Into<String>,
+        connection: ConnectionRef,
+        capability: CapabilityId,
+        expires_at: Option<OffsetDateTime>,
+        note: Option<String>,
+    ) -> Result<McpGrantSummary, McpGrantError> {
+        self.grant_capability(
+            client,
+            Some(connection),
+            capability,
+            Effect::Write,
+            expires_at,
+            note,
+        )
     }
 
     /// 按「客户端 × 连接 × 单项能力」创建精细授权。
@@ -370,13 +400,38 @@ impl McpGrantStore {
         items.into_iter().map(McpGrant::to_summary).collect()
     }
 
-    /// 严格校验一次 MCP 能力调用所持 `grant_id` 是否有效且覆盖当前 `(client, capability, target)`。
+    /// 严格校验一次 MCP 能力调用所持 `grant_id` 是否有效且覆盖当前 `(client, capability, target)`
+    /// （按静态 `spec.effect` 判定是否需要非只读授权）。
     pub fn verify_invocation(
         &self,
         client: &str,
         grant_id: Uuid,
         spec: &CapabilitySpec,
         target: Option<ConnectionRef>,
+    ) -> Result<McpGrantSummary, McpGrantDenial> {
+        self.verify_invocation_effective(
+            client,
+            grant_id,
+            spec,
+            target,
+            spec.effect != Effect::Read,
+        )
+    }
+
+    /// 严格校验一次 MCP 能力调用所持 `grant_id` 是否有效，支持叠加运行期动态风险升档结果
+    /// （`effective_non_read = spec.effect != Effect::Read || assessment.level() >= RiskLevel::L2`）。
+    ///
+    /// 当 `effective_non_read == true` 时：
+    /// - 严禁 `McpCapabilityScope::ReadOnlyAll` 放行；
+    /// - 要求 `grant.includes_non_read == true` 且 `Specific` 显式包含该 `spec.id`；
+    /// - 要求 `grant.connection == Some(target)` 精确绑定单一目标连接。
+    pub fn verify_invocation_effective(
+        &self,
+        client: &str,
+        grant_id: Uuid,
+        spec: &CapabilitySpec,
+        target: Option<ConnectionRef>,
+        effective_non_read: bool,
     ) -> Result<McpGrantSummary, McpGrantDenial> {
         if is_mcp_forbidden_capability(&spec.id) {
             return Err(McpGrantDenial::ForbiddenCapability);
@@ -398,23 +453,28 @@ impl McpGrantStore {
                 expected: grant.client.clone(),
             });
         }
-        if !grant.capabilities.allows(spec) {
-            return Err(McpGrantDenial::CapabilityNotGranted);
-        }
 
-        // 目标连接绑定校验：
-        // - 非只读能力（Write/Exec/Admin）：授权与调用均须绑定同一具体连接；
-        // - 只读能力：若授权限定了具体连接，则调用目标必须为该同一连接；若授权为全局只读（connection=None），
-        //   则允许无目标只读能力（如 db.list_connections）及任意目标只读调用（后续仍经策略矩阵与脱敏）。
-        if spec.effect != Effect::Read {
+        let require_non_read = effective_non_read || spec.effect != Effect::Read;
+        if require_non_read {
+            if !grant.includes_non_read {
+                return Err(McpGrantDenial::WriteNotGranted);
+            }
+            if !grant.capabilities.explicitly_contains(&spec.id) {
+                return Err(McpGrantDenial::CapabilityNotGranted);
+            }
             match (grant.connection, target) {
                 (Some(granted), Some(requested)) if granted == requested => {}
                 _ => return Err(McpGrantDenial::ConnectionNotGranted),
             }
-        } else if let Some(granted) = grant.connection
-            && target != Some(granted)
-        {
-            return Err(McpGrantDenial::ConnectionNotGranted);
+        } else {
+            if !grant.capabilities.allows(spec) {
+                return Err(McpGrantDenial::CapabilityNotGranted);
+            }
+            if let Some(granted) = grant.connection
+                && target != Some(granted)
+            {
+                return Err(McpGrantDenial::ConnectionNotGranted);
+            }
         }
 
         Ok(grant.to_summary())
@@ -581,7 +641,62 @@ mod tests {
         );
         assert_eq!(
             store.verify_invocation("cursor", ro.id, &write_spec, Some(conn_a)),
-            Err(McpGrantDenial::CapabilityNotGranted)
+            Err(McpGrantDenial::WriteNotGranted)
+        );
+        // 静态 Effect::Read 能力若运行期动态升级为写（effective_non_read = true），只读授权与普通单连接只读授权均须拒绝
+        assert_eq!(
+            store.verify_invocation_effective("cursor", ro.id, &read_spec, Some(conn_a), true),
+            Err(McpGrantDenial::WriteNotGranted)
+        );
+        let ro_specific = store
+            .grant_capability(
+                "cursor",
+                Some(conn_a),
+                read_spec.id.clone(),
+                Effect::Read,
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            store
+                .verify_invocation_effective(
+                    "cursor",
+                    ro_specific.id,
+                    &read_spec,
+                    Some(conn_a),
+                    false,
+                )
+                .is_ok()
+        );
+        assert_eq!(
+            store.verify_invocation_effective(
+                "cursor",
+                ro_specific.id,
+                &read_spec,
+                Some(conn_a),
+                true,
+            ),
+            Err(McpGrantDenial::WriteNotGranted)
+        );
+        // 显式按单连接授予写权限后，仅在该连接上放行动态写，换连接仍拒绝
+        let rw_grant = store
+            .grant_write_capability("cursor", conn_a, read_spec.id.clone(), None, None)
+            .unwrap();
+        assert!(
+            store
+                .verify_invocation_effective("cursor", rw_grant.id, &read_spec, Some(conn_a), true)
+                .is_ok()
+        );
+        assert_eq!(
+            store.verify_invocation_effective(
+                "cursor",
+                rw_grant.id,
+                &read_spec,
+                Some(conn_b),
+                true,
+            ),
+            Err(McpGrantDenial::ConnectionNotGranted)
         );
 
         // 精细授予 conn_a 上的 sftp.write

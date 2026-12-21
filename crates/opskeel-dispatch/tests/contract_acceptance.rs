@@ -2030,3 +2030,590 @@ async fn real_local_sqlite_prod_sandbox_full_loop_and_env_change_audit() {
         .unwrap();
     assert_eq!(anchor_report.current_rows, anchor.rows);
 }
+
+// ================================================================== 初审返工加固回归测试（verifier-1 板 #50）
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DynamicRwParams {
+    write: bool,
+}
+
+/// 静态声明 `Effect::Read`，运行期按参数动态升级至 `L2` 写的测试能力（模拟 `db.query` / `redis.command`）。
+struct DynamicReadWriteCap {
+    spec: CapabilitySpec,
+    executions: Arc<AtomicUsize>,
+}
+
+impl DynamicReadWriteCap {
+    fn new(executions: Arc<AtomicUsize>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                id: CapabilityId::new("sim.dynamic_rw").unwrap(),
+                title: "动态读写测试能力".into(),
+                description: "静态 Effect::Read，write=true 时动态升级至 L2".into(),
+                domain: Domain::Db,
+                effect: Effect::Read,
+                params_schema: CapabilitySpec::schema_of::<DynamicRwParams>(),
+                result_kind: ResultKind::Json,
+                default_timeout: Duration::from_secs(5),
+                supports_preview: false,
+            },
+            executions,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for DynamicReadWriteCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn assess(&self, _ctx: &InvokeCtx, params: &Value) -> RiskAssessment {
+        let is_write = params.get("write").and_then(Value::as_bool).unwrap_or(true);
+        if is_write {
+            RiskAssessment::new(
+                RiskLevel::L2,
+                vec![RiskReason::new(RiskCode::BoundedWrite, "动态有界写")],
+                ParseOutcome::Parsed,
+                None,
+            )
+        } else {
+            RiskAssessment::new(RiskLevel::L0, vec![], ParseOutcome::Parsed, None)
+        }
+    }
+
+    async fn preview(&self, _ctx: &InvokeCtx, _params: &Value) -> Option<Preview> {
+        None
+    }
+
+    async fn execute(&self, _ctx: &InvokeCtx, params: Value) -> Result<Output, CapError> {
+        let parsed: DynamicRwParams =
+            serde_json::from_value(params).map_err(|e| CapError::InvalidParams(e.to_string()))?;
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok(Output {
+            body: OutputBody::Json {
+                value: json!({"write": parsed.write}),
+            },
+            rows_affected: if parsed.write { Some(1) } else { None },
+        })
+    }
+}
+
+/// 回归测试 #1（verifier-1 缺陷 1）：仅持 `grant_mcp_read_only`（及普通只读特定授权）的 MCP 客户端
+/// 调用静态 `Effect::Read` 但动态升档至 `≥ L2` 的写操作（真实 `db.query` UPDATE 与自定义 `sim.dynamic_rw`）
+/// 在 Dev/Test/Staging 上必须被 `McpUnauthorized` 拦截并落审计 `Denied`，绝不进 `execute()` 或弹审批卡；
+/// 正常 `L0`/`L1` 只读查询仍放行，且单连接显式 `grant_mcp_write_capability` 仅在指定连接上放行。
+#[tokio::test]
+async fn mcp_readonly_grant_blocks_dynamic_l2_write_across_envs_and_allows_reads() {
+    let sandbox = TempSandbox::new();
+    let db_path = sandbox.db_path("mcp-dynamic.sqlite");
+    create_sample_sqlite(&db_path, 10).await;
+
+    let dispatcher = Arc::new(
+        Dispatcher::open_in_memory(DispatcherConfig::default())
+            .await
+            .unwrap(),
+    );
+    let dyn_execs = Arc::new(AtomicUsize::new(0));
+    dispatcher
+        .register_capability(Arc::new(DynamicReadWriteCap::new(Arc::clone(&dyn_execs))))
+        .unwrap();
+
+    let dev_conn = register_sqlite_conn(&dispatcher, "mcp-dev", &db_path, Environment::Dev).await;
+    let test_conn =
+        register_sqlite_conn(&dispatcher, "mcp-test", &db_path, Environment::Test).await;
+    let staging_conn =
+        register_sqlite_conn(&dispatcher, "mcp-staging", &db_path, Environment::Staging).await;
+
+    // 保持桌面端在线以验证 Staging 上也绝不会弹出审批卡
+    let _desktop = dispatcher.register_desktop_approver();
+
+    let ro_grant = dispatcher
+        .grant_mcp_read_only("cursor", None, None, Some("全局只读".into()))
+        .unwrap();
+    let mcp_ro = Principal::McpClient {
+        client: "cursor".into(),
+        grant: ro_grant.id,
+    };
+
+    // 1) 真实 db.query 执行 L2 UPDATE：在 Dev / Test / Staging 均须直接被 McpUnauthorized 拦截
+    for (env_name, conn) in [
+        ("dev", dev_conn),
+        ("test", test_conn),
+        ("staging", staging_conn),
+    ] {
+        let err = dispatcher
+            .invoke(
+                CAP_DB_QUERY,
+                json!({"sql": "UPDATE users SET status = 0 WHERE id = 1"}),
+                req(mcp_ro.clone(), Some(conn)),
+            )
+            .await
+            .expect_err("只读 MCP 授权不得执行动态 L2 写 SQL");
+        assert!(
+            matches!(err, DispatchError::McpUnauthorized { .. }),
+            "环境 {env_name} 应返回 McpUnauthorized，实际：{err:?}"
+        );
+        assert_eq!(
+            dispatcher.pending_approval_count(),
+            0,
+            "环境 {env_name} 被拦截的动态写绝不应弹出审批卡"
+        );
+    }
+
+    // 审计应记录 3 条 db.query Denied 且 outcome = None（未进入 execute）
+    let db_denied = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new(CAP_DB_QUERY).unwrap()),
+            decision: Some(AuditDecision::Denied),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(db_denied.records.len(), 3);
+    for rec in &db_denied.records {
+        assert_eq!(rec.event.outcome, None);
+        assert_eq!(rec.event.risk_level, RiskLevel::L2);
+        assert_eq!(rec.event.grant_id, Some(ro_grant.id));
+    }
+
+    // 2) 自定义静态 Effect::Read + 动态 L2 能力：只读授权与普通单连接只读授权均须拦下 write=true
+    for conn in [dev_conn, test_conn, staging_conn] {
+        let err = dispatcher
+            .invoke(
+                "sim.dynamic_rw",
+                json!({"write": true}),
+                req(mcp_ro.clone(), Some(conn)),
+            )
+            .await
+            .expect_err("只读授权不得放行动态 L2 写");
+        assert!(matches!(err, DispatchError::McpUnauthorized { .. }));
+    }
+    assert_eq!(dyn_execs.load(Ordering::SeqCst), 0);
+
+    let ro_specific = dispatcher
+        .grant_mcp_capability("cursor", Some(dev_conn), "sim.dynamic_rw", None, None)
+        .unwrap();
+    let mcp_ro_specific = Principal::McpClient {
+        client: "cursor".into(),
+        grant: ro_specific.id,
+    };
+    let ok_read = dispatcher
+        .invoke(
+            "sim.dynamic_rw",
+            json!({"write": false}),
+            req(mcp_ro_specific.clone(), Some(dev_conn)),
+        )
+        .await
+        .expect("普通单连接只读授权应放行 L0 读");
+    assert_eq!(ok_read.decision, AuditDecision::Allow);
+    assert_eq!(dyn_execs.load(Ordering::SeqCst), 1);
+
+    let denied_write = dispatcher
+        .invoke(
+            "sim.dynamic_rw",
+            json!({"write": true}),
+            req(mcp_ro_specific, Some(dev_conn)),
+        )
+        .await
+        .expect_err("普通单连接只读授权不得放行动态 L2 写");
+    assert!(matches!(
+        denied_write,
+        DispatchError::McpUnauthorized { .. }
+    ));
+    assert_eq!(dyn_execs.load(Ordering::SeqCst), 1);
+
+    // 3) 显式按单连接授予写权限后，仅在该单一 dev_conn 上放行动态写，test_conn 仍被拒
+    let write_grant = dispatcher
+        .grant_mcp_write_capability(
+            "cursor",
+            dev_conn,
+            "sim.dynamic_rw",
+            None,
+            Some("显式授予 dev 单连接动态写".into()),
+        )
+        .unwrap();
+    let mcp_write = Principal::McpClient {
+        client: "cursor".into(),
+        grant: write_grant.id,
+    };
+    let ok_write = dispatcher
+        .invoke(
+            "sim.dynamic_rw",
+            json!({"write": true}),
+            req(mcp_write.clone(), Some(dev_conn)),
+        )
+        .await
+        .expect("显式单连接写授权在 Dev L2 应放行");
+    assert_eq!(ok_write.decision, AuditDecision::Allow);
+    assert_eq!(dyn_execs.load(Ordering::SeqCst), 2);
+
+    let cross_write = dispatcher
+        .invoke(
+            "sim.dynamic_rw",
+            json!({"write": true}),
+            req(mcp_write, Some(test_conn)),
+        )
+        .await
+        .expect_err("显式单连接写授权不得跨连接使用");
+    assert!(matches!(cross_write, DispatchError::McpUnauthorized { .. }));
+    assert_eq!(dyn_execs.load(Ordering::SeqCst), 2);
+
+    // 4) 验证只读 MCP 授权下的正常 L0 与 L1 SELECT 依然畅通
+    let l0_out = dispatcher
+        .invoke(
+            CAP_DB_QUERY,
+            json!({"sql": "SELECT id, username FROM users WHERE id = 1"}),
+            req(mcp_ro.clone(), Some(dev_conn)),
+        )
+        .await
+        .expect("L0 SELECT 应正常放行");
+    assert_eq!(l0_out.decision, AuditDecision::Allow);
+
+    let l1_out = dispatcher
+        .invoke(
+            CAP_DB_QUERY,
+            json!({"sql": "SELECT * FROM orders"}),
+            req(mcp_ro, Some(dev_conn)),
+        )
+        .await
+        .expect("Dev 环境 L1 SELECT 应正常放行");
+    assert_eq!(l1_out.decision, AuditDecision::Allow);
+}
+
+/// 回归测试 #2（verifier-1 缺陷 2）：`request.timeout = 80ms`、`approval_timeout = 5s`，
+/// 桌面端延迟 `150ms`（超过 `request.timeout`）后批准，批准后按原始 `request.timeout` 重起执行截止时间，
+/// 完整执行成功且 `InvokeOutput.invocation_id` 与审批卡片/审计记录一致；同时保留 `Duration::ZERO` 仍超时的语义。
+#[tokio::test]
+async fn approval_wait_exceeding_request_timeout_still_executes_with_consistent_invocation_id() {
+    let sandbox = TempSandbox::new();
+    let db_path = sandbox.db_path("approval-deadline.sqlite");
+    create_sample_sqlite(&db_path, 5).await;
+
+    let dispatcher = Arc::new(
+        Dispatcher::open_in_memory(DispatcherConfig {
+            approval_timeout: Duration::from_secs(5),
+            ..Default::default()
+        })
+        .await
+        .unwrap(),
+    );
+    let prod_conn =
+        register_sqlite_conn(&dispatcher, "prod-timing", &db_path, Environment::Prod).await;
+    let test_conn =
+        register_sqlite_conn(&dispatcher, "test-timing", &db_path, Environment::Test).await;
+
+    let cap = ConfigurableTestCap::new("sim.fast_l3", RiskLevel::L3, false);
+    let executions = Arc::clone(&cap.executions);
+    dispatcher.register_capability(Arc::new(cap)).unwrap();
+
+    // 1) 真实 db.query（Agent · Prod · L1 全表扫描需审批）：request.timeout = 80ms，审批等待 150ms 后批准
+    let mut desktop = dispatcher.register_desktop_approver();
+    let d_approve = Arc::clone(&dispatcher);
+    let approve_task = tokio::spawn(async move {
+        let card = desktop.next_request().await.expect("收到审批卡片");
+        let card_id = card.invocation_id;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        d_approve
+            .resolve_approval(
+                card.invocation_id,
+                ApprovalAction::Approve {
+                    approver: "human:desktop-1".into(),
+                    params_hash: card.params_hash,
+                    confirmed_connection_name: None,
+                },
+            )
+            .unwrap();
+        card_id
+    });
+
+    let short_req = InvokeRequest {
+        principal: builtin_agent(Uuid::now_v7()),
+        target: Some(prod_conn),
+        parent: None,
+        timeout: Duration::from_millis(80),
+    };
+    let out = dispatcher
+        .invoke(
+            CAP_DB_QUERY,
+            json!({"sql": "SELECT * FROM orders"}),
+            short_req,
+        )
+        .await
+        .expect("审批耗时超过 request.timeout 时批准后仍应获得完整执行超时并执行成功");
+    let card_id = approve_task.await.unwrap();
+
+    assert_eq!(out.decision, AuditDecision::Approved);
+    assert_eq!(
+        out.invocation_id, card_id,
+        "返回值与审批卡片 invocation_id 必须一致"
+    );
+
+    let audit_page = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new(CAP_DB_QUERY).unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(audit_page.records.len(), 1);
+    assert_eq!(
+        audit_page.records[0].event.invocation_id, card_id,
+        "审计记录与审批卡片 invocation_id 必须一致"
+    );
+    assert_eq!(
+        audit_page.records[0].event.decision,
+        AuditDecision::Approved
+    );
+    assert_eq!(audit_page.records[0].event.outcome, Some(Outcome::Ok));
+
+    // 2) 保留 request.timeout == Duration::ZERO 仍按超时拒绝的语义
+    let mut desktop_zero = dispatcher.register_desktop_approver();
+    let d_zero = Arc::clone(&dispatcher);
+    let zero_task = tokio::spawn(async move {
+        let card = desktop_zero
+            .next_request()
+            .await
+            .expect("收到零超时审批卡片");
+        d_zero
+            .resolve_approval(
+                card.invocation_id,
+                ApprovalAction::Approve {
+                    approver: "human:desktop-1".into(),
+                    params_hash: card.params_hash,
+                    confirmed_connection_name: None,
+                },
+            )
+            .unwrap();
+    });
+    let zero_err = dispatcher
+        .invoke(
+            "sim.fast_l3",
+            json!({"label": "zero-timeout"}),
+            InvokeRequest {
+                principal: human(),
+                target: Some(test_conn),
+                parent: None,
+                timeout: Duration::ZERO,
+            },
+        )
+        .await
+        .expect_err("Duration::ZERO 批准后依然必须超时");
+    zero_task.await.unwrap();
+    assert!(matches!(
+        zero_err,
+        DispatchError::Execution(CapError::Timeout)
+    ));
+    assert_eq!(executions.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct MultiFieldCmdParams {
+    command: String,
+    workdir: String,
+}
+
+struct MultiFieldCmdCap {
+    spec: CapabilitySpec,
+    executions: Arc<AtomicUsize>,
+}
+
+impl MultiFieldCmdCap {
+    fn new(executions: Arc<AtomicUsize>) -> Self {
+        Self {
+            spec: CapabilitySpec {
+                id: CapabilityId::new("sim.multi_cmd").unwrap(),
+                title: "带工作目录命令（测试用）".into(),
+                description: "多字段审批载荷展示测试能力".into(),
+                domain: Domain::Ssh,
+                effect: Effect::Exec,
+                params_schema: CapabilitySpec::schema_of::<MultiFieldCmdParams>(),
+                result_kind: ResultKind::Text,
+                default_timeout: Duration::from_secs(5),
+                supports_preview: false,
+            },
+            executions,
+        }
+    }
+}
+
+#[async_trait]
+impl Capability for MultiFieldCmdCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    async fn assess(&self, _ctx: &InvokeCtx, _params: &Value) -> RiskAssessment {
+        RiskAssessment::new(
+            RiskLevel::L3,
+            vec![RiskReason::new(RiskCode::RecursiveDelete, "递归删除")],
+            ParseOutcome::Parsed,
+            None,
+        )
+    }
+
+    async fn preview(&self, _ctx: &InvokeCtx, _params: &Value) -> Option<Preview> {
+        None
+    }
+
+    async fn execute(&self, _ctx: &InvokeCtx, params: Value) -> Result<Output, CapError> {
+        let parsed: MultiFieldCmdParams =
+            serde_json::from_value(params).map_err(|e| CapError::InvalidParams(e.to_string()))?;
+        self.executions.fetch_add(1, Ordering::SeqCst);
+        Ok(Output {
+            body: OutputBody::Text {
+                text: format!("{}:{}", parsed.workdir, parsed.command),
+                truncated: false,
+            },
+            rows_affected: None,
+        })
+    }
+}
+
+/// 回归测试 #3（verifier-1 缺陷 3a & 3b）：
+/// - 多字段参数（`command + workdir`、`sql + max_rows`）在审批卡片 `exact_payload` 中完整保留全部字段；
+/// - 审批等待窗口内若仅修改连接端点（SQLite `file_path` 或网络 `host`，连接名与环境均不变），
+///   批准后执行前目标端点哈希复核必须硬拒绝，绝不执行并落审计 `Denied`。
+#[tokio::test]
+async fn approval_exact_payload_preserves_extra_fields_and_endpoint_tamper_is_blocked() {
+    let sandbox = TempSandbox::new();
+    let db_a = sandbox.db_path("endpoint-a.sqlite");
+    let db_b = sandbox.db_path("endpoint-b.sqlite");
+    create_sample_sqlite(&db_a, 2).await;
+    create_sample_sqlite(&db_b, 2).await;
+
+    let dispatcher = Arc::new(
+        Dispatcher::open_in_memory(DispatcherConfig::default())
+            .await
+            .unwrap(),
+    );
+    let cmd_execs = Arc::new(AtomicUsize::new(0));
+    dispatcher
+        .register_capability(Arc::new(MultiFieldCmdCap::new(Arc::clone(&cmd_execs))))
+        .unwrap();
+
+    let sqlite_conn =
+        register_sqlite_conn(&dispatcher, "same-name-sqlite", &db_a, Environment::Prod).await;
+    let ssh_record = dispatcher
+        .create_connection(
+            NewConnection::network("same-name-ssh", ConnectionKind::Ssh, "127.0.0.1", Some(22)),
+            None,
+        )
+        .await
+        .unwrap();
+    let ssh_conn = ssh_record.connection_ref();
+    dispatcher
+        .set_connection_environment(&human(), ssh_conn, Environment::Test)
+        .await
+        .unwrap();
+
+    // 3a + 3b(1)：多字段 sql + max_rows 审批卡片保留全部字段，且审批期改指 SQLite file_path（不改名/环境）被拦截
+    let mut desktop = dispatcher.register_desktop_approver();
+    let d1 = Arc::clone(&dispatcher);
+    let db_b_str = db_b.to_string_lossy().into_owned();
+    let t1 = tokio::spawn(async move {
+        let card = desktop.next_request().await.expect("收到 SQL 审批卡");
+        assert!(
+            card.exact_payload.contains("SELECT * FROM orders")
+                && card.exact_payload.contains("max_rows")
+                && card.exact_payload.contains("999999"),
+            "多字段 SQL 审批卡片不得丢弃 max_rows：{}",
+            card.exact_payload
+        );
+        // 仅修改 file_path，连接名与环境保持完全不变
+        d1.update_connection(
+            sqlite_conn,
+            UpdateConnection {
+                file_path: Some(Some(db_b_str)),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        d1.resolve_approval(
+            card.invocation_id,
+            ApprovalAction::Approve {
+                approver: "human:desktop-1".into(),
+                params_hash: card.params_hash,
+                confirmed_connection_name: None,
+            },
+        )
+        .unwrap();
+    });
+
+    let err_sqlite = dispatcher
+        .invoke(
+            CAP_DB_QUERY,
+            json!({"sql": "SELECT * FROM orders", "max_rows": 999_999}),
+            req(builtin_agent(Uuid::now_v7()), Some(sqlite_conn)),
+        )
+        .await
+        .expect_err("审批期间修改 SQLite file_path 必须在执行前被目标哈希拦截");
+    t1.await.unwrap();
+    assert!(matches!(
+        err_sqlite,
+        DispatchError::ApprovalVerificationFailed { .. }
+    ));
+
+    // 3a + 3b(2)：多字段 command + workdir 审批卡片保留 workdir，且审批期改指 SSH host（不改名/环境）被拦截
+    let mut desktop2 = dispatcher.register_desktop_approver();
+    let d2 = Arc::clone(&dispatcher);
+    let t2 = tokio::spawn(async move {
+        let card = desktop2.next_request().await.expect("收到 SSH 审批卡");
+        assert!(
+            card.exact_payload.contains("rm -rf ./out")
+                && card.exact_payload.contains("workdir")
+                && card.exact_payload.contains("/etc"),
+            "多字段命令审批卡片不得丢弃 workdir：{}",
+            card.exact_payload
+        );
+        // 仅修改 host，连接名与环境保持完全不变
+        d2.update_connection(
+            ssh_conn,
+            UpdateConnection {
+                host: Some(Some("127.0.0.2".into())),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        d2.resolve_approval(
+            card.invocation_id,
+            ApprovalAction::Approve {
+                approver: "human:desktop-1".into(),
+                params_hash: card.params_hash,
+                confirmed_connection_name: None,
+            },
+        )
+        .unwrap();
+    });
+
+    let err_ssh = dispatcher
+        .invoke(
+            "sim.multi_cmd",
+            json!({"command": "rm -rf ./out", "workdir": "/etc"}),
+            req(human(), Some(ssh_conn)),
+        )
+        .await
+        .expect_err("审批期间修改 SSH host 必须在执行前被目标哈希拦截");
+    t2.await.unwrap();
+    assert!(matches!(
+        err_ssh,
+        DispatchError::ApprovalVerificationFailed { .. }
+    ));
+    assert_eq!(cmd_execs.load(Ordering::SeqCst), 0, "端点被篡改绝不可执行");
+
+    let ssh_audit = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new("sim.multi_cmd").unwrap()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(ssh_audit.records.len(), 1);
+    assert_eq!(ssh_audit.records[0].event.decision, AuditDecision::Denied);
+    assert_eq!(ssh_audit.records[0].event.outcome, None);
+}

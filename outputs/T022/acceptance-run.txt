@@ -1,6 +1,6 @@
 # T022 验收实跑摘要（opskeel-dispatch 统一调用流水线、无人值守审计与 MCP 授权管理）
 
-- 日期：2026-12-21
+- 日期：2026-12-21（含 verifier-1 初审返工修复复跑）
 - 执行者：antigravity（dispatch-dev）
 - 分支：agent/antigravity/T022
 - 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
@@ -12,13 +12,13 @@
 |---|---|---|
 | `cargo fmt --all --check` | 0 | 无差异 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
-| `cargo test --workspace` | 0 | 全 workspace 共 276 个测试通过，0 失败，2 忽略（`opskeel-conn/tests/sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
+| `cargo test --workspace` | 0 | 全 workspace 共 281 个测试通过，0 失败，2 忽略（`opskeel-conn/tests/sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
 | `cargo build --workspace` | 0 | 全 15 个 workspace 成员编译通过 |
 | `cargo run -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
 
 其中本任务涉及的两个 crate 测试明细：
 - `opskeel-audit`：共 53 个测试全部通过（单元测试 16 + `tests/anchor.rs` 16 + `tests/audit_store.rs` 20 + doctest 1；含新增 `AuditDecision::Unattended` 往返单测，未触碰 `anchor.rs` 与 `migrations/`）；
-- `opskeel-dispatch`：共 23 个测试全部通过（单元测试 7 + 契约端到端集成测试 `tests/contract_acceptance.rs` 16，耗时 0.58s）。
+- `opskeel-dispatch`：共 28 个测试全部通过（单元测试 9 + 契约端到端集成测试 `tests/contract_acceptance.rs` 19，耗时 0.57s）。
 
 ## 验收项与测试对照
 
@@ -30,11 +30,11 @@
 2. 完整 10 步统一调用流水线（`Dispatcher::invoke`，契约 §4）
    - 第 1 步（注册中心查找）：未注册能力记 `meta.unknown`，原始名称经 `opskeel-redact` 脱敏写入 `payload_redacted` 并 `Deny`；
    - 第 2 步（JSON Schema 校验）：注册期预编译 `jsonschema 0.65.0`（禁用 `default-features`，零外网/文件 `$ref` I/O），不合法直接 `Deny` 并落审计；
-   - 第 3 步（主体授权边界 + Vault 元数据解析）：先执行 `meta.audit_search` 主体守卫与 `Principal::McpClient` `McpGrantStore` 严格校验（防 UUID 存在性边信道），再从 `opskeel-vault` 读取真实 `Environment` 与连接名，经 `InvokeCtx::from_request` 构造只读上下文（无目标 Meta 能力按 `Environment::Unknown` 安全默认）；
-   - 第 4 步（风险评估）：通过 `OpskeelSqlRiskAssessor` 将 `opskeel-risk` 注入 `opskeel-caps`；
+   - 第 3 步（主体授权边界 + Vault 元数据解析）：先执行 `meta.audit_search` 主体守卫与 `Principal::McpClient` `McpGrantStore` 静态校验（防 UUID 存在性边信道），再从 `opskeel-vault` 读取完整 `ConnectionRecord`（真实 `Environment`、连接名与全部端点字段），经 `InvokeCtx::from_request` 构造只读上下文（无目标 Meta 能力按 `Environment::Unknown` 安全默认）；
+   - 第 4 步（风险评估 + 动态非只读 MCP 复核）：通过 `OpskeelSqlRiskAssessor` 将 `opskeel-risk` 注入 `opskeel-caps`；若评估结果 `≥ L2`（含静态 `Effect::Read` 但动态升档的 `db.query` 等写语句），对 `Principal::McpClient` 立即按非只读标准复核 `McpGrantStore`（拒绝 `ReadOnlyAll`、拒绝 `includes_non_read == false`、拒绝未绑定精确单一目标连接），未授权直接返回 `DispatchError::McpUnauthorized` 并落审计 `Denied`（不进策略放行、不跑预览、不弹审批卡）；
    - 第 5 步（策略判定）：调用 `PolicyEngine::evaluate`，支持非生产 `AllowUnattended` 并向审计写入 `AuditDecision::Unattended`；
-   - 第 6 步（预览与审批闭环）：`RequireApproval` 先执行 `preview()`（失败/不可预览按契约 §7 等级 +1 并重新评估策略；估算行数超阈值按 `apply_row_threshold` 升档并重评策略），绑定规范化参数哈希 `params_hash` 与目标哈希进入 `ApprovalQueue`；批准后执行前再次复核 MCP 授权实时有效性、实时目标连接元数据哈希、`params_hash` 与一次性回执消费（任意不匹配硬 `Deny`），拒绝/超时/桌面离线分别记 `Denied`/`Expired`/`Denied` 并落审计；
-   - 第 7 步（串行执行）：按 `ctx.principal().session()` 维护弱引用异步互斥锁串行化同 Agent 会话调用，带 `deadline` 超时保护；
+   - 第 6 步（预览与审批闭环）：`RequireApproval` 先执行 `preview()`（失败/不可预览按契约 §7 等级 +1 并重新评估策略；估算行数超阈值按 `apply_row_threshold` 升档并重评策略；升档跨入 `≥ L2` 时入队前再次核验 MCP 非只读授权），生成完整 `exact_payload`（仅单字段 `sql`/`command` 裸露原文，多字段返回完整规范化 JSON），绑定规范化参数哈希 `params_hash` 与完整连接端点哈希进入 `ApprovalQueue`；批准后执行前再次复核 MCP 授权实时有效性（含动态非只读标志）、实时完整连接端点哈希（含 `kind`/`host`/`port`/`username`/`database`/`file_path`/`ssh_options`/`id`/`name`/`environment`）、`params_hash` 与一次性回执消费（任意不匹配硬 `Deny`），获批后按原始 `request.timeout` 为第 7 步构造新 `exec_ctx`（`parent` 指向原 `ctx.invocation_id()`，外层审计与返回保持原 `invocation_id`，保留 `Duration::ZERO` 仍超时语义）；拒绝/超时/桌面离线分别记 `Denied`/`Expired`/`Denied` 并落审计；
+   - 第 7 步（串行执行）：按 `exec_ctx.principal().session()` 维护弱引用异步互斥锁串行化同 Agent 会话调用，带 `exec_ctx.remaining()` 超时保护；
    - 第 8 步（脱敏裁剪）：经 `opskeel-redact` 对非人工主体输出脱敏限行、对所有主体审计载荷与错误消息脱敏；
    - 第 9–10 步（先审计后返回）：所有分支必调 `AuditStore::append`；审计写入失败立即返回 `DispatchError::AuditFailure`，绝不返回执行结果。
 
@@ -45,19 +45,18 @@
    - 用例 #4（无法解析 SQL ≥ L3）：`contract_04_unparseable_sql_is_at_least_l3`
    - 用例 #5（`bash -c "$CMD"` ≥ L3）：`contract_05_dynamic_bash_command_is_at_least_l3`
    - 用例 #6（审批超时 → `Deny` 且审计 `decision = expired`）：`contract_06_approval_timeout_is_denied_and_audited_as_expired`
-   - 用例 #7（审批后参数/目标篡改 → 哈希不匹配硬 `Deny`）：`dispatcher::tests::post_approval_param_tamper_is_hard_denied_before_execute`、`contract_07_tampered_params_or_target_hash_is_denied`
+   - 用例 #7（审批后参数/目标篡改 → 哈希不匹配硬 `Deny`）：`dispatcher::tests::post_approval_param_tamper_is_hard_denied_before_execute`、`contract_07_tampered_params_or_target_hash_is_denied`、`approval_exact_payload_preserves_extra_fields_and_endpoint_tamper_is_blocked`
    - 用例 #8（审计写失败阻断结果返回）：`contract_08_audit_write_failure_blocks_returning_execution_result`
-   - 用例 #9（MCP 未授权写能力不可见且强行调用拒绝并落审计 + 精细授权/即时撤销）：`contract_09_mcp_unauthorized_write_hidden_and_denied_plus_instant_revoke`
+   - 用例 #9（MCP 未授权写能力不可见且强行调用拒绝并落审计 + 精细授权/即时撤销/动态写拦截）：`contract_09_mcp_unauthorized_write_hidden_and_denied_plus_instant_revoke`、`mcp_readonly_grant_blocks_dynamic_l2_write_across_envs_and_allows_reads`
    - 用例 #10（`password` 列发给模型为 `***`、人工为原值）：`contract_10_password_column_redacted_for_models_but_preserved_for_human`
    - 用例 #11（错误、元数据、审计全文零随机密码泄露）：`contract_11_connection_password_never_appears_in_errors_metadata_or_audit`
    - 用例 #12（越界放宽「自动 · 生产 · L3」拒绝加载）：`contract_12_relaxing_automated_prod_l3_fails_to_load`
 
-4. 内置能力、MCP 授权管理与上游安全门面
-   - `meta.audit_search` 主体限制与检索验证：`meta_audit_search_restricts_principals_to_human_and_builtin_agent`
-   - `McpGrantStore` 细粒度授权、跨连接隔离、审批期撤权 TOCTOU 防护与即时撤销：`grants::tests::write_grant_requires_specific_connection_and_revokes_immediately`、`contract_09_*`、`pipeline_guards_*`
-   - 真实本地 SQLite 生产标记沙箱全链路（含 `db.list_connections` / `db.schema` / `db.explain` / `db.query`、写 SQL 估算预览与 `v0.1-alpha` 写门控拒绝、仅人工改环境标签与审计留痕、哈希链与外部锚点校验）：`real_local_sqlite_prod_sandbox_full_loop_and_env_change_audit`
-   - 门面封装：通过私有无凭据读取 trait 擦除 `Vault<S>` 泛型，不对外再导出 `ResolvedConnection` 或任何凭据读取方法，为仅依赖 `opskeel-core` + `opskeel-dispatch` 的下游 `opskeel-mcp`（T023）与 `opskeel-app` 完整暴露能力目录、MCP 可见性/授权管理、连接增删改与钥匙串只写、人工改环境（记审计 + 撤陈旧无人值守）、`~/.ssh/config` 导入、审批队列桌面句柄、审计检索/链校验/锚点及一键组装工厂。
+4. 初审返工修复闭环（verifier-1 板 #50）
+   - 缺陷 1（动态风险升级绕过 MCP 只读隔离）：新增 `McpGrantStore::verify_invocation_effective`、`McpGrantDenial::WriteNotGranted` 与单连接显式写授权入口 `grant_write_capability` / `Dispatcher::grant_mcp_write_capability`；在第 4b 步（`assess()` 后）、第 6 步（预览升档后）与第 6b 步（批准后 TOCTOU 复核）统一按 `spec.effect != Effect::Read || assessment.level() >= RiskLevel::L2` 校验；补齐单测与集成测试 `mcp_readonly_grant_blocks_dynamic_l2_write_across_envs_and_allows_reads`；
+   - 缺陷 2（审批等待提前耗尽 `InvokeCtx::deadline`）：保存原始 `request_timeout`，第 6 步获批后按 `request_timeout` 为第 7 步新建 `exec_ctx`（`parent = Some(ctx.invocation_id())`），外层审计与 `InvokeOutput` 保持原 `ctx.invocation_id()`，同时保持 `Duration::ZERO` 仍超时语义；补齐集成测试 `approval_wait_exceeding_request_timeout_still_executes_with_consistent_invocation_id`；
+   - 缺陷 3（多字段 `exact_payload` 丢弃附加参数 & 目标哈希漏绑端点字段）：`extract_exact_payload` 收紧为仅单字段 `sql`/`command` 直接输出字符串、多字段输出规范化 JSON；新增 `compute_connection_target_hash` 覆盖全部非敏感端点字段并接入 `Dispatcher` 第 6/6b 步；补齐单测 `extract_exact_payload_only_unwraps_single_field_sql_or_command`、`connection_target_hash_detects_endpoint_field_mutations` 与集成测试 `approval_exact_payload_preserves_extra_fields_and_endpoint_tamper_is_blocked`。
 
 5. 卫生与依赖约束核查
    - 0 处 `#[allow]`，0 处 `unsafe`；无真实凭据、无生产或内网地址；
-   - 严守 `write_scope`：仅改动 `crates/opskeel-dispatch/`、`crates/opskeel-audit/src/event.rs`、`outputs/T022/acceptance-run.txt`、`tasks/T022-dispatch-pipeline.md` 进度记录，以及随已确认依赖 `jsonschema 0.65.0`（MIT，`default-features = false`）同步的 `Cargo.lock`；未改动 `HANDOFF.md`、`AGENTS.md`，未勾选验收复选框。
+   - 严守 `write_scope`：仅改动 `crates/opskeel-dispatch/`、`crates/opskeel-audit/src/event.rs`、`outputs/T022/acceptance-run.txt`、`tasks/T022-dispatch-pipeline.md` 进度记录，以及随已确认依赖 `jsonschema 0.65.0`（MIT，`default-features = false`）同步的 `Cargo.lock`；未改动 `opskeel-core`、`HANDOFF.md`、`AGENTS.md`，未勾选验收复选框。

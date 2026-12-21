@@ -17,8 +17,8 @@ mod risk_adapter;
 mod vault_facade;
 
 pub use canonical::{
-    canonical_json_bytes, canonical_params_hash, canonicalize_json, compute_target_hash,
-    encode_hex32, extract_exact_payload,
+    canonical_json_bytes, canonical_params_hash, canonicalize_json, compute_connection_target_hash,
+    compute_target_hash, encode_hex32, extract_exact_payload,
 };
 pub use dispatcher::{Dispatcher, DispatcherComponents, DispatcherConfig, InvokeOutput};
 pub use error::{DispatchError, McpGrantError};

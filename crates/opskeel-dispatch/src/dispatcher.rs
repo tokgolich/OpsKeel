@@ -53,7 +53,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::canonical::{
-    canonical_params_hash, compute_target_hash, extract_exact_payload,
+    canonical_params_hash, compute_connection_target_hash, extract_exact_payload,
     format_redacted_audit_payload, format_unknown_capability_payload,
 };
 use crate::error::DispatchError;
@@ -534,9 +534,10 @@ impl Dispatcher {
         }
 
         // 3c. 解析目标连接元数据（真实 Environment 仅来自 Vault，入口无从指定）
-        let (env, connection_name) = match request.target {
+        let request_timeout = request.timeout;
+        let (env, target_record) = match request.target {
             Some(conn_ref) => match self.vault.get_connection(conn_ref).await {
-                Ok(record) => (record.environment, Some(record.name)),
+                Ok(record) => (record.environment, Some(record)),
                 Err(VaultError::ConnectionNotFound { id }) => {
                     let ctx = InvokeCtx::from_request(request, Environment::Unknown);
                     let mut ev = AuditEvent::from_ctx(
@@ -572,11 +573,47 @@ impl Dispatcher {
             // 无目标连接（如 Meta 能力或列连接）：按安全默认 Unknown（等效 Prod 判定，L0 放行，高危拦截）
             None => (Environment::Unknown, None),
         };
+        let connection_name = target_record.as_ref().map(|r| r.name.clone());
 
         let ctx = InvokeCtx::from_request(request, env);
 
         // ===== 第 4 步：能力风险评估（经注入的 opskeel-risk 适配器或能力内置分析） =====
         let mut assessment = registered.capability.assess(&ctx, &params).await;
+
+        // 4b. 动态风险升档复核：对于静态声明 Effect::Read 但实际评估 ≥ L2 的写/高危操作
+        //     （如 db.query 执行 UPDATE / redis.command 执行 SET），强制按非只读标准复核 MCP 授权，
+        //     严禁只读 MCP 授权跨过只读边界进入策略放行、预览或审批队列。
+        let effective_non_read = spec.effect != Effect::Read || assessment.level() >= RiskLevel::L2;
+        if effective_non_read
+            && let Principal::McpClient { client, grant } = ctx.principal()
+            && let Err(denial) = self.mcp_grants.verify_invocation_effective(
+                client,
+                *grant,
+                spec,
+                ctx.target(),
+                true,
+            )
+        {
+            let reason = denial.reason();
+            let mut ev = AuditEvent::from_ctx(
+                &ctx,
+                cap_id.clone(),
+                payload_redacted,
+                params_hash,
+                assessment.level(),
+                AuditDecision::Denied,
+            );
+            ev.risk_reasons = assessment.reasons().to_vec();
+            ev.duration_ms = Some(elapsed_ms(started));
+            ev.error = Some(reason.clone());
+            self.append_audit("mcp_dynamic_write_denied", &ev).await?;
+            return Err(DispatchError::McpUnauthorized {
+                client: client.clone(),
+                grant_id: *grant,
+                capability: cap_id.as_str().to_owned(),
+                reason,
+            });
+        }
 
         // ===== 第 5 步：策略引擎判定 =====
         let evaluation = self.evaluate_policy(&ctx, spec, connection_name.as_deref(), &assessment);
@@ -585,82 +622,52 @@ impl Dispatcher {
         let mut exec_params = params;
         #[cfg(not(test))]
         let exec_params = params;
-        let (audit_decision, approver, notice): (AuditDecision, Option<String>, Option<String>) =
-            match evaluation.outcome {
-                PolicyOutcome::Allow => (AuditDecision::Allow, None, None),
-                PolicyOutcome::AllowWithNotice { notice } => {
-                    (AuditDecision::Allow, None, Some(notice))
-                }
-                PolicyOutcome::AllowUnattended { .. } => (AuditDecision::Unattended, None, None),
-                PolicyOutcome::Deny { reason } => {
-                    let redacted_reason = self.redactor.redact_payload(&reason);
-                    let mut ev = AuditEvent::from_ctx(
+        let (audit_decision, approver, notice, approved_exec_ctx): (
+            AuditDecision,
+            Option<String>,
+            Option<String>,
+            Option<InvokeCtx>,
+        ) = match evaluation.outcome {
+            PolicyOutcome::Allow => (AuditDecision::Allow, None, None, None),
+            PolicyOutcome::AllowWithNotice { notice } => {
+                (AuditDecision::Allow, None, Some(notice), None)
+            }
+            PolicyOutcome::AllowUnattended { .. } => (AuditDecision::Unattended, None, None, None),
+            PolicyOutcome::Deny { reason } => {
+                let redacted_reason = self.redactor.redact_payload(&reason);
+                let mut ev = AuditEvent::from_ctx(
+                    &ctx,
+                    cap_id,
+                    payload_redacted,
+                    params_hash,
+                    assessment.level(),
+                    AuditDecision::Denied,
+                );
+                ev.risk_reasons = assessment.reasons().to_vec();
+                ev.duration_ms = Some(elapsed_ms(started));
+                ev.error = Some(redacted_reason.clone());
+                self.append_audit("policy_deny", &ev).await?;
+                return Err(DispatchError::Denied {
+                    reason: redacted_reason,
+                });
+            }
+            PolicyOutcome::RequireApproval { .. } => {
+                // ===== 第 6 步：预览（不可预览升档并重评策略）→ 审批队列 → 执行前双哈希复核 =====
+                let preview_opt = if spec.supports_preview {
+                    let preview = run_preview_with_deadline(
+                        registered.capability.as_ref(),
                         &ctx,
-                        cap_id,
-                        payload_redacted,
-                        params_hash,
-                        assessment.level(),
-                        AuditDecision::Denied,
-                    );
-                    ev.risk_reasons = assessment.reasons().to_vec();
-                    ev.duration_ms = Some(elapsed_ms(started));
-                    ev.error = Some(redacted_reason.clone());
-                    self.append_audit("policy_deny", &ev).await?;
-                    return Err(DispatchError::Denied {
-                        reason: redacted_reason,
-                    });
-                }
-                PolicyOutcome::RequireApproval { .. } => {
-                    // ===== 第 6 步：预览（不可预览升档并重评策略）→ 审批队列 → 执行前双哈希复核 =====
-                    let preview_opt = if spec.supports_preview {
-                        let preview = run_preview_with_deadline(
-                            registered.capability.as_ref(),
-                            &ctx,
-                            &exec_params,
-                        )
-                        .await;
-                        match preview {
-                            Some(p) => {
-                                if let Some(rows) = p.affected {
-                                    opskeel_risk::apply_row_threshold(
-                                        &mut assessment,
-                                        rows,
-                                        self.row_threshold,
-                                    );
-                                    let re_eval = self.evaluate_policy(
-                                        &ctx,
-                                        spec,
-                                        connection_name.as_deref(),
-                                        &assessment,
-                                    );
-                                    if let PolicyOutcome::Deny { reason } = re_eval.outcome {
-                                        let redacted_reason = self.redactor.redact_payload(&reason);
-                                        let mut ev = AuditEvent::from_ctx(
-                                            &ctx,
-                                            cap_id,
-                                            payload_redacted,
-                                            params_hash,
-                                            assessment.level(),
-                                            AuditDecision::Denied,
-                                        );
-                                        ev.risk_reasons = assessment.reasons().to_vec();
-                                        ev.duration_ms = Some(elapsed_ms(started));
-                                        ev.error = Some(redacted_reason.clone());
-                                        self.append_audit("post_preview_threshold_deny", &ev)
-                                            .await?;
-                                        return Err(DispatchError::Denied {
-                                            reason: redacted_reason,
-                                        });
-                                    }
-                                }
-                                Some(p)
-                            }
-                            None => {
-                                // 契约 §7、ADR-001 §2.3：无法预览则风险等级 +1（上限 L4），并重新评估策略！
-                                assessment.escalate(RiskReason::new(
-                                    RiskCode::PreviewUnavailable,
-                                    "无法预览，风险等级 +1",
-                                ));
+                        &exec_params,
+                    )
+                    .await;
+                    match preview {
+                        Some(p) => {
+                            if let Some(rows) = p.affected {
+                                opskeel_risk::apply_row_threshold(
+                                    &mut assessment,
+                                    rows,
+                                    self.row_threshold,
+                                );
                                 let re_eval = self.evaluate_policy(
                                     &ctx,
                                     spec,
@@ -680,190 +687,234 @@ impl Dispatcher {
                                     ev.risk_reasons = assessment.reasons().to_vec();
                                     ev.duration_ms = Some(elapsed_ms(started));
                                     ev.error = Some(redacted_reason.clone());
-                                    self.append_audit("preview_unavailable_deny", &ev).await?;
+                                    self.append_audit("post_preview_threshold_deny", &ev)
+                                        .await?;
                                     return Err(DispatchError::Denied {
                                         reason: redacted_reason,
                                     });
                                 }
-                                None
                             }
+                            Some(p)
                         }
-                    } else {
-                        None
-                    };
-
-                    let approved_target_hash = compute_target_hash(
-                        ctx.target(),
-                        connection_name.as_deref(),
-                        ctx.environment(),
-                    );
-                    let mut approval_req = self.approvals.create_request(
-                        &ctx,
-                        cap_id.clone(),
-                        connection_name.as_deref().unwrap_or(""),
-                        extract_exact_payload(&exec_params),
-                        params_hash,
-                        assessment.clone(),
-                    );
-                    if let Some(preview) = preview_opt {
-                        approval_req = approval_req.with_preview(preview);
-                    }
-
-                    let outcome = match self.approvals.request_approval(approval_req).await {
-                        Ok(o) => o,
-                        Err(app_err) => {
-                            let mut ev = AuditEvent::from_ctx(
+                        None => {
+                            // 契约 §7、ADR-001 §2.3：无法预览则风险等级 +1（上限 L4），并重新评估策略！
+                            assessment.escalate(RiskReason::new(
+                                RiskCode::PreviewUnavailable,
+                                "无法预览，风险等级 +1",
+                            ));
+                            let re_eval = self.evaluate_policy(
                                 &ctx,
-                                cap_id,
-                                payload_redacted,
-                                params_hash,
-                                assessment.level(),
-                                AuditDecision::Failed,
+                                spec,
+                                connection_name.as_deref(),
+                                &assessment,
                             );
-                            ev.risk_reasons = assessment.reasons().to_vec();
-                            ev.duration_ms = Some(elapsed_ms(started));
-                            ev.error = Some(self.redactor.redact_payload(&app_err.to_string()));
-                            self.append_audit("approval_enqueue_error", &ev).await?;
-                            return Err(DispatchError::Approval(app_err));
-                        }
-                    };
-
-                    match outcome {
-                        ApprovalOutcome::Denied { approver, reason } => {
-                            let redacted_reason =
-                                reason.as_deref().map(|r| self.redactor.redact_payload(r));
-                            let mut ev = AuditEvent::from_ctx(
-                                &ctx,
-                                cap_id,
-                                payload_redacted,
-                                params_hash,
-                                assessment.level(),
-                                AuditDecision::Denied,
-                            );
-                            ev.risk_reasons = assessment.reasons().to_vec();
-                            ev.approver = Some(approver.clone());
-                            ev.duration_ms = Some(elapsed_ms(started));
-                            ev.error = Some(
-                                redacted_reason
-                                    .clone()
-                                    .unwrap_or_else(|| "审批被人工拒绝".into()),
-                            );
-                            self.append_audit("approval_denied", &ev).await?;
-                            return Err(DispatchError::ApprovalDenied {
-                                approver,
-                                reason: redacted_reason,
-                            });
-                        }
-                        ApprovalOutcome::Expired => {
-                            let mut ev = AuditEvent::from_ctx(
-                                &ctx,
-                                cap_id,
-                                payload_redacted,
-                                params_hash,
-                                assessment.level(),
-                                AuditDecision::Expired,
-                            );
-                            ev.risk_reasons = assessment.reasons().to_vec();
-                            ev.duration_ms = Some(elapsed_ms(started));
-                            ev.error = Some("审批超时已过期，按拒绝处理".into());
-                            self.append_audit("approval_expired", &ev).await?;
-                            return Err(DispatchError::ApprovalExpired {
-                                invocation_id: ctx.invocation_id(),
-                            });
-                        }
-                        ApprovalOutcome::DesktopOffline => {
-                            let mut ev = AuditEvent::from_ctx(
-                                &ctx,
-                                cap_id,
-                                payload_redacted,
-                                params_hash,
-                                assessment.level(),
-                                AuditDecision::Denied,
-                            );
-                            ev.risk_reasons = assessment.reasons().to_vec();
-                            ev.duration_ms = Some(elapsed_ms(started));
-                            ev.error = Some(DESKTOP_OFFLINE_REASON.into());
-                            self.append_audit("desktop_offline", &ev).await?;
-                            return Err(DispatchError::DesktopOffline {
-                                reason: DESKTOP_OFFLINE_REASON.into(),
-                            });
-                        }
-                        ApprovalOutcome::Approved(receipt) => {
-                            let receipt_approver = receipt.approver().to_owned();
-
-                            #[cfg(test)]
-                            if let Some(tamper) = post_approval_tamper {
-                                tamper(&mut exec_params);
-                            }
-
-                            // 6b. 批准后执行前严格复核：MCP 授权实时有效性 + 参数规范化哈希 + 实时目标连接哈希 + 一次性回执消费（用例 #7/#9）
-                            if let Principal::McpClient { client, grant } = ctx.principal()
-                                && let Err(denial) = self.mcp_grants.verify_invocation(
-                                    client,
-                                    *grant,
-                                    spec,
-                                    ctx.target(),
-                                )
-                            {
-                                let reason =
-                                    format!("批准后执行前 MCP 授权已失效：{}", denial.reason());
+                            if let PolicyOutcome::Deny { reason } = re_eval.outcome {
+                                let redacted_reason = self.redactor.redact_payload(&reason);
                                 let mut ev = AuditEvent::from_ctx(
                                     &ctx,
-                                    cap_id.clone(),
+                                    cap_id,
                                     payload_redacted,
                                     params_hash,
                                     assessment.level(),
                                     AuditDecision::Denied,
                                 );
                                 ev.risk_reasons = assessment.reasons().to_vec();
-                                ev.approver = Some(receipt_approver);
                                 ev.duration_ms = Some(elapsed_ms(started));
-                                ev.error = Some(reason.clone());
-                                self.append_audit("post_approval_mcp_revoked", &ev).await?;
-                                return Err(DispatchError::McpUnauthorized {
-                                    client: client.clone(),
-                                    grant_id: *grant,
-                                    capability: cap_id.as_str().to_owned(),
-                                    reason,
+                                ev.error = Some(redacted_reason.clone());
+                                self.append_audit("preview_unavailable_deny", &ev).await?;
+                                return Err(DispatchError::Denied {
+                                    reason: redacted_reason,
                                 });
                             }
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
 
-                            let exec_params_hash = canonical_params_hash(&exec_params);
-                            let exec_conn_name = match ctx.target() {
-                                Some(conn_ref) => match self.vault.get_connection(conn_ref).await {
-                                    Ok(live) => {
-                                        let live_target_hash = compute_target_hash(
-                                            Some(conn_ref),
-                                            Some(&live.name),
-                                            live.environment,
-                                        );
-                                        if live_target_hash != approved_target_hash {
-                                            let reason = "批准后目标连接元数据或环境标签发生变化，目标哈希不匹配，拒绝执行".to_owned();
-                                            let mut ev = AuditEvent::from_ctx(
-                                                &ctx,
-                                                cap_id,
-                                                payload_redacted,
-                                                params_hash,
-                                                assessment.level(),
-                                                AuditDecision::Denied,
-                                            );
-                                            ev.risk_reasons = assessment.reasons().to_vec();
-                                            ev.approver = Some(receipt_approver);
-                                            ev.duration_ms = Some(elapsed_ms(started));
-                                            ev.error = Some(reason.clone());
-                                            self.append_audit("approval_target_mismatch", &ev)
-                                                .await?;
-                                            return Err(
-                                                DispatchError::ApprovalVerificationFailed {
-                                                    reason,
-                                                },
-                                            );
-                                        }
-                                        live.name
-                                    }
-                                    Err(_) => {
-                                        let reason =
-                                            "批准后目标连接已不存在或无法读取，拒绝执行".to_owned();
+                // 若预览升档使风险跨入 ≥ L2，入队审批前再次核验 MCP 授权非只读边界
+                let post_preview_non_read =
+                    spec.effect != Effect::Read || assessment.level() >= RiskLevel::L2;
+                if post_preview_non_read
+                    && let Principal::McpClient { client, grant } = ctx.principal()
+                    && let Err(denial) = self.mcp_grants.verify_invocation_effective(
+                        client,
+                        *grant,
+                        spec,
+                        ctx.target(),
+                        true,
+                    )
+                {
+                    let reason = denial.reason();
+                    let mut ev = AuditEvent::from_ctx(
+                        &ctx,
+                        cap_id.clone(),
+                        payload_redacted,
+                        params_hash,
+                        assessment.level(),
+                        AuditDecision::Denied,
+                    );
+                    ev.risk_reasons = assessment.reasons().to_vec();
+                    ev.duration_ms = Some(elapsed_ms(started));
+                    ev.error = Some(reason.clone());
+                    self.append_audit("post_preview_mcp_write_denied", &ev)
+                        .await?;
+                    return Err(DispatchError::McpUnauthorized {
+                        client: client.clone(),
+                        grant_id: *grant,
+                        capability: cap_id.as_str().to_owned(),
+                        reason,
+                    });
+                }
+
+                let approved_target_hash =
+                    compute_connection_target_hash(target_record.as_ref(), ctx.environment());
+                let mut approval_req = self.approvals.create_request(
+                    &ctx,
+                    cap_id.clone(),
+                    connection_name.as_deref().unwrap_or(""),
+                    extract_exact_payload(&exec_params),
+                    params_hash,
+                    assessment.clone(),
+                );
+                if let Some(preview) = preview_opt {
+                    approval_req = approval_req.with_preview(preview);
+                }
+
+                let outcome = match self.approvals.request_approval(approval_req).await {
+                    Ok(o) => o,
+                    Err(app_err) => {
+                        let mut ev = AuditEvent::from_ctx(
+                            &ctx,
+                            cap_id,
+                            payload_redacted,
+                            params_hash,
+                            assessment.level(),
+                            AuditDecision::Failed,
+                        );
+                        ev.risk_reasons = assessment.reasons().to_vec();
+                        ev.duration_ms = Some(elapsed_ms(started));
+                        ev.error = Some(self.redactor.redact_payload(&app_err.to_string()));
+                        self.append_audit("approval_enqueue_error", &ev).await?;
+                        return Err(DispatchError::Approval(app_err));
+                    }
+                };
+
+                match outcome {
+                    ApprovalOutcome::Denied { approver, reason } => {
+                        let redacted_reason =
+                            reason.as_deref().map(|r| self.redactor.redact_payload(r));
+                        let mut ev = AuditEvent::from_ctx(
+                            &ctx,
+                            cap_id,
+                            payload_redacted,
+                            params_hash,
+                            assessment.level(),
+                            AuditDecision::Denied,
+                        );
+                        ev.risk_reasons = assessment.reasons().to_vec();
+                        ev.approver = Some(approver.clone());
+                        ev.duration_ms = Some(elapsed_ms(started));
+                        ev.error = Some(
+                            redacted_reason
+                                .clone()
+                                .unwrap_or_else(|| "审批被人工拒绝".into()),
+                        );
+                        self.append_audit("approval_denied", &ev).await?;
+                        return Err(DispatchError::ApprovalDenied {
+                            approver,
+                            reason: redacted_reason,
+                        });
+                    }
+                    ApprovalOutcome::Expired => {
+                        let mut ev = AuditEvent::from_ctx(
+                            &ctx,
+                            cap_id,
+                            payload_redacted,
+                            params_hash,
+                            assessment.level(),
+                            AuditDecision::Expired,
+                        );
+                        ev.risk_reasons = assessment.reasons().to_vec();
+                        ev.duration_ms = Some(elapsed_ms(started));
+                        ev.error = Some("审批超时已过期，按拒绝处理".into());
+                        self.append_audit("approval_expired", &ev).await?;
+                        return Err(DispatchError::ApprovalExpired {
+                            invocation_id: ctx.invocation_id(),
+                        });
+                    }
+                    ApprovalOutcome::DesktopOffline => {
+                        let mut ev = AuditEvent::from_ctx(
+                            &ctx,
+                            cap_id,
+                            payload_redacted,
+                            params_hash,
+                            assessment.level(),
+                            AuditDecision::Denied,
+                        );
+                        ev.risk_reasons = assessment.reasons().to_vec();
+                        ev.duration_ms = Some(elapsed_ms(started));
+                        ev.error = Some(DESKTOP_OFFLINE_REASON.into());
+                        self.append_audit("desktop_offline", &ev).await?;
+                        return Err(DispatchError::DesktopOffline {
+                            reason: DESKTOP_OFFLINE_REASON.into(),
+                        });
+                    }
+                    ApprovalOutcome::Approved(receipt) => {
+                        let receipt_approver = receipt.approver().to_owned();
+
+                        #[cfg(test)]
+                        if let Some(tamper) = post_approval_tamper {
+                            tamper(&mut exec_params);
+                        }
+
+                        // 6b. 批准后执行前严格复核：MCP 授权实时有效性（含动态非只读标志）+
+                        //     参数规范化哈希 + 实时完整端点目标哈希 + 一次性回执消费（用例 #7/#9）
+                        let post_approval_non_read =
+                            spec.effect != Effect::Read || assessment.level() >= RiskLevel::L2;
+                        if let Principal::McpClient { client, grant } = ctx.principal()
+                            && let Err(denial) = self.mcp_grants.verify_invocation_effective(
+                                client,
+                                *grant,
+                                spec,
+                                ctx.target(),
+                                post_approval_non_read,
+                            )
+                        {
+                            let reason =
+                                format!("批准后执行前 MCP 授权已失效：{}", denial.reason());
+                            let mut ev = AuditEvent::from_ctx(
+                                &ctx,
+                                cap_id.clone(),
+                                payload_redacted,
+                                params_hash,
+                                assessment.level(),
+                                AuditDecision::Denied,
+                            );
+                            ev.risk_reasons = assessment.reasons().to_vec();
+                            ev.approver = Some(receipt_approver);
+                            ev.duration_ms = Some(elapsed_ms(started));
+                            ev.error = Some(reason.clone());
+                            self.append_audit("post_approval_mcp_revoked", &ev).await?;
+                            return Err(DispatchError::McpUnauthorized {
+                                client: client.clone(),
+                                grant_id: *grant,
+                                capability: cap_id.as_str().to_owned(),
+                                reason,
+                            });
+                        }
+
+                        let exec_params_hash = canonical_params_hash(&exec_params);
+                        let exec_conn_name = match ctx.target() {
+                            Some(conn_ref) => match self.vault.get_connection(conn_ref).await {
+                                Ok(live) => {
+                                    let live_target_hash = compute_connection_target_hash(
+                                        Some(&live),
+                                        live.environment,
+                                    );
+                                    if live_target_hash != approved_target_hash {
+                                        let reason = "批准后目标连接端点元数据或环境标签发生变化，目标哈希不匹配，拒绝执行".to_owned();
                                         let mut ev = AuditEvent::from_ctx(
                                             &ctx,
                                             cap_id,
@@ -876,52 +927,89 @@ impl Dispatcher {
                                         ev.approver = Some(receipt_approver);
                                         ev.duration_ms = Some(elapsed_ms(started));
                                         ev.error = Some(reason.clone());
-                                        self.append_audit("approval_target_unavailable", &ev)
-                                            .await?;
+                                        self.append_audit("approval_target_mismatch", &ev).await?;
                                         return Err(DispatchError::ApprovalVerificationFailed {
                                             reason,
                                         });
                                     }
-                                },
-                                None => String::new(),
-                            };
-
-                            match receipt.verify_and_consume(&exec_params_hash, &exec_conn_name) {
-                                Ok(verified) => {
-                                    (AuditDecision::Approved, Some(verified.approver), None)
+                                    live.name
                                 }
-                                Err(verify_err) => {
-                                    let dec = if matches!(verify_err, ApprovalError::Expired(_)) {
-                                        AuditDecision::Expired
-                                    } else {
-                                        AuditDecision::Denied
-                                    };
+                                Err(_) => {
                                     let reason =
-                                        self.redactor.redact_payload(&verify_err.to_string());
+                                        "批准后目标连接已不存在或无法读取，拒绝执行".to_owned();
                                     let mut ev = AuditEvent::from_ctx(
                                         &ctx,
                                         cap_id,
                                         payload_redacted,
                                         params_hash,
                                         assessment.level(),
-                                        dec,
+                                        AuditDecision::Denied,
                                     );
                                     ev.risk_reasons = assessment.reasons().to_vec();
                                     ev.approver = Some(receipt_approver);
                                     ev.duration_ms = Some(elapsed_ms(started));
                                     ev.error = Some(reason.clone());
-                                    self.append_audit("approval_verify_failed", &ev).await?;
+                                    self.append_audit("approval_target_unavailable", &ev)
+                                        .await?;
                                     return Err(DispatchError::ApprovalVerificationFailed {
                                         reason,
                                     });
                                 }
+                            },
+                            None => String::new(),
+                        };
+
+                        match receipt.verify_and_consume(&exec_params_hash, &exec_conn_name) {
+                            Ok(verified) => {
+                                // 审批获批后按原始 request_timeout 重新起算第 7 步执行截止时间，
+                                // 防止人工阅读审批卡片耗时超过 request_timeout 导致批准后误报超时；
+                                // 外层审计与 InvokeOutput 仍沿用原 ctx.invocation_id()。
+                                let fresh_exec_ctx = InvokeCtx::from_request(
+                                    InvokeRequest {
+                                        principal: ctx.principal().clone(),
+                                        target: ctx.target(),
+                                        parent: Some(ctx.invocation_id()),
+                                        timeout: request_timeout,
+                                    },
+                                    ctx.environment(),
+                                );
+                                (
+                                    AuditDecision::Approved,
+                                    Some(verified.approver),
+                                    None,
+                                    Some(fresh_exec_ctx),
+                                )
+                            }
+                            Err(verify_err) => {
+                                let dec = if matches!(verify_err, ApprovalError::Expired(_)) {
+                                    AuditDecision::Expired
+                                } else {
+                                    AuditDecision::Denied
+                                };
+                                let reason = self.redactor.redact_payload(&verify_err.to_string());
+                                let mut ev = AuditEvent::from_ctx(
+                                    &ctx,
+                                    cap_id,
+                                    payload_redacted,
+                                    params_hash,
+                                    assessment.level(),
+                                    dec,
+                                );
+                                ev.risk_reasons = assessment.reasons().to_vec();
+                                ev.approver = Some(receipt_approver);
+                                ev.duration_ms = Some(elapsed_ms(started));
+                                ev.error = Some(reason.clone());
+                                self.append_audit("approval_verify_failed", &ev).await?;
+                                return Err(DispatchError::ApprovalVerificationFailed { reason });
                             }
                         }
                     }
                 }
-            };
+            }
+        };
 
         // ===== 第 7 步：同 Agent 会话串行化 + 带 deadline 执行 =====
+        let exec_ctx = approved_exec_ctx.as_ref().unwrap_or(&ctx);
         let table_hint = exec_params
             .as_object()
             .and_then(|m| m.get("table"))
@@ -929,9 +1017,9 @@ impl Dispatcher {
             .map(str::to_owned);
 
         let exec_result: Result<Output, CapError> = {
-            let _session_guard = if let Some(session_id) = ctx.principal().session() {
+            let _session_guard = if let Some(session_id) = exec_ctx.principal().session() {
                 let lock = self.session_locks.get_or_create(session_id);
-                let remaining = ctx.remaining();
+                let remaining = exec_ctx.remaining();
                 if remaining.is_zero() {
                     None
                 } else {
@@ -960,13 +1048,13 @@ impl Dispatcher {
                 None
             };
 
-            let remaining = ctx.remaining();
+            let remaining = exec_ctx.remaining();
             if remaining.is_zero() {
                 Err(CapError::Timeout)
             } else {
                 match tokio::time::timeout(
                     remaining,
-                    registered.capability.execute(&ctx, exec_params),
+                    registered.capability.execute(exec_ctx, exec_params),
                 )
                 .await
                 {
@@ -1564,6 +1652,31 @@ impl Dispatcher {
             connection,
             spec.id.clone(),
             spec.effect,
+            expires_at,
+            note,
+        )?)
+    }
+
+    /// 为外部 MCP 客户端按「客户端 × 单一连接 × 能力」显式授予写/高危执行权限
+    /// （适用于静态 `Effect::Read` 但会动态升档至 ≥ L2 的读写能力，如 `db.query`、`redis.command`）。
+    pub fn grant_mcp_write_capability(
+        &self,
+        client: impl Into<String>,
+        connection: ConnectionRef,
+        capability_id: impl AsRef<str>,
+        expires_at: Option<OffsetDateTime>,
+        note: Option<String>,
+    ) -> Result<McpGrantSummary, DispatchError> {
+        let Some(entry) = self.registry.get(capability_id.as_ref()) else {
+            return Err(DispatchError::UnknownCapability {
+                capability: self.redactor.redact_payload(capability_id.as_ref()),
+            });
+        };
+        let spec = entry.capability.spec();
+        Ok(self.mcp_grants.grant_write_capability(
+            client,
+            connection,
+            spec.id.clone(),
             expires_at,
             note,
         )?)
