@@ -1,8 +1,8 @@
 ---
 id: T026
 title: "opskeel-vault 老工具连接配置导入器（Navicat/DBeaver/Xshell/SecureCRT/Termius）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-vault/src/importers.rs
   - crates/opskeel-vault/src/lib.rs
@@ -32,10 +32,10 @@ reviewer:
 **依赖约束**：不新增任何第三方依赖，内部依赖仅 `opskeel-core`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
-- [ ] Navicat / DBeaver / Xshell / SecureCRT / Termius 五类脱敏样本解析与边界异常测试全部通过
-- [ ] 安全断言：样本中即使含密码字段也绝不出现在 `ConnectionRecord`/`ConnectionSummary`/`Debug`/错误文本或 SQLite 字节中；非 `Human` 禁止批量赋予非 `Unknown` 环境
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T026/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [x] Navicat / DBeaver / Xshell / SecureCRT / Termius 五类脱敏样本解析与边界异常测试全部通过
+- [x] 安全断言：样本中即使含密码字段也绝不出现在 `ConnectionRecord`/`ConnectionSummary`/`Debug`/错误文本或 SQLite 字节中；非 `Human` 禁止批量赋予非 `Unknown` 环境
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T026/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -46,3 +46,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-1（首轮退回 #79 → 复审通过 #86）｜首轮拦截 DBeaver JDBC 子协议与 SQLite 分号参数凭据泄露、`strip_prefix_ci` 多字节 UTF-8 越界 panic、告警文案未脱敏及 Navicat XML 嵌套层级 4 项问题；Author 于 `17ce80fa` 全部修复并补齐专项回归（含磁盘 SQLite 字节断言与单句柄限长读取）。复审独立核验 `write_scope`、0 新增依赖、0 `unsafe`/0 `#[allow]` 及全仓 `fmt`/`clippy -D warnings`/`cargo test --workspace`（315 passed / 2 ignored）/`xtask check-deps` 全绿。代码已合入 `main`，待批次收口同步 `HANDOFF.md` 后置 `done`。
