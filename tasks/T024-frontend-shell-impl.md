@@ -1,8 +1,8 @@
 ---
 id: T024
 title: "桌面端 9 入口浅/深/跟随系统离线外壳与外观设置"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - app/src/App.tsx
   - app/src/styles.css
@@ -34,11 +34,11 @@ reviewer:
 **依赖与安全约束**：不修改 `app/package.json`（不新增第三方依赖），不修改 `app/src/updater/`、`app/src-tauri/`；路由与 URL 不含敏感信息；`localStorage` 只存白名单外观偏好。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
-- [ ] 覆盖 `frontend-shell.md` §6 用例 A1（首次浅色/切深色/跟随系统/损坏偏好兜底）与 A2（双主题 × 1200×800 与 800×600 遍历 9 入口与设置 7 分区，无全窗口横向溢出）
-- [ ] 覆盖用例 A3（AI 侧栏在 1029/1030 与 1389/1390 断点正确切换覆盖/并排并还原焦点与导航偏好）与 A4（浏览器预览与桌面端快速访问、键盘导航、无伪造成功状态）
-- [ ] `T014` 更新组件完整迁入外壳顶栏与「设置 → 关于」且 `npm --prefix app run test:updater`（10/10）持续通过
-- [ ] `npm --prefix app run typecheck`、`npm --prefix app run build`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps` 全绿，验收摘要与实测验证记录存入 `outputs/T024/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [x] 覆盖 `frontend-shell.md` §6 用例 A1（首次浅色/切深色/跟随系统/损坏偏好兜底）与 A2（双主题 × 1200×800 与 800×600 遍历 9 入口与设置 7 分区，无全窗口横向溢出）
+- [x] 覆盖用例 A3（AI 侧栏在 1029/1030 与 1389/1390 断点正确切换覆盖/并排并还原焦点与导航偏好）与 A4（浏览器预览与桌面端快速访问、键盘导航、无伪造成功状态）
+- [x] `T014` 更新组件完整迁入外壳顶栏与「设置 → 关于」且 `npm --prefix app run test:updater`（10/10）持续通过
+- [x] `npm --prefix app run typecheck`、`npm --prefix app run build`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps` 全绿，验收摘要与实测验证记录存入 `outputs/T024/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -48,3 +48,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-2（独立隔离工作区核验，消息板 #36）｜已独立检出 `4700f55d` 核验 `write_scope`（零新增依赖、零触碰 `updater/` 与 `src-tauri/`）、架构边界（业务组件零直调 `@tauri-apps/*`、仅 6 键白名单 `localStorage`、路由安全过滤）、浅深 15 项配色与精确断点 `1390/1360/1151/1030/1001/800`、键盘与焦点循环、9 入口与 7 设置分区无伪造数据、实看 5 张双主题多尺寸截图及 T014 更新器无缝集成；实跑 `typecheck`、`test:updater`（10/10）、`shell.test.mjs`（10/10）、`build`、`cargo test --locked --workspace`（202/202）与 `xtask check-deps` 全绿。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
