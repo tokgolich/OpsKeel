@@ -1,0 +1,66 @@
+# T020 验收实跑摘要（opskeel-conn 数据库连接层：SQLite/MySQL/PG 只读优先）
+
+- 日期：2026-12-21（含初审返工加固复跑）
+- 执行者：antigravity（conn-dev）
+- 分支：agent/antigravity/T020
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+- 测试环境：本地临时目录 SQLite 夹具（`std::env::temp_dir` 下随机目录，Drop 自动清理）、`Vault::open_in_memory()`、`127.0.0.1` 本地不可达端口与仅监听 `127.0.0.1` 的模拟异常协议帧 TCP 服务端；未连接任何外部数据库、生产环境或内网地址。本机未安装 Docker，MySQL 8.4 / PostgreSQL 16 沙箱用例以 `#[ignore]` 保留在 `crates/opskeel-conn/tests/sandbox_mysql_pg.rs`（内置 `127.0.0.1`/`localhost`/`::1` 硬校验，可按 `dev/README.md` 一键复现）。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo fmt --all --check` | 0 | 无差异 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
+| `cargo test --workspace` | 0 | 全 workspace 37 套件共 172 个测试通过，0 失败，2 忽略（均为 `sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
+| `cargo run -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
+
+其中 `opskeel-conn` 共 30 个测试（28 通过 / 0 失败 / 2 忽略）：
+- 单元测试 17 个：`error` 4、`explain` 4、`pool` 3、`schema` 2、`manager` 2、`decode` 1、`smoke` 1；
+- 本地 SQLite 端到端集成测试 7 个（`tests/sqlite_e2e.rs`）；
+- 凭据零泄露专项集成测试 4 个（`tests/secret_leak.rs`）；
+- 本地 Docker 沙箱集成测试 2 个（`tests/sandbox_mysql_pg.rs`，`#[ignore]`）。
+
+## 验收项与测试对照
+
+1. 凭据安全组装与零泄露（契约 §11、用例 #11）
+   - 仅在 `connect_readonly_pool` 最小作用域内经 `Vault::resolve_for_connect` 取得 `ResolvedConnection` 并以结构化选项对象（`SqliteConnectOptions` / `MySqlConnectOptions` / `PgConnectOptions::new_without_pgpass()`）拼装连接（不拼装带明文密码 DSN 字符串），建连或错误处理完成后立即 `drop(resolved)` 触发 `SecretString` 清零；
+   - `DbConnectionManager` 内部通过私有 `VaultBridge` trait 对 `Vault<S>` 做类型擦除并手写 `fmt::Debug`，使下游 `opskeel-caps` 无需依赖 `opskeel-vault` 即可消费，同时避免底层 `sqlx::Pool`/`ConnectOptions` 泄露凭据；
+   - 统一错误清洗器 `map_sqlx_error` / `sanitize_message` 精确擦除已知凭据及其 URL 百分号编码变体、带口令 DSN（`scheme://user:pass@host`）、键值/JSON 风格口令，并将认证失败收敛为安全提示；`decode.rs` 三引擎 `try_get_raw` 错误同样统一套用 `sanitize_message`：
+     - `error::tests::sanitize_redacts_raw_percent_encoded_dsn_and_kv_secrets`
+     - `error::tests::sanitize_redacts_unknown_dsn_even_without_known_secret_list`
+     - `error::tests::sanitize_redacts_json_style_kv_credentials`
+     - `secret_leak::high_entropy_secrets_never_leak_across_connect_and_query_errors`
+     - `secret_leak::hostile_loopback_mysql_server_echoing_password_is_completely_sanitized`
+     - `secret_leak::hostile_loopback_postgres_server_echoing_password_is_completely_sanitized`
+     - `secret_leak::sanitize_message_covers_dsn_and_special_character_passwords`
+
+2. 按引擎只读保护与词法防绕过（ADR-001 §2.4）
+   - **SQLite**：强制 `SqliteConnectOptions::read_only(true)`（`SQLITE_OPEN_READONLY`）与 `create_if_missing(false)`，拒绝 `:memory:` 与 `file:` URI，校验目标为普通文件；
+   - **MySQL**：`MySqlPoolOptions::after_connect` 在每条新建会话设置 `SET SESSION TRANSACTION READ ONLY`，查询前再次确保只读会话并以 `START TRANSACTION READ ONLY` + `ROLLBACK` 包裹，且 1295 文本协议回退仅限无分号、无 `/*!` 的 `SHOW`/`DESCRIBE`/`DESC`/`EXPLAIN` 白名单；
+   - **PostgreSQL**：`PgConnectOptions::new_without_pgpass()` 禁用宿主机 `.pgpass` 并设置连接选项 `default_transaction_read_only=on`，查询与 Schema 探测显式运行于 `BEGIN TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` 事务内并在结束后 `ROLLBACK`；
+   - 方言感知词法与注释校验：块注释嵌套仅限 PG（SQLite/MySQL 遇首个 `*/` 即闭合）、`#` 行注释仅限 MySQL、MySQL 可执行版本注释 `/*!...*/` 不按无害注释跳过、`EXPLAIN (...)` 按方言词法匹配闭合 `)` 且拦截 `ANALYZE`/`ANALYSE`、`strip_safe_explain_prefix` 出口兜底拒绝无 `EXPLAIN` 前缀的 `ANALYZE`/`ANALYSE`/`/*!...*/`/`FORMAT=`/`(ANALYZE)`（封堵 MySQL 降级路径拼出 `EXPLAIN ANALYZE`，同时放行合法括号子查询）、SQLite/标准 PG 不把单引号 `\'` 当转义：
+     - `pool::tests::pg_connect_options_enables_default_transaction_read_only`
+     - `pool::tests::mysql_connect_options_sets_structured_fields`
+     - `pool::tests::sqlite_rejects_file_uri_and_memory_paths`
+     - `explain::tests::single_statement_enforces_dialect_quoting_comments_and_rejects_multi_statements`
+     - `explain::tests::build_explain_blocks_analyze_analyse_paren_comment_and_mysql_version_comment`
+     - `explain::tests::mysql_text_protocol_fallback_is_strictly_allowlisted_and_blocks_version_comments`
+     - `sqlite_e2e::sqlite_readonly_blocks_all_writes_and_pragma_bypass`
+
+3. 流式 `max_rows` 早停、超时防池污染与统一查询原语（ADR-001 §2.3）
+   - 三引擎主路径均借助 `sqlx::query(...).try_map(...)` 实现零新增依赖的流式行数早停：读到第 `max_rows + 1` 行即置 `truncated = true` 并返回内部哨兵错误中止行流（MySQL 1295 `RawSql` 白名单元数据回退保留截断并注释说明）；
+   - 分离 `pool.acquire()` 与查询主体超时，外层 `tokio::time::timeout` 相对引擎级超时预留 `ENGINE_CANCEL_GRACE`（150ms）优先触发引擎级中断与干净清理；若外层强超时或清理失败（卸载 SQLite `progress_handler` / 回滚 MySQL & PG 事务 / 重置 `max_execution_time`），立即 `conn.close_on_drop()` + 短超时 `conn.close()` 销毁脏连接，绝不污染连接池；`inspect_sqlite_schema` 同步安装并卸载 `progress_handler`；
+   - `list_connections` / `list_db_connections` / `get_connection_summary` / `connection_engine` / `query_readonly` / `explain_readonly`（强制 ≤ 5s） / `inspect_schema`（Unicode 字符通配）全链路验证：
+     - `sqlite_e2e::sqlite_query_readonly_decodes_types_truncates_and_validates_inputs`
+     - `sqlite_e2e::sqlite_streaming_max_rows_stops_infinite_recursive_cte_immediately`
+     - `sqlite_e2e::sqlite_query_timeout_interrupts_recursive_cte_and_pool_recovers`（`max_connections = 1`，超时后立即验证 `inspect_schema` 与 `query_readonly` 均不报 `SQLITE_INTERRUPT`）
+     - `sqlite_e2e::sqlite_explain_readonly_supports_select_and_write_preview_without_side_effects`
+     - `sqlite_e2e::sqlite_inspect_schema_returns_tables_views_columns_pks_and_indexes`
+     - `sqlite_e2e::missing_connection_and_metadata_update_auto_rebuilds_pool`
+     - `schema::tests::table_pattern_supports_substring_wildcards_and_unicode_chars`
+
+4. 依赖与写入边界检查
+   - 仅使用契约已确认依赖：`opskeel-core`、`opskeel-vault`、`sqlx 0.9.1`（`sqlite` / `mysql` / `postgres` / `runtime-tokio` / `tls-rustls-ring-native-roots` / `json` / `time` / `uuid`）、`tokio`、`thiserror`、`serde`、`serde_json`、`time`、`uuid`；无任何 `#[allow]` 或 `unsafe` 代码；
+   - `xtask check-deps` 通过，`opskeel-conn` 仅依赖内部 crate `opskeel-core` 与 `opskeel-vault`；
+   - 仅修改 `crates/opskeel-conn/`、`outputs/T020/acceptance-run.txt`、`tasks/T020-conn-db-readonly.md` 进度记录及随 `sqlx` 特性同步的 `Cargo.lock`（合并时由协调者统一重建）；未改 `HANDOFF.md`、`AGENTS.md` 或勾选验收复选框。
