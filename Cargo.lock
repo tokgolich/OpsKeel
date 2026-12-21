@@ -3046,6 +3046,12 @@ dependencies = [
  "clap",
  "opskeel-core",
  "opskeel-dispatch",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

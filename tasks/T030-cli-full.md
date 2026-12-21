@@ -42,6 +42,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜在分支 `agent/antigravity/T030` 完成 `opskeel-cli` 完整子命令树（`db`/`redis`/`ssh`/`sftp`/`audit`/`mcp` 共 6 域 19 动作与全局 `--json`/`--data-dir`/`--timeout-secs`）、`Principal::Cli { tty }` 自动主体统一经 `Dispatcher` 调度、人类表格与 `--json` 机器可读输出、0/2/3/4 退出码映射及本地 SQLite 生产标记沙箱端到端测试；全仓 `fmt`/`clippy`/`test`（308 passed, 0 failed, 2 ignored）与 `xtask check-deps` 全绿，实跑记录写入 `outputs/T030/acceptance-run.txt`，待独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

@@ -1,0 +1,750 @@
+//! 统一 CLI 命令执行引擎：将全部子命令映射到 `opskeel-dispatch`。
+//!
+//! 安全红线：
+//! - 所有能力调用（`db.*` / `redis.*` / `ssh.*` / `sftp.*`）均固定注入 `Principal::Cli { tty }`，
+//!   由 `Dispatcher::invoke` 走完整 10 步流水线（策略判定、脱敏、限行、先审计后返回）；
+//! - 绝不向请求中自报环境标签，`ConnectionRef` 解析仅提供连接 UUID；
+//! - 无桌面审批在线时，需审批调用由 `Dispatcher` 拒绝并落审计；
+//! - `audit` 与 `mcp grants` 仅经 `Dispatcher` 公开只读门面执行，绝不暴露写接口或凭据读取。
+
+use std::path::Path;
+use std::time::Duration;
+
+use opskeel_core::{CapabilityId, ConnectionRef, InvokeRequest, Principal, Uuid, Value};
+use opskeel_dispatch::{
+    AuditFilter, AuditRecordView, CAP_DB_EXPLAIN, CAP_DB_LIST_CONNECTIONS, CAP_DB_QUERY,
+    CAP_DB_SCHEMA, ChainVerification, Dispatcher, MAX_PAGE_SIZE, read_anchor_file,
+    write_anchor_file,
+};
+use serde_json::{Map, json};
+
+use crate::cli::{
+    AuditAction, AuditSearchArgs, DbAction, DbEditRowsArgs, DbExplainArgs, DbExportArgs,
+    DbImportArgs, DbListArgs, DbQueryArgs, DbSchemaArgs, DomainCommand, McpAction, RedisAction,
+    SftpAction, SshAction,
+};
+use crate::error::CliError;
+use crate::format::{CommandOutput, WrittenFileInfo, extract_export_text};
+use crate::rfc3339::parse_rfc3339;
+
+/// 读取本地导入/写入文件的最大字节保护（16 MiB），防止误传超大文件触发 OOM。
+const MAX_LOCAL_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 基于给定 [`Dispatcher`] 执行单个领域命令。
+///
+/// `tty` 仅作为审计标签传入 [`Principal::Cli`]（`cli:tty` / `cli:notty`），无论真假均按自动主体判定。
+pub async fn execute_command(
+    dispatcher: &Dispatcher,
+    command: &DomainCommand,
+    timeout: Duration,
+    tty: bool,
+) -> Result<CommandOutput, CliError> {
+    let principal = Principal::Cli { tty };
+
+    match command {
+        DomainCommand::Db { action } => {
+            execute_db(dispatcher, action.as_ref(), principal, timeout).await
+        }
+        DomainCommand::Redis { action } => {
+            execute_redis(dispatcher, action, principal, timeout).await
+        }
+        DomainCommand::Ssh { action } => execute_ssh(dispatcher, action, principal, timeout).await,
+        DomainCommand::Sftp { action } => {
+            execute_sftp(dispatcher, action, principal, timeout).await
+        }
+        DomainCommand::Audit { action } => execute_audit(dispatcher, action.as_ref()).await,
+        DomainCommand::Mcp { action } => execute_mcp(dispatcher, action),
+    }
+}
+
+/// 按连接名称或 UUID 解析为 [`ConnectionRef`]（绝不传出环境标签或凭据）。
+///
+/// 规则：
+/// 1. 优先按连接名在 `Dispatcher` 门面中查找；
+/// 2. 未按名称命中时，若输入为合法 UUID 则返回对应 `ConnectionRef` 交由 `Dispatcher::invoke` 核验
+///    （目标不存在时由 `Dispatcher` 写入 `target_not_found` 审计并返回 `TargetNotFound` → 退出码 2）；
+/// 3. 否则直接返回 [`CliError::ConnectionNotFound`]（退出码 2）。
+pub async fn resolve_connection_ref(
+    dispatcher: &Dispatcher,
+    selector: &str,
+) -> Result<ConnectionRef, CliError> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidArg("--conn 连接标识不能为空".into()));
+    }
+
+    if let Some(record) = dispatcher.find_connection_by_name(trimmed).await? {
+        return Ok(record.connection_ref());
+    }
+
+    if let Ok(uuid) = Uuid::parse_str(trimmed) {
+        return Ok(ConnectionRef::new(uuid));
+    }
+
+    Err(CliError::ConnectionNotFound {
+        selector: trimmed.to_owned(),
+    })
+}
+
+async fn invoke_capability(
+    dispatcher: &Dispatcher,
+    capability: &str,
+    params: Value,
+    principal: Principal,
+    target: Option<ConnectionRef>,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    let request = InvokeRequest {
+        principal,
+        target,
+        parent: None,
+        timeout,
+    };
+    let result = dispatcher.invoke(capability, params, request).await?;
+    Ok(CommandOutput::Invoke {
+        capability: capability.to_owned(),
+        result: Box::new(result),
+        written_file: None,
+    })
+}
+
+// ========================================================================= db
+
+async fn execute_db(
+    dispatcher: &Dispatcher,
+    action: &DbAction,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    match action {
+        DbAction::List(args) => execute_db_list(dispatcher, args, principal, timeout).await,
+        DbAction::Schema(args) => execute_db_schema(dispatcher, args, principal, timeout).await,
+        DbAction::Query(args) => execute_db_query(dispatcher, args, principal, timeout).await,
+        DbAction::Explain(args) => execute_db_explain(dispatcher, args, principal, timeout).await,
+        DbAction::EditRows(args) => {
+            execute_db_edit_rows(dispatcher, args, principal, timeout).await
+        }
+        DbAction::Export(args) => execute_db_export(dispatcher, args, principal, timeout).await,
+        DbAction::Import(args) => execute_db_import(dispatcher, args, principal, timeout).await,
+    }
+}
+
+async fn execute_db_list(
+    dispatcher: &Dispatcher,
+    args: &DbListArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    let mut map = Map::new();
+    map.insert("include_non_db".into(), Value::Bool(args.include_non_db));
+    if let Some(env) = args.env {
+        map.insert("environment".into(), Value::String(env.as_str().to_owned()));
+    }
+    if let Some(kind) = args.kind {
+        map.insert("kind".into(), Value::String(kind.as_str().to_owned()));
+    }
+    invoke_capability(
+        dispatcher,
+        CAP_DB_LIST_CONNECTIONS,
+        Value::Object(map),
+        principal,
+        None,
+        timeout,
+    )
+    .await
+}
+
+async fn execute_db_schema(
+    dispatcher: &Dispatcher,
+    args: &DbSchemaArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    if let Some(ref db) = args.database {
+        if db.trim().is_empty() {
+            return Err(CliError::InvalidArg("--database 不能为空白字符串".into()));
+        }
+        map.insert("database".into(), Value::String(db.clone()));
+    }
+    if let Some(ref pat) = args.table_pattern {
+        if pat.trim().is_empty() {
+            return Err(CliError::InvalidArg(
+                "--table-pattern 不能为空白字符串".into(),
+            ));
+        }
+        map.insert("table_pattern".into(), Value::String(pat.clone()));
+    }
+    map.insert("include_views".into(), Value::Bool(!args.no_views));
+    map.insert(
+        "include_system_schemas".into(),
+        Value::Bool(args.include_system_schemas),
+    );
+    invoke_capability(
+        dispatcher,
+        CAP_DB_SCHEMA,
+        Value::Object(map),
+        principal,
+        Some(target),
+        timeout,
+    )
+    .await
+}
+
+async fn execute_db_query(
+    dispatcher: &Dispatcher,
+    args: &DbQueryArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    if args.sql.trim().is_empty() {
+        return Err(CliError::InvalidArg("SQL 语句不能为空".into()));
+    }
+    if args.max_rows == Some(0) {
+        return Err(CliError::InvalidArg("--max-rows 必须大于 0".into()));
+    }
+    if args.timeout_ms == Some(0) {
+        return Err(CliError::InvalidArg("--timeout-ms 必须大于 0".into()));
+    }
+
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    map.insert("sql".into(), Value::String(args.sql.clone()));
+    if let Some(max_rows) = args.max_rows {
+        map.insert("max_rows".into(), json!(max_rows));
+    }
+    if let Some(timeout_ms) = args.timeout_ms {
+        map.insert("timeout_ms".into(), json!(timeout_ms));
+    }
+    invoke_capability(
+        dispatcher,
+        CAP_DB_QUERY,
+        Value::Object(map),
+        principal,
+        Some(target),
+        timeout,
+    )
+    .await
+}
+
+async fn execute_db_explain(
+    dispatcher: &Dispatcher,
+    args: &DbExplainArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    if args.sql.trim().is_empty() {
+        return Err(CliError::InvalidArg("SQL 语句不能为空".into()));
+    }
+    if args.timeout_ms == Some(0) {
+        return Err(CliError::InvalidArg("--timeout-ms 必须大于 0".into()));
+    }
+
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    map.insert("sql".into(), Value::String(args.sql.clone()));
+    if let Some(timeout_ms) = args.timeout_ms {
+        map.insert("timeout_ms".into(), json!(timeout_ms));
+    }
+    invoke_capability(
+        dispatcher,
+        CAP_DB_EXPLAIN,
+        Value::Object(map),
+        principal,
+        Some(target),
+        timeout,
+    )
+    .await
+}
+
+async fn execute_db_edit_rows(
+    dispatcher: &Dispatcher,
+    args: &DbEditRowsArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    if args.table.trim().is_empty() {
+        return Err(CliError::InvalidArg("--table 不能为空".into()));
+    }
+    let raw_changes = match (&args.changes, &args.changes_file) {
+        (Some(inline), None) => inline.clone(),
+        (None, Some(path)) => read_bounded_utf8(path, "读取 --changes-file")?,
+        _ => {
+            return Err(CliError::InvalidArg(
+                "必须通过 --changes 或 --changes-file 二选一提供变更 JSON".into(),
+            ));
+        }
+    };
+    let changes_value: Value = serde_json::from_str(&raw_changes)
+        .map_err(|e| CliError::InvalidArg(format!("行变更 JSON 解析失败：{e}")))?;
+
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    map.insert("table".into(), Value::String(args.table.clone()));
+    if let Some(ref db) = args.database {
+        map.insert("database".into(), Value::String(db.clone()));
+    }
+    map.insert("changes".into(), changes_value);
+    invoke_capability(
+        dispatcher,
+        "db.edit_rows",
+        Value::Object(map),
+        principal,
+        Some(target),
+        timeout,
+    )
+    .await
+}
+
+async fn execute_db_export(
+    dispatcher: &Dispatcher,
+    args: &DbExportArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    if args.limit == Some(0) {
+        return Err(CliError::InvalidArg("--limit 必须大于 0".into()));
+    }
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    if let Some(ref table) = args.table {
+        if table.trim().is_empty() {
+            return Err(CliError::InvalidArg("--table 不能为空".into()));
+        }
+        map.insert("table".into(), Value::String(table.clone()));
+    }
+    if let Some(ref sql) = args.sql {
+        if sql.trim().is_empty() {
+            return Err(CliError::InvalidArg("--sql 不能为空".into()));
+        }
+        map.insert("sql".into(), Value::String(sql.clone()));
+    }
+    map.insert(
+        "format".into(),
+        Value::String(args.format.as_str().to_owned()),
+    );
+    map.insert("redact".into(), Value::Bool(!args.no_export_redact));
+    if let Some(limit) = args.limit {
+        map.insert("limit".into(), json!(limit));
+    }
+
+    let request = InvokeRequest {
+        principal,
+        target: Some(target),
+        parent: None,
+        timeout,
+    };
+    let result = dispatcher
+        .invoke("db.export", Value::Object(map), request)
+        .await?;
+
+    let written_file = if let Some(ref path) = args.output {
+        let content = extract_export_text(&result.output)?;
+        write_output_file(path, content.as_bytes())?;
+        Some(WrittenFileInfo {
+            path: path.display().to_string(),
+            bytes: content.len(),
+        })
+    } else {
+        None
+    };
+
+    Ok(CommandOutput::Invoke {
+        capability: "db.export".to_owned(),
+        result: Box::new(result),
+        written_file,
+    })
+}
+
+async fn execute_db_import(
+    dispatcher: &Dispatcher,
+    args: &DbImportArgs,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    let content = read_bounded_utf8(&args.input, "读取 --input 导入文件")?;
+    if content.trim().is_empty() {
+        return Err(CliError::InvalidArg("待导入文件内容为空".into()));
+    }
+
+    let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let mut map = Map::new();
+    map.insert(
+        "format".into(),
+        Value::String(args.format.as_str().to_owned()),
+    );
+    map.insert("content".into(), Value::String(content));
+    if let Some(ref table) = args.table {
+        if table.trim().is_empty() {
+            return Err(CliError::InvalidArg("--table 不能为空".into()));
+        }
+        map.insert("table".into(), Value::String(table.clone()));
+    }
+    invoke_capability(
+        dispatcher,
+        "db.import",
+        Value::Object(map),
+        principal,
+        Some(target),
+        timeout,
+    )
+    .await
+}
+
+// ========================================================================= redis
+
+async fn execute_redis(
+    dispatcher: &Dispatcher,
+    action: &RedisAction,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    match action {
+        RedisAction::Scan(args) => {
+            if args.count == 0 {
+                return Err(CliError::InvalidArg("--count 必须大于 0".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let params = json!({
+                "pattern": args.pattern,
+                "cursor": args.cursor,
+                "count": args.count,
+            });
+            invoke_capability(
+                dispatcher,
+                "redis.scan",
+                params,
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+        RedisAction::Get(args) => {
+            if args.key.is_empty() {
+                return Err(CliError::InvalidArg("Redis 键名不能为空".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let params = json!({
+                "key": args.key,
+                "decode": args.decode,
+            });
+            invoke_capability(
+                dispatcher,
+                "redis.get",
+                params,
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+        RedisAction::Command(args) => {
+            if args.args.is_empty() || args.args[0].trim().is_empty() {
+                return Err(CliError::InvalidArg("Redis 命令不能为空".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let params = json!({
+                "args": args.args,
+            });
+            invoke_capability(
+                dispatcher,
+                "redis.command",
+                params,
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
+// ========================================================================= ssh
+
+async fn execute_ssh(
+    dispatcher: &Dispatcher,
+    action: &SshAction,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    match action {
+        SshAction::Exec(args) => {
+            if args.command.trim().is_empty() {
+                return Err(CliError::InvalidArg("SSH 命令不能为空".into()));
+            }
+            if args.timeout_ms == Some(0) {
+                return Err(CliError::InvalidArg("--timeout-ms 必须大于 0".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let mut map = Map::new();
+            map.insert("command".into(), Value::String(args.command.clone()));
+            if let Some(ref workdir) = args.workdir {
+                map.insert("workdir".into(), Value::String(workdir.clone()));
+            }
+            if let Some(timeout_ms) = args.timeout_ms {
+                map.insert("timeout_ms".into(), json!(timeout_ms));
+            }
+            invoke_capability(
+                dispatcher,
+                "ssh.exec",
+                Value::Object(map),
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+        SshAction::TailLog(args) => {
+            if args.path.trim().is_empty() {
+                return Err(CliError::InvalidArg("远端日志路径不能为空".into()));
+            }
+            if args.lines == 0 {
+                return Err(CliError::InvalidArg("--lines 必须大于 0".into()));
+            }
+            if args.max_bytes == Some(0) {
+                return Err(CliError::InvalidArg("--max-bytes 必须大于 0".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let mut map = Map::new();
+            map.insert("path".into(), Value::String(args.path.clone()));
+            map.insert("lines".into(), json!(args.lines));
+            if let Some(ref grep) = args.grep {
+                map.insert("grep".into(), Value::String(grep.clone()));
+            }
+            if let Some(max_bytes) = args.max_bytes {
+                map.insert("max_bytes".into(), json!(max_bytes));
+            }
+            invoke_capability(
+                dispatcher,
+                "ssh.tail_log",
+                Value::Object(map),
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
+// ========================================================================= sftp
+
+async fn execute_sftp(
+    dispatcher: &Dispatcher,
+    action: &SftpAction,
+    principal: Principal,
+    timeout: Duration,
+) -> Result<CommandOutput, CliError> {
+    match action {
+        SftpAction::List(args) => {
+            if args.path.trim().is_empty() {
+                return Err(CliError::InvalidArg("远端目录路径不能为空".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            invoke_capability(
+                dispatcher,
+                "sftp.list",
+                json!({ "path": args.path }),
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+        SftpAction::Read(args) => {
+            if args.path.trim().is_empty() {
+                return Err(CliError::InvalidArg("远端文件路径不能为空".into()));
+            }
+            if args.max_bytes == Some(0) {
+                return Err(CliError::InvalidArg("--max-bytes 必须大于 0".into()));
+            }
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let mut map = Map::new();
+            map.insert("path".into(), Value::String(args.path.clone()));
+            if let Some(max_bytes) = args.max_bytes {
+                map.insert("max_bytes".into(), json!(max_bytes));
+            }
+            invoke_capability(
+                dispatcher,
+                "sftp.read",
+                Value::Object(map),
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+        SftpAction::Write(args) => {
+            if args.path.trim().is_empty() {
+                return Err(CliError::InvalidArg("远端目标路径不能为空".into()));
+            }
+            let content = match (&args.content, &args.from_file) {
+                (Some(text), None) => text.clone(),
+                (None, Some(path)) => read_bounded_utf8(path, "读取 --from-file")?,
+                _ => {
+                    return Err(CliError::InvalidArg(
+                        "必须通过 --content 或 --from-file 二选一提供写入内容".into(),
+                    ));
+                }
+            };
+            let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            invoke_capability(
+                dispatcher,
+                "sftp.write",
+                json!({
+                    "path": args.path,
+                    "content": content,
+                }),
+                principal,
+                Some(target),
+                timeout,
+            )
+            .await
+        }
+    }
+}
+
+// ========================================================================= audit
+
+async fn execute_audit(
+    dispatcher: &Dispatcher,
+    action: &AuditAction,
+) -> Result<CommandOutput, CliError> {
+    match action {
+        AuditAction::Search(args) => execute_audit_search(dispatcher, args).await,
+        AuditAction::Verify => match dispatcher.verify_audit_chain().await? {
+            ChainVerification::Intact { rows, head_hash } => {
+                Ok(CommandOutput::AuditVerify { rows, head_hash })
+            }
+            ChainVerification::Broken(chain_break) => {
+                Err(CliError::AuditChainBroken { chain_break })
+            }
+        },
+        AuditAction::AnchorExport(args) => {
+            let anchor = dispatcher.export_audit_anchor().await?;
+            if let Some(ref path) = args.output {
+                write_anchor_file(path, &anchor).map_err(opskeel_dispatch::DispatchError::from)?;
+            }
+            Ok(CommandOutput::AuditAnchorExport {
+                anchor,
+                output_path: args.output.clone(),
+            })
+        }
+        AuditAction::AnchorVerify(args) => {
+            let anchor = read_anchor_file(&args.anchor_file)
+                .map_err(opskeel_dispatch::DispatchError::from)?;
+            let verification = dispatcher.verify_audit_against_anchor(&anchor).await?;
+            Ok(CommandOutput::AuditAnchorVerify { verification })
+        }
+    }
+}
+
+async fn execute_audit_search(
+    dispatcher: &Dispatcher,
+    args: &AuditSearchArgs,
+) -> Result<CommandOutput, CliError> {
+    if args.limit == 0 || args.limit > MAX_PAGE_SIZE {
+        return Err(CliError::InvalidArg(format!(
+            "--limit 必须在 1..={MAX_PAGE_SIZE} 范围内（收到 {}）",
+            args.limit
+        )));
+    }
+
+    let since = args
+        .since
+        .as_deref()
+        .map(parse_rfc3339)
+        .transpose()
+        .map_err(CliError::InvalidArg)?;
+    let until = args
+        .until
+        .as_deref()
+        .map(parse_rfc3339)
+        .transpose()
+        .map_err(CliError::InvalidArg)?;
+    let capability = args
+        .capability
+        .as_deref()
+        .map(|raw| CapabilityId::new(raw).map_err(|e| CliError::InvalidArg(e.to_string())))
+        .transpose()?;
+
+    let filter = AuditFilter {
+        since,
+        until,
+        session_id: args.session_id,
+        principal_kind: args.principal_kind.map(|p| p.as_str().to_owned()),
+        capability,
+        decision: args.decision.map(|d| d.to_audit_decision()),
+        before_seq: args.before_seq,
+        limit: args.limit,
+    };
+
+    let page = dispatcher.search_audit(&filter).await?;
+    let records: Vec<AuditRecordView> = page.records.iter().map(AuditRecordView::from).collect();
+    Ok(CommandOutput::AuditSearch {
+        records,
+        next_cursor: page.next_cursor,
+    })
+}
+
+// ========================================================================= mcp
+
+fn execute_mcp(dispatcher: &Dispatcher, action: &McpAction) -> Result<CommandOutput, CliError> {
+    match action {
+        McpAction::Grants(args) => {
+            let client = args
+                .client
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let grants = if args.all {
+                dispatcher.list_mcp_grants(client)
+            } else {
+                dispatcher.list_active_mcp_grants(client)
+            };
+            Ok(CommandOutput::McpGrants {
+                active_only: !args.all,
+                client_filter: client.map(str::to_owned),
+                grants,
+            })
+        }
+    }
+}
+
+// ========================================================================= 本地受限文件读写
+
+fn read_bounded_utf8(path: &Path, context: &str) -> Result<String, CliError> {
+    let meta = std::fs::metadata(path).map_err(|source| CliError::Io {
+        context: format!("{context}（无法访问 `{}`）", path.display()),
+        source,
+    })?;
+    if meta.len() > MAX_LOCAL_INPUT_BYTES {
+        return Err(CliError::InvalidArg(format!(
+            "文件 `{}` 体积 {} 字节超过单次允许上限 {} 字节",
+            path.display(),
+            meta.len(),
+            MAX_LOCAL_INPUT_BYTES
+        )));
+    }
+    std::fs::read_to_string(path).map_err(|source| CliError::Io {
+        context: format!("{context}（读取 `{}` 失败）", path.display()),
+        source,
+    })
+}
+
+fn write_output_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| CliError::Io {
+            context: format!("创建输出目录 `{}` 失败", parent.display()),
+            source,
+        })?;
+    }
+    std::fs::write(path, bytes).map_err(|source| CliError::Io {
+        context: format!("写入输出文件 `{}` 失败", path.display()),
+        source,
+    })
+}
