@@ -378,6 +378,27 @@ async fn sqlite_e2e_all_four_alpha_capabilities_and_register_helper() {
     assert_eq!(rows, vec![vec![json!(1), json!("alice"), json!("admin")]]);
     assert!(!truncated);
 
+    // 4b. db.query：真实 SQLite 执行含标准标量函数 REPLACE(...) 的只读查询（绝不误判为 DmlWrite）
+    let replace_out = query_cap
+        .execute(
+            &prod_ctx,
+            json!({"sql": "SELECT id, REPLACE(username, 'alice', 'ALICE') AS upper_name FROM users WHERE id = 1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replace_out.kind(), ResultKind::Table);
+    let OutputBody::Table {
+        columns: rep_cols,
+        rows: rep_rows,
+        truncated: rep_truncated,
+    } = replace_out.body
+    else {
+        panic!("expected table");
+    };
+    assert_eq!(rep_cols, vec!["id", "upper_name"]);
+    assert_eq!(rep_rows, vec![vec![json!(1), json!("ALICE")]]);
+    assert!(!rep_truncated);
+
     manager.close().await;
 }
 

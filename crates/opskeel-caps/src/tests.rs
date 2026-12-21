@@ -701,6 +701,7 @@ async fn explain_capability_clamps_timeout_and_blocks_analyze() {
     for bad_sql in [
         "EXPLAIN ANALYZE DELETE FROM orders",
         "EXPLAIN (ANALYZE true) UPDATE orders SET status = 0",
+        "EXPLAIN FORMAT=ANALYZE DELETE FROM orders",
         "EXPLAIN ANALYSE SELECT 1",
         "SELECT 1; DROP TABLE orders",
     ] {
@@ -943,6 +944,21 @@ async fn query_preview_estimates_via_readonly_explain_and_handles_unavailable_or
         "UPDATE orders SET status = 0 WHERE id = 42"
     );
     assert_eq!(explains[0].timeout, Some(MAX_EXPLAIN_TIMEOUT));
+
+    // 1b. 含标准标量函数 REPLACE(...) 的只读 SELECT 经 preview() 应走只读查询估算，绝不误判为写操作
+    let replace_preview = cap
+        .preview(
+            &ctx,
+            &json!({"sql": "SELECT REPLACE(name, 'a', 'b') FROM orders WHERE id = 1"}),
+        )
+        .await
+        .expect("只读 REPLACE(...) 查询应正常预览");
+    assert!(
+        replace_preview.summary.contains("查询扫描"),
+        "REPLACE(...) 不应被误判为写操作预览：{}",
+        replace_preview.summary
+    );
+    let _ = backend.take_explains();
 
     // 2. DDL 语句不支持只读 EXPLAIN 估算 → preview 返回 None，preview_detailed 标「无法预览」
     let ddl_params = json!({"sql": "ALTER TABLE orders ADD COLUMN note TEXT"});

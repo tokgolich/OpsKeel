@@ -1,6 +1,6 @@
 # T021 验收实跑摘要（opskeel-caps v0.1-alpha 数据库只读能力与最小估算预览）
 
-- 日期：2026-12-21
+- 日期：2026-12-21（含 verifier-2 初审返工修复复跑）
 - 执行者：antigravity（caps-dev）
 - 分支：agent/antigravity/T021
 - 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
@@ -12,11 +12,11 @@
 |---|---|---|
 | `cargo fmt --all --check` | 0 | 无差异 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
-| `cargo test --workspace` | 0 | 全 workspace 41 套件共 251 个测试通过，0 失败，2 忽略（均为 `opskeel-conn/tests/sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
+| `cargo test --workspace` | 0 | 全 workspace 41 套件共 253 个测试通过，0 失败，2 忽略（均为 `opskeel-conn/tests/sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
 | `cargo run -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
 
-其中 `opskeel-caps` 共 18 个测试全部通过（0 失败 / 0 忽略）：
-- 单元测试 14 个（`src/lib.rs` / `src/tests.rs` / `src/risk.rs` / `src/sql_guard.rs`）；
+其中 `opskeel-caps` 共 20 个测试全部通过（0 失败 / 0 忽略）：
+- 单元测试 16 个（`src/lib.rs` / `src/tests.rs` / `src/risk.rs` / `src/sql_guard.rs`）；
 - 本地 SQLite 端到端集成测试 4 个（`tests/sqlite_caps_e2e.rs`，真实打通 `Capability → DbConnectionManager → SQLITE_OPEN_READONLY → 本地 .sqlite`）。
 
 `opskeel-conn` 共 29 通过 / 0 失败 / 2 忽略（含新增 `from_local_sqlite` 单测 1 个，T020 既有 28 个测试全部零回归）。
@@ -60,12 +60,19 @@
    - `execute()` 实施 `SqlRiskAssessor` + 方言词法守卫双重只读门控：拦截所有 DML、DDL、权限/事务/会话控制、行锁 `SELECT ... FOR UPDATE/SHARE`、`SELECT INTO OUTFILE`、可写 CTE、多语句含写、MySQL `/*!...*/`、`EXPLAIN ANALYZE` 及高风险写函数（如 `nextval`），统一返回 `CapError::Unsupported`（含 ``"`v0.1-alpha` 阶段仅开放只读执行，写库将在 `v0.1.x` 开放"``）且绝不触达数据库执行层；
    - 超时边界与本地 SQLite 无限递归 CTE 真中断及 `:memory:` / `file:` URI 安全拦截全部实测通过：
      - `sql_guard::tests::detects_hidden_writes_locks_cte_and_dialect_escapes`
+     - `sql_guard::tests::allows_scalar_replace_and_insert_functions_while_blocking_dml_writes`
+     - `sql_guard::tests::sqlite_bracket_identifiers_preserve_semicolons_and_quotes_in_split`
      - `tests::query_preview_estimates_via_readonly_explain_and_handles_unavailable_or_timeout`
      - `tests::query_alpha_write_gate_blocks_all_writes_and_unsafe_statements`
      - `tests::query_respects_context_deadline_and_timeout_boundaries`
      - `sqlite_caps_e2e::sqlite_e2e_write_explain_preview_and_alpha_hard_gate_leave_db_untouched`
      - `sqlite_caps_e2e::sqlite_e2e_timeout_interrupts_recursive_cte_and_rejects_unsafe_paths`
 
-5. 卫生与约束核查
+5. 初审返工修复闭环（verifier-2 板 #45）
+   - `sql_guard::detect_write_or_lock_inside_query` 放行紧跟 `(` 的标准只读标量函数 `REPLACE(...)`（三引擎通用）与 `INSERT(...)`（MySQL），同时维持 `REPLACE INTO` / `INSERT INTO` / 可写 CTE 100% 拦截；补齐单测、`preview()` 非写断言及真实 SQLite `SELECT REPLACE(...)` 端到端执行验证；
+   - `sql_guard::contains_forbidden_explain_analyze` 在跳过 `FORMAT = <val>` 前检查第 3 个 token，拦截 `EXPLAIN FORMAT=ANALYZE`、`EXPLAIN FORMAT = ANALYSE`、`EXPLAIN FORMAT=(ANALYZE)` 及截断 `EXPLAIN FORMAT=`，并同步在 `db.explain` 与 `sql_guard` 补齐单测；
+   - `sql_guard::split_statements` 与 `tokenize_statement` 共用 `scan_sqlite_bracket_ident_end`，在 SQLite 方言下完整识别 `[...]` 方括号标识符（含内嵌 `;` 与 `'`，未闭合报 `Malformed`）并补齐单测。
+
+6. 卫生与约束核查
    - 0 处 `#[allow]`，0 处 `unsafe` 代码；无任何明文凭据、生产或内网地址；
    - 仅修改 `crates/opskeel-caps/`、经协调者授权的 `crates/opskeel-conn/src/{manager,lib}.rs` 最小只读 SQLite 工厂、`outputs/T021/acceptance-run.txt`、`tasks/T021-caps-db-alpha.md` 进度与留言区，以及随已确认依赖同步的 `Cargo.lock`（仅新增 7 行边引用，零新增外部 crate）；未改 `HANDOFF.md`、`AGENTS.md`，未勾选验收复选框。

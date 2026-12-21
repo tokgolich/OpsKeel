@@ -376,7 +376,18 @@ fn contains_forbidden_explain_analyze(tokens: &[LexToken]) -> bool {
                 }
                 TokenKind::Word(nw) if nw == "FORMAT" => {
                     if matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::Eq)) {
-                        i += 3;
+                        match tokens.get(i + 2).map(|t| &t.kind) {
+                            None => return true,
+                            Some(TokenKind::Word(val)) if val == "ANALYZE" || val == "ANALYSE" => {
+                                return true;
+                            }
+                            Some(TokenKind::LParen) => {
+                                i += 2;
+                            }
+                            _ => {
+                                i += 3;
+                            }
+                        }
                     } else {
                         i += 1;
                     }
@@ -434,6 +445,13 @@ fn detect_write_or_lock_inside_query(
                 | "DROP"
                 | "TRUNCATE"
         ) {
+            // 放行标准只读标量函数 `REPLACE(...)`（三引擎通用）与 `INSERT(...)`（MySQL 字符串函数）：
+            // DML 语法的 `REPLACE` / `INSERT` 均不会紧跟 `(`。
+            if matches!(w.as_str(), "REPLACE" | "INSERT")
+                && matches!(tokens.get(i + 1).map(|t| &t.kind), Some(TokenKind::LParen))
+            {
+                continue;
+            }
             // 排除 `FOR UPDATE` / `FOR NO KEY UPDATE`（在下方按行锁单独识别）
             if w == "UPDATE" && is_preceded_by_for_lock(tokens, i) {
                 return Some("SELECT ... FOR UPDATE 行锁查询");
@@ -534,6 +552,9 @@ fn split_statements(engine: DbEngine, sql: &str) -> Result<Vec<&str>, SqlGuardEr
         match bytes[i] {
             b'\'' | b'"' | b'`' => {
                 i = scan_quoted_end(engine, bytes, i)?;
+            }
+            b'[' if engine == DbEngine::Sqlite => {
+                i = scan_sqlite_bracket_ident_end(bytes, i)?;
             }
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 i += 2;
@@ -690,14 +711,7 @@ fn tokenize_statement(engine: DbEngine, sql: &str) -> Result<Vec<LexToken>, SqlG
         }
         if b == b'[' && engine == DbEngine::Sqlite {
             // SQLite 方括号引号标识符 `[col]`
-            i += 1;
-            while i < len && bytes[i] != b']' {
-                i += 1;
-            }
-            if i >= len {
-                return Err(SqlGuardError::Malformed("未闭合的方括号标识符"));
-            }
-            i += 1;
+            i = scan_sqlite_bracket_ident_end(bytes, i)?;
             tokens.push(LexToken {
                 kind: TokenKind::Other,
                 depth,
@@ -715,6 +729,17 @@ fn tokenize_statement(engine: DbEngine, sql: &str) -> Result<Vec<LexToken>, SqlG
     }
 
     Ok(tokens)
+}
+
+fn scan_sqlite_bracket_ident_end(bytes: &[u8], start: usize) -> Result<usize, SqlGuardError> {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b']' {
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+    Err(SqlGuardError::Malformed("未闭合的方括号标识符"))
 }
 
 fn is_mysql_executable_comment(engine: DbEngine, bytes: &[u8], i: usize) -> bool {
@@ -977,13 +1002,16 @@ mod tests {
             classify_sql(DbEngine::Mysql, "SELECT /*!80000 1 */ FROM users"),
             Err(SqlGuardError::MysqlExecutableComment)
         );
-        // EXPLAIN ANALYZE / ANALYSE 一律拦截（含无括号修饰词如 EXPLAIN VERBOSE ANALYZE）
+        // EXPLAIN ANALYZE / ANALYSE 一律拦截（含无括号修饰词与 FORMAT=ANALYZE）
         for bad_explain in [
             "EXPLAIN ANALYZE SELECT 1",
             "EXPLAIN (ANALYZE true) DELETE FROM users",
             "EXPLAIN VERBOSE ANALYZE DELETE FROM users",
             "EXPLAIN (COSTS true) ANALYZE DELETE FROM users",
             "EXPLAIN FORMAT=JSON ANALYZE DELETE FROM users",
+            "EXPLAIN FORMAT=ANALYZE DELETE FROM users",
+            "EXPLAIN FORMAT = ANALYSE SELECT 1",
+            "EXPLAIN FORMAT=(ANALYZE) DELETE FROM users",
             "EXPLAIN ANALYSE UPDATE users SET a = 1",
             "ANALYZE DELETE FROM users",
             "(ANALYZE) DELETE FROM users",
@@ -995,5 +1023,88 @@ mod tests {
             );
             assert!(validate_explain_sql(DbEngine::Postgres, bad_explain).is_err());
         }
+    }
+
+    #[test]
+    fn allows_scalar_replace_and_insert_functions_while_blocking_dml_writes() {
+        // 标准只读标量函数 REPLACE(...) 与 MySQL INSERT(...) 必须放行
+        for readonly_fn in [
+            (
+                DbEngine::Sqlite,
+                "SELECT REPLACE(name, 'a', 'b') FROM users",
+            ),
+            (
+                DbEngine::Postgres,
+                "SELECT pg_catalog.replace(name, 'a', 'b') FROM users",
+            ),
+            (DbEngine::Mysql, "SELECT INSERT('abcdef', 2, 3, 'X')"),
+            (
+                DbEngine::Sqlite,
+                "WITH t AS (SELECT REPLACE(name, 'x', 'y') AS n FROM users) SELECT * FROM t",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_sql(readonly_fn.0, readonly_fn.1),
+                    Ok(SqlStatementKind::ReadOnlyLimitCapable { .. })
+                ),
+                "{} 应判为只读查询",
+                readonly_fn.1
+            );
+        }
+
+        // 真正 DML（REPLACE INTO / INSERT INTO / 可写 CTE）仍必须 100% 判为 DmlWrite
+        for dml in [
+            (
+                DbEngine::Sqlite,
+                "REPLACE INTO users (id, name) VALUES (1, 'a')",
+            ),
+            (
+                DbEngine::Postgres,
+                "WITH ins AS (INSERT INTO users (id) VALUES (1) RETURNING *) SELECT * FROM ins",
+            ),
+            (
+                DbEngine::Sqlite,
+                "WITH rep AS (REPLACE INTO users (id) VALUES (1)) SELECT * FROM rep",
+            ),
+            (
+                DbEngine::Postgres,
+                "WITH upd AS (UPDATE users SET name = REPLACE(name, 'a', 'b') RETURNING *) SELECT * FROM upd",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_sql(dml.0, dml.1),
+                    Ok(SqlStatementKind::DmlWrite { .. })
+                ),
+                "{} 应判为 DmlWrite",
+                dml.1
+            );
+        }
+    }
+
+    #[test]
+    fn sqlite_bracket_identifiers_preserve_semicolons_and_quotes_in_split() {
+        for valid in [
+            "SELECT [a;b] FROM t",
+            "SELECT [a'b] FROM t",
+            "SELECT [a;b], [c'd] FROM [my;table] WHERE id = 1",
+        ] {
+            assert!(
+                matches!(
+                    classify_sql(DbEngine::Sqlite, valid),
+                    Ok(SqlStatementKind::ReadOnlyLimitCapable {
+                        has_top_level_limit_clause: false,
+                        ..
+                    })
+                ),
+                "SQLite 方括号标识符 {valid} 应被识别为合法单条只读查询"
+            );
+        }
+
+        assert_eq!(
+            classify_sql(DbEngine::Sqlite, "SELECT [unclosed FROM t"),
+            Err(SqlGuardError::Malformed("未闭合的方括号标识符"))
+        );
     }
 }
