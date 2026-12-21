@@ -2989,8 +2989,20 @@ dependencies = [
 name = "opskeel-agent"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "opskeel-core",
  "opskeel-dispatch",
+ "reqwest",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
