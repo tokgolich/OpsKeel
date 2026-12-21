@@ -2,9 +2,9 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-22（antigravity，受 Lead 授权完成 `/swarm` 全部 12 项实施收口：`v0.1-alpha` 网关最小切口、审计外部锚点与桌面更新/Release 发布方案全部合入 `main` 并置 `done`）
+- **最后更新**：2026-12-22（antigravity，受 Lead 指令拆分 `v0.1-beta` + `v0.1.x` 完整开源版全套实施卡 `T026`～`T035` 并登记决策 #23，按五波次 `/swarm` 并行推进，全部完成后统一推送云端四平台打包并更新 `README.md`）
 - **当前 Lead**：用户
-- **当前阶段**：**`v0.1-alpha`（网关最小切口）+ 桌面更新与 GitHub Release 发布方案 + 审计链头外部锚点全部收官！** `T001`～`T025` 全部 25 张任务卡均已 `done` 且合入 `main`（终局全仓 10 项融合回归与无私钥 `target/debug/opskeel-app` 构建全绿，零告警零失败）。下一步可：① 维护者本机执行 `tauri signer generate` 替换开发占位公钥并配置 GitHub Secrets 后试跑首次草稿 Release；② 推送本地 `main` 至远端触发四平台 CI；③ 按[产品规划](docs/product-roadmap.md)启动 `v0.1-beta`（先做 Linux WebKitGTK 性能基线，再推进真交互终端 PTY + 录像、跨连接多标签分屏、SSH 跳板/MFA 与 SQL 事务会话）。
+- **当前阶段**：`v0.1-alpha`（`T001`～`T025`）已全部合入本地 `main`（暂不推送打包）。现已建立 `v0.1-beta` 与 `v0.1.x` 完整开源版全部 10 张零冲突任务卡（`T026`～`T035`），按 5 个波次推进：Wave A 五路并行（`T026` 老工具导入、`T027` 审计会话录像、`T028` 连接层全量补齐、`T029` 内置 Agent、`T030` CLI）→ Wave B（`T031` 全量能力）→ Wave C（`T032` 双通道会话枢纽）→ Wave D（`T033` MCP 全量适配 + `T034` 桌面 9 入口全量联调）→ Wave E（`T035` 开源合规、推送 GitHub 四平台打包验收与最终更新 `README.md`）。
 
 - **前端下一步**：`v0.1-alpha` 首批 9 入口外壳（T024）与 5 入口真实联调（T025：连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权）均已落地；下一步进入 `v0.1-beta`（跨连接多标签与分屏、交互终端 `xterm.js`、结果集高频手感与老工具导入）。
 - **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
@@ -33,13 +33,14 @@
 20. **产品路线 v2、安全体验与会话边界**（用户 2026-12-16 终审确认，见 [ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md)、[ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md) 与[产品规划](docs/product-roadmap.md)）：① 提权包装器（`sudo`/`doas`/`pkexec`/`run0`/`su -c`）按真实子命令与目标分级、清单外严格 `+1` 兜底（如生产 `sudo systemctl restart` 改 L3 手输连接名，`poweroff`/`stop sshd`/`kill -9 1`/`iptables -F`/`sudo -E` 非只读/解释器与远程脚本/递归删除/未知命令/交互提权锁死 L4）；② 生产写前默认带 5 秒超时的只读 `EXPLAIN` 估算预览，开发/测试支持事务试跑（`DbSession` 内仅用 `SAVEPOINT`），并支持带并发值校验与重审约束的回滚 SQL 草稿；③ 引入双通道会话模型（`DbSession`/`PtySession`/`TunnelSession`/`StreamSession`），AI/MCP/CLI 禁入 PTY 写权限且 AI 建议禁一键回车执行，PTY 录像默认仅录 stdout、`0600` 权限、故障即冻结终止且只追加 `session_started`/`session_closed` 审计，`TunnelSession` 仅限人工且本地默认绑 `127.0.0.1`；④ 砍独立工具箱页改右键微工具、砍桌面定时巡检交 CLI、前置 K8s 三层权限与 MCP Client 至 `v0.3` 候选、补测试三板斧（沙箱快照仅限显式 `dev`/`test`）与对象存储；⑤ 明确 OpsKeel 为「第二道防线」，社区版覆盖跳板/MFA/经堡垒机标准 SSH 网关登录，Enterprise 聚焦厂商 API 级集成。
 21. **桌面端检查更新与 GitHub Release 自动发布**（用户 2026-12-21 确认，见[需求规格](docs/specs/20261221-desktop-updater/spec.md)与[技术设计](docs/specs/20261221-desktop-updater/design.md)，指纹 `cc15226b7da47882`）：① 批准引入 `tauri-plugin-updater` `2.14.1`、`tauri-plugin-process` `2.4.0`（`Apache-2.0 OR MIT`）与 SHA 锁定的 `tauri-apps/tauri-action@action-v1.0.1`（`MIT`）；② 客户端默认启动静默检查（失败不弹窗）+ 发现新版本后提示 + 仅人工点击确认后下载、Minisign 验签、安装并重启（禁静默替换）；③ 通过 `tauri.release.conf.json` 与只读 `desktop.yml` 配置分离，独立 `release.yml` 默认创建草稿 Release 供人工核验后公开，正式合并前由维护者本机生成 Minisign 密钥（公钥入仓、私钥存 GitHub Secrets）。
 22. **`v0.1-alpha` 补增轻量依赖与前端排期**（用户 2026-12-21 确认）：① 批准引入 `toml` `1.2.3+spec-1.1.0`（`MIT OR Apache-2.0`，供 `T018` `opskeel-policy` 解析 `policy.toml`）与 `regex` `1.13.2`（`MIT OR Apache-2.0`，供 `T019` `opskeel-redact` 值内容正则脱敏）；② Wave 1 优先推进 `T014`（更新器）及 Rust 核心并行线，待 `T014` 合入释出 `app/` 入口后立即补建桌面 9 入口外壳与联调两张实施卡。
+23. **`v0.1-beta` 与 `v0.1.x` 完整开源版连续推进与打包顺序**（用户 2026-12-22 确认）：① 暂不提前推送打包，连续建卡（`T026`～`T035`）并按最大并行度完成全部 `v0.1-beta` 与 `v0.1.x` 实施与审查；② 依赖全部采用 T002 已选型兼容协议库（`redis 1.8.5` BSD-3-Clause、`russh 0.66.2` Apache-2.0、`russh-sftp 4.0.0` Apache-2.0、`@xterm/xterm 6.0.0` & `@xterm/addon-fit 0.11.0` MIT，其余复用 `Cargo.lock` 既有 `reqwest`/`flate2`/`base64`/`clap`），且 `T034` 仅允许 `opskeel-app` 作为桌面宿主托管同级入口 `opskeel-agent`/`opskeel-mcp`（严守禁止直接依赖 `caps`/`conn`/`vault` 红线）；③ 全部任务完成后一次性推送 GitHub 验证云端四平台安装包全部构建成功，最后更新 `README.md`。
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
 - `.github/workflows/`：`desktop.yml`（只读 PR 检查 + `main`/手动四平台未签名打包 CI）、`release.yml`（Tag/手动触发四平台签包草稿 Release 与 `latest.json`）
 - `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线含 V6 说明）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`desktop-ci.md`（桌面端持续集成说明）、`desktop-release.md`（桌面端签包发布与回滚 Runbook）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002）、`20261221-risk-adr001-regression.md`（212 条风险回归对比报告）、`specs/20261221-desktop-updater/`（桌面端更新与 Release 发布规格与技术设计）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T025 任务卡（全部 25 张均已 `done`）
+- `tasks/`：T001～T035 任务卡（`T001`～`T025` 全部 `done`，`T026`～`T035` 共 10 张待实施）
 - `handoff/`：分 Agent 交接日志
 - `samples/`：`samples/risk/golden.json`（212 条风险分级回归用例集）
 - `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`～`outputs/T006/`（各任务验收记录）、`outputs/T008/`（首批交互原型与 30 组浅深色图集）、`outputs/T011/`（V6 完整概念定稿原型与 48 组双主题参考图）
@@ -73,6 +74,16 @@
 | T023-mcp-server-readonly | done | antigravity（verifier-1 复审加固） | `crates/opskeel-mcp/`、`outputs/T023/` |
 | T024-frontend-shell-impl | done | antigravity（verifier-2 核验） | `app/src/{App.tsx,styles.css,shell/,bridge/,features/}`、`outputs/T024/` |
 | T025-desktop-alpha-wiring | done | antigravity（verifier-2 复审加固） | `app/src-tauri/{Cargo.toml,src/}`、`app/src/{App.tsx,styles.css,bridge/,features/,shell/}`、`outputs/T025/` |
+| T026-vault-legacy-importers | todo（Wave A 已解锁） | — | `crates/opskeel-vault/src/{importers.rs,lib.rs}`、`crates/opskeel-vault/tests/importers.rs`、`outputs/T026/` |
+| T027-audit-session-recorder | todo（Wave A 已解锁） | — | `crates/opskeel-audit/migrations/20261222000001_session_recordings.sql`、`crates/opskeel-audit/src/{session.rs,recorder.rs,lib.rs}`、`tests/session_recording.rs`、`outputs/T027/` |
+| T028-conn-beta-full | todo（Wave A 已解锁） | — | `crates/opskeel-conn/`、`outputs/T028/` |
+| T029-builtin-agent-runtime | todo（Wave A 已解锁） | — | `crates/opskeel-agent/`、`outputs/T029/` |
+| T030-cli-full | todo（Wave A 已解锁） | — | `cli/`、`outputs/T030/` |
+| T031-caps-mvp-full | todo（Wave B，依赖 T028） | — | `crates/opskeel-caps/`、`outputs/T031/` |
+| T032-dispatch-sessions-full | todo（Wave C，依赖 T026/T027/T028/T031） | — | `crates/opskeel-dispatch/`、`outputs/T032/` |
+| T033-mcp-mvp-full | todo（Wave D，依赖 T032） | — | `crates/opskeel-mcp/`、`outputs/T033/` |
+| T034-desktop-mvp-full | todo（Wave D，依赖 T029/T032/T033） | — | `app/`、`crates/xtask/src/main.rs`、`outputs/T034/` |
+| T035-oss-release-pack-readme | todo（Wave E，依赖 T030/T033/T034） | — | `README.md`、`outputs/T035/` |
 
 > 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 
