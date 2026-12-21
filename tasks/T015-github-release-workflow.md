@@ -40,6 +40,11 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T015` 完成 GitHub Release 发布工作流与运维手册实现及本地实测（未勾选验收复选框，待独立审查）：
+  - 发布工作流 `.github/workflows/release.yml`：支持 `push.tags: ["v*.*.*"]` 与 `workflow_dispatch`（可选 `release_tag` 并校验禁止覆盖已公开 Release）；顶层与 `preflight` 均限定 `permissions: { contents: read }`，仅 `release` job 在 `needs: [preflight]` 后声明 `contents: write`；`preflight` 实现三处版本号一致性校验（根 `Cargo.toml` / `app/package.json` / `app/src-tauri/tauri.conf.json`）、`TAURI_SIGNING_PRIVATE_KEY` 非空且不回显校验、`plugins.updater.pubkey` 非 `DEV-PLACEHOLDER`/非全零公钥与 `endpoints` 全 HTTPS 校验、已公开 Release 防覆盖校验及全套工作区质量门禁（`npm --prefix app ci`、`typecheck`、`test:updater`、`build`、`cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps`）；`release` 四平台矩阵沿用 `desktop.yml`（`ubuntu-24.04` + `NO_STRIP: 'true'`、`windows-2022`、`macos-15`、`macos-15-intel`），全部第三方 Action 固定 40 位 commit SHA（复用 `desktop.yml` 的 checkout/setup-node SHA 与 `tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1`），传入 `projectPath: app`、`releaseDraft: true`、`uploadUpdaterJson: true`、`updaterJsonPreferNsis: true`、`uploadUpdaterSignatures: true`、`retryAttempts: 3`、`args: "--config src-tauri/tauri.release.conf.json -- --locked"`，并保持 `.github/workflows/desktop.yml` 零改动。
+  - 发布运维手册 `docs/desktop-release.md`：完整覆盖一次性 `tauri signer generate` 密钥生成与离线备份、GitHub Secrets 配置、替换开发占位公钥步骤、发版前版本号与锁文件同步核对清单、草稿 Release 四平台产物与 `latest.json` 人工核验清单、正式发布与缺陷回滚流程、以及 macOS 未公证/Windows 未代码签名与 Linux `.deb` 降级说明；15 条相对链接全部实测有效且零真实密钥/令牌/内网地址。
+  - AC-6～AC-7 验证结果：AC-6 本地全通过（本机未安装 `actionlint`，以严格无重复键 `PyYAML` + 静态安全审计 + 提取原文门禁脚本 17 项正/反用例实测替代，验证版本错配、空/空白 Secret、仓库真实 `DEV-PLACEHOLDER` 与伪造全零公钥、非 HTTPS 端点及已公开 Release 覆盖全部非零阻断且 Secret/Token 零泄露；全套前后端与 202 项 Rust 测试及 `xtask check-deps` 全绿）；AC-7 静态契约、权限隔离、四平台矩阵与 40 位 SHA 锁定已核验通过，首次真实 GitHub 云端草稿 Release 演练待维护者配置私钥 Secret 并替换占位公钥后按 `docs/desktop-release.md` 执行；完整记录见 `outputs/T015/acceptance-run.txt`。
+  - 建议 Lead 合入收口时同步更新 `AGENTS.md`（如有新增命令/入口）与 `HANDOFF.md`（DoD 第 3 项）。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
