@@ -2814,8 +2814,15 @@ dependencies = [
 name = "opskeel-caps"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "opskeel-conn",
  "opskeel-core",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

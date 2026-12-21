@@ -24,7 +24,7 @@ mod schema;
 mod types;
 
 pub use error::{ConnError, REDACTED, sanitize_message};
-pub use manager::DbConnectionManager;
+pub use manager::{DbConnectionManager, LocalSqliteEntry};
 pub use types::{
     ColumnSchema, DatabaseSchema, DbEngine, DbPoolConfig, ExplainFormat, ExplainPlan, IndexSchema,
     MAX_EXPLAIN_TIMEOUT, QueryColumn, QueryResult, SchemaFilter, SchemaSnapshot, TableKind,

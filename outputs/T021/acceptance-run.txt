@@ -1,0 +1,78 @@
+# T021 验收实跑摘要（opskeel-caps v0.1-alpha 数据库只读能力与最小估算预览）
+
+- 日期：2026-12-21（含 verifier-2 初审返工修复复跑）
+- 执行者：antigravity（caps-dev）
+- 分支：agent/antigravity/T021
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+- 测试环境：可控内存 `MockDbBackend` 单元测试 + 本地临时目录真实 SQLite 端到端集成测试（经 `DbConnectionManager::from_local_sqlite` 与 `SQLITE_OPEN_READONLY` 只读连接池打开 `std::env::temp_dir` 下随机目录中的 `.sqlite` 夹具，Drop 自动清理）；未连接任何外部数据库、生产环境或内网地址。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo fmt --all --check` | 0 | 无差异 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
+| `cargo test --workspace` | 0 | 全 workspace 41 套件共 253 个测试通过，0 失败，2 忽略（均为 `opskeel-conn/tests/sandbox_mysql_pg.rs` 的 `#[ignore]` 本地容器用例） |
+| `cargo run -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
+
+其中 `opskeel-caps` 共 20 个测试全部通过（0 失败 / 0 忽略）：
+- 单元测试 16 个（`src/lib.rs` / `src/tests.rs` / `src/risk.rs` / `src/sql_guard.rs`）；
+- 本地 SQLite 端到端集成测试 4 个（`tests/sqlite_caps_e2e.rs`，真实打通 `Capability → DbConnectionManager → SQLITE_OPEN_READONLY → 本地 .sqlite`）。
+
+`opskeel-conn` 共 29 通过 / 0 失败 / 2 忽略（含新增 `from_local_sqlite` 单测 1 个，T020 既有 28 个测试全部零回归）。
+
+## 验收项与测试对照
+
+1. 依赖方向红线与依赖倒置架构（契约 §2、`xtask check-deps`）
+   - `opskeel-caps` 仅直接依赖内部 crate `opskeel-core` 与 `opskeel-conn`，绝不依赖 `opskeel-vault`、`opskeel-risk` 或 `opskeel-audit`；
+   - 定义依赖倒置 trait `SqlRiskAssessor`（按 `DbEngine` + SQL 返回 `RiskAssessment`，支持闭包实现），供下游 `opskeel-dispatch` 注入 `opskeel-risk` 实现；
+   - 定义 `DbBackend` trait 并为 `opskeel_conn::DbConnectionManager` 提供标准实现，同时再导出 `opskeel-conn` 非凭据公开类型（含 `DbConnectionManager` / `DbEngine` / `DbPoolConfig` / `ConnError` / `LocalSqliteEntry` 等）方便仅依赖 `opskeel-caps` + `opskeel-vault` 的下游 `opskeel-dispatch` 无缝组装；
+   - 经协调者授权（板 #43），在 `crates/opskeel-conn/src/manager.rs`（及 `lib.rs` 导出）最小追加不含凭据、不暴露 `Vault` 的 `DbConnectionManager::from_local_sqlite` + `LocalSqliteEntry`（完全沿用既有 `SQLITE_OPEN_READONLY` 与路径校验，未改动 T020 既有逻辑），并在 `crates/opskeel-caps/Cargo.toml` 的 `[dev-dependencies]` 复用 workspace 已锁定的 `sqlx 0.9.1`（`sqlite` + `runtime-tokio`）构建临时 `.sqlite` 夹具；`Cargo.lock` 零新增外部 crate：
+     - `tests::smoke_crate_identity`
+     - `risk::tests::closure_implements_sql_risk_assessor`
+     - `risk::tests::non_readonly_assessment_catches_failed_partial_and_write_codes`
+     - `opskeel-conn::manager::tests::from_local_sqlite_lists_summaries_clamps_timeout_and_rejects_missing_ref`
+     - `xtask::tests::workspace_follows_contract_dependency_direction`
+
+2. 四项 `v0.1-alpha` 数据库能力、JSON Schema 与便捷注册辅助（契约 §3、§14）
+   - 全部参数结构体（`ListConnectionsParams`、`DbSchemaParams`、`DbExplainParams`、`DbQueryParams`）均派生 `schemars::JsonSchema` 并启用 `#[serde(deny_unknown_fields)]`（生成 `additionalProperties: false`）；
+   - 提供 `db_alpha_capabilities`、`db_alpha_capabilities_with_backend` 与 `register_db_alpha_capabilities` 便捷构建/注册辅助；
+   - `db.list_connections`（`Effect::Read`、`ResultKind::Json`）：返回安全连接摘要不含凭据，支持 `include_non_db` / `environment`（`prod` 命中 `Prod` + `Unknown`）/ `kind` 过滤；
+   - `db.schema`（`Effect::Read`、`ResultKind::Json`）：返回库/Schema、表/视图、列定义、单/复合主键与索引结构；
+   - `db.explain`（`Effect::Read`、`ResultKind::Text`）：强制 ≤ 5 秒超时的只读 `EXPLAIN` 计划与估算行数，拦截 `EXPLAIN ANALYZE/ANALYSE`（含无括号修饰词如 `EXPLAIN VERBOSE ANALYZE`）、多语句与 MySQL `/*!...*/`；
+   - `db.query`（`Effect::Read` 基础声明、`ResultKind::Table`、`supports_preview: true`）：按真实连接引擎方言评估，非法参数/缺失目标/未知方言/词法破损一律按安全侧 ≥ L3（含 `ParseFailed`）：
+     - `tests::alpha_specs_and_json_schemas_are_complete_and_strict`
+     - `tests::list_connections_filters_safely_and_never_exposes_credentials`
+     - `tests::schema_capability_validates_target_filters_and_errors`
+     - `tests::explain_capability_clamps_timeout_and_blocks_analyze`
+     - `tests::query_assess_uses_real_connection_dialect_and_fail_safe_floor`
+     - `sqlite_caps_e2e::sqlite_e2e_all_four_alpha_capabilities_and_register_helper`
+
+3. 自动主体 `LIMIT 500` 注入与截断标记（契约 §6.4、用例 #3）
+   - 非 `Principal::Human` 主体（`BuiltinAgent`、`AcpAgent`、`McpClient`、`Cli { tty: true/false }`）发起无顶层 `LIMIT`/`FETCH`/`OFFSET` 的只读查询时，自动换行附加 `LIMIT <cap + 1>` 并以 `max_rows = cap`（默认 500，可配置）流式早停；
+   - 超限时准确返回 `cap` 行且 `OutputBody::Table::truncated == true`，恰好等于 `cap` 行时不误报 `truncated == false`；尾部行注释（含干扰词 `limit 10`）与子查询 `LIMIT` 均正确处理；`Principal::Human` 不改写 SQL：
+     - `sql_guard::tests::auto_limit_rewrites_unbounded_select_and_preserves_existing_limit`
+     - `tests::query_auto_limit_applies_to_all_automated_principals_but_not_human`
+     - `sqlite_caps_e2e::sqlite_e2e_auto_limit_500_injection_truncation_and_exact_boundary`
+
+4. 写语句只读 `EXPLAIN` 估算预览与 `v0.1-alpha` 写执行硬门控（ADR-001 §2.3、场景 C4）
+   - `preview()` 对 DML 写语句执行带 ≤ 5 秒超时的只读 `EXPLAIN` 估算影响行数（绝不开启写事务回滚）；超时、DDL（如 `ALTER`/`DROP`）、空计划（如 SQLite 无 `WHERE` `DELETE` truncate 优化）或 `EXPLAIN` 报错时，`preview()` 返回 `None`（遵守 `opskeel-core` 契约），`preview_detailed()` 返回带「无法预览」标记与 `timed_out` 标志的 `QueryPreviewOutcome::Unavailable`；
+   - `execute()` 实施 `SqlRiskAssessor` + 方言词法守卫双重只读门控：拦截所有 DML、DDL、权限/事务/会话控制、行锁 `SELECT ... FOR UPDATE/SHARE`、`SELECT INTO OUTFILE`、可写 CTE、多语句含写、MySQL `/*!...*/`、`EXPLAIN ANALYZE` 及高风险写函数（如 `nextval`），统一返回 `CapError::Unsupported`（含 ``"`v0.1-alpha` 阶段仅开放只读执行，写库将在 `v0.1.x` 开放"``）且绝不触达数据库执行层；
+   - 超时边界与本地 SQLite 无限递归 CTE 真中断及 `:memory:` / `file:` URI 安全拦截全部实测通过：
+     - `sql_guard::tests::detects_hidden_writes_locks_cte_and_dialect_escapes`
+     - `sql_guard::tests::allows_scalar_replace_and_insert_functions_while_blocking_dml_writes`
+     - `sql_guard::tests::sqlite_bracket_identifiers_preserve_semicolons_and_quotes_in_split`
+     - `tests::query_preview_estimates_via_readonly_explain_and_handles_unavailable_or_timeout`
+     - `tests::query_alpha_write_gate_blocks_all_writes_and_unsafe_statements`
+     - `tests::query_respects_context_deadline_and_timeout_boundaries`
+     - `sqlite_caps_e2e::sqlite_e2e_write_explain_preview_and_alpha_hard_gate_leave_db_untouched`
+     - `sqlite_caps_e2e::sqlite_e2e_timeout_interrupts_recursive_cte_and_rejects_unsafe_paths`
+
+5. 初审返工修复闭环（verifier-2 板 #45）
+   - `sql_guard::detect_write_or_lock_inside_query` 放行紧跟 `(` 的标准只读标量函数 `REPLACE(...)`（三引擎通用）与 `INSERT(...)`（MySQL），同时维持 `REPLACE INTO` / `INSERT INTO` / 可写 CTE 100% 拦截；补齐单测、`preview()` 非写断言及真实 SQLite `SELECT REPLACE(...)` 端到端执行验证；
+   - `sql_guard::contains_forbidden_explain_analyze` 在跳过 `FORMAT = <val>` 前检查第 3 个 token，拦截 `EXPLAIN FORMAT=ANALYZE`、`EXPLAIN FORMAT = ANALYSE`、`EXPLAIN FORMAT=(ANALYZE)` 及截断 `EXPLAIN FORMAT=`，并同步在 `db.explain` 与 `sql_guard` 补齐单测；
+   - `sql_guard::split_statements` 与 `tokenize_statement` 共用 `scan_sqlite_bracket_ident_end`，在 SQLite 方言下完整识别 `[...]` 方括号标识符（含内嵌 `;` 与 `'`，未闭合报 `Malformed`）并补齐单测。
+
+6. 卫生与约束核查
+   - 0 处 `#[allow]`，0 处 `unsafe` 代码；无任何明文凭据、生产或内网地址；
+   - 仅修改 `crates/opskeel-caps/`、经协调者授权的 `crates/opskeel-conn/src/{manager,lib}.rs` 最小只读 SQLite 工厂、`outputs/T021/acceptance-run.txt`、`tasks/T021-caps-db-alpha.md` 进度与留言区，以及随已确认依赖同步的 `Cargo.lock`（仅新增 7 行边引用，零新增外部 crate）；未改 `HANDOFF.md`、`AGENTS.md`，未勾选验收复选框。
