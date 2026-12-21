@@ -123,7 +123,7 @@ pub enum RiskCode {
     DiskDestroy,
     /// 下载并执行远程脚本（`curl ... | sh`）。
     RemoteScriptExec,
-    /// 提权执行（sudo），等级 +1。
+    /// 提权执行（`sudo` / `doas` / `pkexec` / `run0` / `su -c` 等，按 ADR-001 §2.1 真实子命令与目标分级，清单外默认原等级 +1）。
     PrivilegeEscalation,
     // ---- Redis ----
     /// 遍历全部键（`KEYS *`）。

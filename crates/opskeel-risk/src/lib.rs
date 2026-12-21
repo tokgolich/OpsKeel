@@ -2,7 +2,7 @@
 //!
 //! 公开 API：
 //! - [`assess_sql`]：按方言（MySQL / PostgreSQL / SQLite）解析 SQL，多语句取最高；
-//! - [`assess_shell`]：用 tree-sitter-bash 解析命令序列，逐命令取最高，`sudo` 升一级；
+//! - [`assess_shell`]：用 tree-sitter-bash 解析命令序列，逐命令取最高，提权包装器按 ADR-001 §2.1 分级（清单外严格 +1 兜底）；
 //! - [`assess_redis`]：按命令名与参数分级；
 //! - [`apply_row_threshold`]：调用方给出预估影响行数后按阈值升级（契约 6.1 第 5 条）。
 //!

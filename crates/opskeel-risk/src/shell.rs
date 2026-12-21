@@ -12,7 +12,9 @@ use tree_sitter::{Node, Parser};
 
 use crate::MAX_INPUT_BYTES;
 use crate::acc::Acc;
-use crate::paths::{PathClass, classify, is_sensitive_read};
+use crate::paths::{
+    PathClass, ReadSensitivity, classify, escapes_parent, has_glob, read_sensitivity,
+};
 use crate::shell_cmds;
 
 /// 嵌套分析（`bash -c`、`eval`、here-doc、`ssh host cmd` 等）的最大深度。
@@ -301,12 +303,32 @@ impl Walker<'_, '_> {
             redirect_write(&target, self.acc);
         } else if op == "<" {
             match target.as_static() {
-                Some(p) if is_sensitive_read(p) => self.acc.add(
-                    RiskLevel::L1,
+                Some(p) => match read_sensitivity(p) {
+                    ReadSensitivity::Credential => self.acc.add_with_priv(
+                        RiskLevel::L1,
+                        RiskLevel::L3,
+                        RiskCode::SensitiveRead,
+                        format!("从凭据或私钥文件读取：{}", short(p)),
+                    ),
+                    ReadSensitivity::Sensitive => self.acc.add(
+                        RiskLevel::L1,
+                        RiskCode::SensitiveRead,
+                        format!("从敏感路径读取：{}", short(p)),
+                    ),
+                    ReadSensitivity::Normal if has_glob(p) || escapes_parent(p) => {
+                        self.acc.add_priv_only(
+                            RiskLevel::L2,
+                            RiskCode::SensitiveRead,
+                            format!("输入重定向路径含通配符或上级跳转：{}", short(p)),
+                        );
+                    }
+                    ReadSensitivity::Normal => {}
+                },
+                None => self.acc.add_priv_only(
+                    RiskLevel::L2,
                     RiskCode::SensitiveRead,
-                    format!("从敏感路径读取：{}", short(p)),
+                    "输入重定向路径无法静态确定",
                 ),
-                _ => {}
             }
         }
     }
