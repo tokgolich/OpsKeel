@@ -1,8 +1,8 @@
 ---
 id: T017
 title: "opskeel-vault 系统钥匙串凭据隔离与连接元数据管理"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-vault/
   - outputs/T017/
@@ -32,11 +32,11 @@ reviewer:
 **依赖约束**：仅使用已在契约 §15 / T002 确认的依赖（`opskeel-core`、`keyring`、`sqlx`、`serde`、`serde_json`、`thiserror`、`time`、`uuid`、`tokio`）；`Cargo.lock` 由 Lead 合并时同步；严禁依赖除 `opskeel-core` 以外的内部 crate（受 `xtask check-deps` 守护）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 凭据读写、删除与隔离单测通过；随机合成密码全文检索 `Debug`/`Display`/错误链/SQLite 库文件均无明文（覆盖契约用例 #11 的 vault 侧要求）
-- [ ] 环境标签修改权限单测覆盖全部 5 种 `Principal`，非 `Human` 主体全部硬拒绝；批量标注/降级输出完整影响清单
-- [ ] `~/.ssh/config` 导入单测覆盖多 Host、通配符忽略、注释、跳板字段与不读取私钥正文
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T017/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 凭据读写、删除与隔离单测通过；随机合成密码全文检索 `Debug`/`Display`/错误链/SQLite 库文件均无明文（覆盖契约用例 #11 的 vault 侧要求）
+- [x] 环境标签修改权限单测覆盖全部 5 种 `Principal`，非 `Human` 主体全部硬拒绝；批量标注/降级输出完整影响清单
+- [x] `~/.ssh/config` 导入单测覆盖多 Host、通配符忽略、注释、跳板字段与不读取私钥正文
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T017/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -46,3 +46,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-1（独立隔离工作区核验，消息板 #13）｜已独立检出 `6230b0ef` 核验 `write_scope`、已确认依赖边界、凭据防泄露（含 3 个 `compile_fail` doctest 与磁盘 SQLite 字节断言）、5 类主体环境权限矩阵及 `~/.ssh/config` 只读解析；实跑 `fmt` / `clippy -D warnings` / `cargo test --workspace`（124/124，其中 `opskeel-vault` 23/23）/ `xtask check-deps` 全绿。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
