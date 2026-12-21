@@ -1138,3 +1138,368 @@ fn edge_cases_ipv6_url_termius_array_invalid_port_no_echo_and_file_errors() {
         Err(VaultError::InvalidInput(_))
     ));
 }
+
+#[tokio::test]
+async fn dbeaver_jdbc_subprotocol_sqlite_semicolon_and_non_slash_url_never_leak_secrets() {
+    let dir = TempDir::new("dbeaver-url-sec");
+    let db_path = dir.join("vault.db");
+    let vault = Vault::open_with_secrets(&db_path, InMemorySecretStore::new())
+        .await
+        .unwrap();
+
+    let s_rep = generate_high_entropy_secret("rep");
+    let s_lb = generate_high_entropy_secret("lb");
+    let s_sqlite_semi = generate_high_entropy_secret("sqlite_semi");
+    let s_sqlite_hex = generate_high_entropy_secret("sqlite_hex");
+    let s_malformed = generate_high_entropy_secret("malformed_url");
+    let s_auth_semi = generate_high_entropy_secret("auth_semi");
+
+    let payload = format!(
+        r#"{{
+  "connections": {{
+    "01-repl": {{
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "mysql-repl",
+      "configuration": {{
+        "url": "jdbc:mysql:replication://rep_user:{s_rep}@db1.internal:3306,db2.internal:3306/app"
+      }}
+    }},
+    "02-lb": {{
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "mysql-lb",
+      "configuration": {{
+        "url": "jdbc:mysql:loadbalance://lb_user:{s_lb}@db3.internal:3307/orders?useSSL=true"
+      }}
+    }},
+    "03-sqlite-semi": {{
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "sqlite-semi",
+      "configuration": {{
+        "url": "jdbc:sqlite:/tmp/app.db;password={s_sqlite_semi}"
+      }}
+    }},
+    "04-sqlite-hexkey": {{
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "sqlite-hexkey",
+      "configuration": {{
+        "url": "jdbc:sqlite:file:/tmp/enc.db;cipher=sqlcipher;hexkey={s_sqlite_hex}?mode=ro"
+      }}
+    }},
+    "05-bad-noslash-with-host": {{
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "mysql-bad-url-fallback",
+      "configuration": {{
+        "host": "10.20.0.9",
+        "port": 3306,
+        "url": "jdbc:mysql:weird_no_slashes/user:{s_malformed}@db9.internal:3306/app"
+      }}
+    }},
+    "06-bad-noslash-no-host": {{
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "mysql-bad-url-skipped",
+      "configuration": {{
+        "url": "jdbc:mysql:weird_no_slashes/user:{s_malformed}@db9.internal:3306/app"
+      }}
+    }},
+    "07-auth-semi": {{
+      "provider": "mysql",
+      "driver": "mysql8",
+      "name": "mysql-auth-semi",
+      "configuration": {{
+        "url": "jdbc:mysql://10.20.0.10:3306;password={s_auth_semi}"
+      }}
+    }}
+  }}
+}}"#
+    );
+
+    let parsed = parse_legacy_import(LegacyImportFormat::DbeaverJson, &payload).unwrap();
+    // 第 6 条既无显式 host 又被非 '//' URL 硬拦截，安全跳过；其余 6 条成功解析
+    assert_eq!(parsed.entries.len(), 6);
+
+    let repl = &parsed.entries[0];
+    assert_eq!(repl.name, "mysql-repl");
+    assert_eq!(repl.host.as_deref(), Some("db1.internal"));
+    assert_eq!(repl.port, Some(3306));
+    assert_eq!(repl.database.as_deref(), Some("app"));
+    assert_eq!(repl.username.as_deref(), Some("rep_user"));
+    assert!(repl.has_imported_secret_hint);
+
+    let lb = &parsed.entries[1];
+    assert_eq!(lb.host.as_deref(), Some("db3.internal"));
+    assert_eq!(lb.port, Some(3307));
+    assert_eq!(lb.database.as_deref(), Some("orders"));
+    assert_eq!(lb.username.as_deref(), Some("lb_user"));
+    assert!(lb.has_imported_secret_hint);
+
+    let sq1 = &parsed.entries[2];
+    assert_eq!(sq1.file_path.as_deref(), Some("/tmp/app.db"));
+    assert!(sq1.has_imported_secret_hint);
+
+    let sq2 = &parsed.entries[3];
+    assert_eq!(sq2.file_path.as_deref(), Some("/tmp/enc.db"));
+    assert!(sq2.has_imported_secret_hint);
+
+    let fallback = &parsed.entries[4];
+    assert_eq!(fallback.host.as_deref(), Some("10.20.0.9"));
+    assert_eq!(fallback.database, None);
+    assert_eq!(fallback.username, None);
+    assert!(fallback.has_imported_secret_hint);
+
+    let auth_semi = &parsed.entries[5];
+    assert_eq!(auth_semi.host.as_deref(), Some("10.20.0.10"));
+    assert_eq!(auth_semi.port, Some(3306));
+    assert_eq!(auth_semi.database, None);
+    assert!(auth_semi.has_imported_secret_hint);
+
+    let selections: Vec<LegacyImportSelection> = parsed
+        .entries
+        .iter()
+        .cloned()
+        .map(LegacyImportSelection::from_entry)
+        .collect();
+    let report = vault
+        .import_legacy_connections(&human_principal(), &selections)
+        .await
+        .unwrap();
+    assert_eq!(report.imported.len(), 6);
+    assert_eq!(report.pending_secret_hints.len(), 6);
+
+    let secrets = [
+        s_rep.as_str(),
+        s_lb.as_str(),
+        s_sqlite_semi.as_str(),
+        s_sqlite_hex.as_str(),
+        s_malformed.as_str(),
+        s_auth_semi.as_str(),
+    ];
+    assert_text_free_of(
+        "parsed_json",
+        &serde_json::to_string(&parsed).unwrap(),
+        &secrets,
+    );
+    assert_text_free_of(
+        "report_json",
+        &serde_json::to_string(&report).unwrap(),
+        &secrets,
+    );
+
+    let disk_bytes = read_all_sqlite_bytes(&db_path);
+    assert!(contains_bytes(&disk_bytes, b"mysql-repl"));
+    for secret in &secrets {
+        assert!(
+            !contains_bytes(&disk_bytes, secret.as_bytes()),
+            "SQLite 磁盘文件检测到 DBeaver URL 凭据泄露！"
+        );
+    }
+
+    vault.close().await;
+}
+
+#[test]
+fn dbeaver_non_ascii_utf8_sqlite_url_does_not_panic() {
+    let secret = generate_high_entropy_secret("utf8_sqlite");
+    let payload = format!(
+        r#"{{
+  "connections": {{
+    "cn1": {{
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "cn-local",
+      "configuration": {{
+        "url": "jdbc:sqlite:本地数据.sqlite"
+      }}
+    }},
+    "cn2": {{
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "cn-nested",
+      "configuration": {{
+        "url": "jdbc:sqlite:中文目录/财务报表.db;password={secret}?mode=ro"
+      }}
+    }},
+    "cn3": {{
+      "provider": "sqlite",
+      "driver": "sqlite_jdbc",
+      "name": "cn-non-jdbc-prefix",
+      "configuration": {{
+        "database": "/data/正常.db",
+        "url": "本地:无标准前缀"
+      }}
+    }}
+  }}
+}}"#
+    );
+
+    let parsed = parse_legacy_import(LegacyImportFormat::DbeaverJson, &payload).unwrap();
+    assert_eq!(parsed.entries.len(), 3);
+    assert_eq!(
+        parsed.entries[0].file_path.as_deref(),
+        Some("本地数据.sqlite")
+    );
+    assert!(!parsed.entries[0].has_imported_secret_hint);
+
+    assert_eq!(
+        parsed.entries[1].file_path.as_deref(),
+        Some("中文目录/财务报表.db")
+    );
+    assert!(parsed.entries[1].has_imported_secret_hint);
+
+    assert_eq!(
+        parsed.entries[2].file_path.as_deref(),
+        Some("/data/正常.db")
+    );
+    assert_text_free_of(
+        "utf8_sqlite_json",
+        &serde_json::to_string(&parsed).unwrap(),
+        &[secret.as_str()],
+    );
+}
+
+#[test]
+fn warnings_and_skipped_messages_never_echo_inline_pem_or_secrets() {
+    let secret = generate_high_entropy_secret("diag_pem");
+    let pem =
+        format!("-----BEGIN OPENSSH PRIVATE KEY----- {secret} -----END OPENSSH PRIVATE KEY-----");
+    let secrets = [secret.as_str(), "BEGIN OPENSSH PRIVATE KEY"];
+
+    // 1. DBeaver：非对象键、缺 name 回退 conn_key（含 PEM）、不支持 driver（含 PEM）
+    let dbeaver = format!(
+        r#"{{
+  "connections": {{
+    "{pem}": "not-an-object",
+    "a-{pem}": {{
+      "provider": "mysql",
+      "configuration": {{ "host": "10.0.0.1" }}
+    }},
+    "unsupported-pem-driver": {{
+      "name": "ora-conn",
+      "driver": "{pem}",
+      "configuration": {{ "host": "10.0.0.2" }}
+    }}
+  }}
+}}"#
+    );
+    let p_dbv = parse_legacy_import(LegacyImportFormat::DbeaverJson, &dbeaver).unwrap();
+    assert!(p_dbv.entries.is_empty());
+    assert!(!p_dbv.warnings.is_empty());
+    assert!(!p_dbv.skipped.is_empty());
+    assert_text_free_of(
+        "dbeaver_diag_json",
+        &serde_json::to_string(&p_dbv).unwrap(),
+        &secrets,
+    );
+    assert_text_free_of("dbeaver_diag_debug", &format!("{p_dbv:?}"), &secrets);
+
+    // 2. Termius：非 SSH 主机的 label 与 protocol 含内联 PEM
+    let termius = format!(
+        r#"{{"hosts": [{{"label": "{pem}", "protocol": "{pem}", "address": "10.0.0.3"}}]}}"#
+    );
+    let p_term = parse_legacy_import(LegacyImportFormat::TermiusJson, &termius).unwrap();
+    assert!(p_term.entries.is_empty());
+    assert_eq!(p_term.skipped.len(), 1);
+    assert_text_free_of(
+        "termius_diag_json",
+        &serde_json::to_string(&p_term).unwrap(),
+        &secrets,
+    );
+    assert_text_free_of("termius_diag_debug", &format!("{p_term:?}"), &secrets);
+
+    // 3. Navicat：不支持 ConnType 与 ConnectionName 含内联 PEM
+    let navicat = format!(
+        r#"<Connections Ver="1.1"><Connection ConnectionName="{pem}" ConnType="{pem}" /></Connections>"#
+    );
+    let p_nav = parse_legacy_import(LegacyImportFormat::NavicatNcx, &navicat).unwrap();
+    assert!(p_nav.entries.is_empty());
+    assert_eq!(p_nav.skipped.len(), 1);
+    assert_text_free_of(
+        "navicat_diag_json",
+        &serde_json::to_string(&p_nav).unwrap(),
+        &secrets,
+    );
+
+    // 4. Xshell / SecureCRT：非 SSH Protocol 含控制字符或凭据片段
+    let xsh = format!("[CONNECTION]\nProtocol=telnet://u:{secret}@10.0.0.4\nHost=10.0.0.4\n");
+    let p_xsh = parse_legacy_import(LegacyImportFormat::XshellXsh, &xsh).unwrap();
+    assert_eq!(p_xsh.skipped.len(), 1);
+    assert_text_free_of(
+        "xshell_diag_json",
+        &serde_json::to_string(&p_xsh).unwrap(),
+        &secrets,
+    );
+
+    let crt =
+        format!("S:\"Protocol Name\"=telnet://u:{secret}@10.0.0.5\nS:\"Hostname\"=10.0.0.5\n");
+    let p_crt = parse_legacy_import(LegacyImportFormat::SecureCrtIni, &crt).unwrap();
+    assert_eq!(p_crt.skipped.len(), 1);
+    assert_text_free_of(
+        "securecrt_diag_json",
+        &serde_json::to_string(&p_crt).unwrap(),
+        &secrets,
+    );
+}
+
+#[test]
+fn navicat_nested_child_elements_preserve_folder_stack_and_detect_self_closing_secrets() {
+    let ssh_attr_secret = generate_high_entropy_secret("nav_child_attr");
+    let ssh_elem_secret = generate_high_entropy_secret("nav_child_elem");
+
+    let ncx = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<Connections Ver="1.1">
+  <Folder Name="Prod">
+    <Connection ConnectionName="nested-db-1" ConnType="MYSQL" Host="10.10.1.1" Port="3306">
+      <Folder><Sub>x</Sub></Folder>
+      <SSH Host="bastion-prod" Port="2222" UserName="jump" Password="{ssh_attr_secret}" />
+    </Connection>
+    <Connection ConnectionName="after-nested-db-2" ConnType="PGSQL" Host="10.10.1.2" Port="5432" />
+    <Connection ConnectionName="ssh-child-elem-db-3" ConnType="MYSQL" Host="10.10.1.3" Port="3306">
+      <SSH>
+        <Host>bastion-2.internal</Host>
+        <Port>22</Port>
+        <UserName>opsjump</UserName>
+        <Password>{ssh_elem_secret}</Password>
+      </SSH>
+    </Connection>
+  </Folder>
+</Connections>"#
+    );
+
+    let parsed = parse_legacy_import(LegacyImportFormat::NavicatNcx, &ncx).unwrap();
+    assert_eq!(parsed.entries.len(), 3);
+
+    let e1 = &parsed.entries[0];
+    assert_eq!(e1.name, "nested-db-1");
+    assert_eq!(e1.source_group.as_deref(), Some("Prod"));
+    assert_eq!(e1.ssh_jump.as_deref(), Some("jump@bastion-prod:2222"));
+    assert!(e1.has_imported_secret_hint);
+
+    // 关键回归断言：第一条连接内的 <Folder><Sub>x</Sub></Folder> 绝不能误弹外层 folder_stack
+    let e2 = &parsed.entries[1];
+    assert_eq!(e2.name, "after-nested-db-2");
+    assert_eq!(e2.source_group.as_deref(), Some("Prod"));
+    assert!(!e2.has_imported_secret_hint);
+
+    let e3 = &parsed.entries[2];
+    assert_eq!(e3.name, "ssh-child-elem-db-3");
+    assert_eq!(e3.source_group.as_deref(), Some("Prod"));
+    assert_eq!(
+        e3.ssh_jump.as_deref(),
+        Some("opsjump@bastion-2.internal:22")
+    );
+    assert!(e3.has_imported_secret_hint);
+
+    let secrets = [ssh_attr_secret.as_str(), ssh_elem_secret.as_str()];
+    assert_text_free_of(
+        "nav_nested_json",
+        &serde_json::to_string(&parsed).unwrap(),
+        &secrets,
+    );
+    assert_text_free_of("nav_nested_debug", &format!("{parsed:?}"), &secrets);
+}

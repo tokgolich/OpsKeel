@@ -41,6 +41,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在分支 `agent/antigravity/T026` 完成 5 类老工具（Navicat/DBeaver/Xshell/SecureCRT/Termius）纯 Rust 非敏感配置解析器、统一门面（`parse_legacy_import` / `preview_legacy_import` / `import_legacy_connections`）及全面集成测试（`tests/importers.rs` 9 项 + 单元测试 3 项）；全工作区 `fmt`/`clippy`/`test`（311 passed，vault 35 passed）/ `xtask check-deps` 全绿，实跑摘要落盘 `outputs/T026/acceptance-run.txt`，提交待复查。
+- 2026-12-22｜antigravity｜按 `@reviewer-1`（#79）全部 4 项复查意见完成修复并补充 4 项专项回归测试（DBeaver JDBC 子协议与 SQLite 分号参数凭据防泄露、`strip_prefix_ci` 多字节 UTF-8 安全切片、`warnings`/`skipped` 统一脱敏防回显内联私钥、Navicat `.ncx` XML `conn_depth` 嵌套层级与子元素敏感属性扫描），同步将 `parse_legacy_import_file` 加固为单句柄 `Read::take` 限长读取；全工作区 `fmt`/`clippy`/`test`（315 passed，vault 39 passed）/ `xtask check-deps` 全绿，重新提交复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

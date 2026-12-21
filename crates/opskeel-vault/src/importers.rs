@@ -19,7 +19,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs;
+use std::fs::File;
+use std::io::Read;
 use std::net::Ipv4Addr;
 use std::path::Path;
 
@@ -360,8 +361,11 @@ pub fn parse_legacy_import_file(
     path: impl AsRef<Path>,
 ) -> Result<LegacyImportParseResult, VaultError> {
     let path = path.as_ref();
-    let meta = fs::metadata(path).map_err(|e| {
+    let file = File::open(path).map_err(|e| {
         VaultError::InvalidInput(format!("无法访问导入文件 '{}'：{e}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        VaultError::InvalidInput(format!("无法获取导入文件元信息 '{}'：{e}", path.display()))
     })?;
     if !meta.is_file() {
         return Err(VaultError::InvalidInput(format!(
@@ -369,16 +373,22 @@ pub fn parse_legacy_import_file(
             path.display()
         )));
     }
-    if meta.len() > MAX_LEGACY_IMPORT_BYTES as u64 {
+    let mut buf = Vec::new();
+    file.take(MAX_LEGACY_IMPORT_BYTES as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            VaultError::InvalidInput(format!("无法读取导入文件 '{}'：{e}", path.display()))
+        })?;
+    if buf.len() > MAX_LEGACY_IMPORT_BYTES {
         return Err(VaultError::InvalidInput(format!(
             "导入文件 '{}' 超过大小上限（{} 字节）",
             path.display(),
             MAX_LEGACY_IMPORT_BYTES
         )));
     }
-    let content = fs::read_to_string(path).map_err(|e| {
+    let content = String::from_utf8(buf).map_err(|_| {
         VaultError::InvalidInput(format!(
-            "无法以 UTF-8 读取导入文件 '{}'：{e}",
+            "导入文件 '{}' 不是有效的 UTF-8 文本",
             path.display()
         ))
     })?;
@@ -710,6 +720,50 @@ fn is_secret_field_name(key: &str) -> bool {
         || compact.starts_with("secret")
 }
 
+/// 判断文本是否疑似携带内联 URL 凭据（如 `user:pass@`、`password=`、`://`）或私钥材料。
+fn looks_like_inline_credential_or_uri(value: &str) -> bool {
+    if looks_like_private_key_material(value) || value.contains("://") {
+        return true;
+    }
+    if let Some((before_at, _)) = value.rsplit_once('@')
+        && before_at.contains(':')
+    {
+        return true;
+    }
+    let lower = value.to_ascii_lowercase();
+    const INLINE_SECRET_MARKERS: &[&str] = &[
+        "password=",
+        "passwd=",
+        "pwd=",
+        "passphrase=",
+        "secret=",
+        "token=",
+        "apikey=",
+        "api_key=",
+        "hexkey=",
+    ];
+    INLINE_SECRET_MARKERS.iter().any(|pat| lower.contains(pat))
+}
+
+/// 将外部文本清洗为可安全写入 `warnings` / `skipped` 的诊断标签：
+/// 命中内联私钥、凭据片段、控制字符或超长时替换为固定占位符，绝不回显原文。
+fn safe_diagnostic_label<'a>(raw: &'a str, secret_hint: Option<&mut bool>) -> &'a str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<unnamed>";
+    }
+    if looks_like_inline_credential_or_uri(trimmed) {
+        if let Some(flag) = secret_hint {
+            *flag = true;
+        }
+        return "<redacted-secret>";
+    }
+    if trimmed.len() > 64 || trimmed.chars().any(char::is_control) {
+        return "<sanitized>";
+    }
+    trimmed
+}
+
 /// 清洗单行非敏感文本：剔除多行内容、空字节与内联私钥材料（绝不在告警中回显原文）。
 fn sanitize_optional_text(
     raw: Option<String>,
@@ -1007,13 +1061,9 @@ impl NavicatRawConn {
                 let safe_label = self
                     .name
                     .as_deref()
-                    .filter(|s| !looks_like_private_key_material(s))
+                    .map(|s| safe_diagnostic_label(s, None))
                     .unwrap_or("<unnamed>");
-                let safe_type = if looks_like_private_key_material(other) || other.len() > 64 {
-                    "<unsupported>"
-                } else {
-                    other
-                };
+                let safe_type = safe_diagnostic_label(other, None);
                 skipped.push(format!(
                     "Navicat 连接 '{safe_label}' 类型 '{safe_type}' 暂不支持，已跳过"
                 ));
@@ -1290,15 +1340,54 @@ fn decode_xml_entities(raw: &str, line: usize) -> Result<String, VaultError> {
     Ok(out)
 }
 
+fn apply_navicat_child_attrs(
+    conn: &mut NavicatRawConn,
+    tag_name: &str,
+    attrs: &[(String, String)],
+    warnings: &mut Vec<String>,
+) {
+    let is_ssh_tag = tag_name.eq_ignore_ascii_case("ssh");
+    let tag_is_secret = is_secret_field_name(tag_name);
+    for (k, v) in attrs {
+        let trimmed = v.trim();
+        if is_secret_field_name(k) || (tag_is_secret && !trimmed.is_empty()) {
+            if !trimmed.is_empty() {
+                conn.has_secret_hint = true;
+            }
+            continue;
+        }
+        if looks_like_private_key_material(trimmed) {
+            conn.has_secret_hint = true;
+            warnings.push("Navicat 子元素属性检测到内联私钥正文，出于安全策略已丢弃".into());
+            continue;
+        }
+        if is_ssh_tag {
+            match k.to_ascii_lowercase().as_str() {
+                "host" | "hostname" => conn.apply_field("SSH_Host", trimmed, warnings),
+                "port" => conn.apply_field("SSH_Port", trimmed, warnings),
+                "username" | "user" => conn.apply_field("SSH_UserName", trimmed, warnings),
+                "privatekey" | "publickey" | "keyfile" | "identityfile" => {
+                    conn.apply_field("SSH_PrivateKey", trimmed, warnings)
+                }
+                "enabled" | "use" => conn.apply_field("SSH", trimmed, warnings),
+                _ => conn.apply_field(k, trimmed, warnings),
+            }
+        } else {
+            conn.apply_field(k, trimmed, warnings);
+        }
+    }
+}
+
 fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultError> {
     let mut scanner = XmlScanner::new(content);
     let mut stack: Vec<String> = Vec::new();
-    let mut folder_stack: Vec<String> = Vec::new();
+    let mut folder_stack: Vec<(String, usize)> = Vec::new();
     let mut root_seen = false;
     let mut root_closed = false;
 
     let mut current_conn: Option<NavicatRawConn> = None;
-    let mut current_child_field: Option<String> = None;
+    let mut conn_depth: Option<usize> = None;
+    let mut current_child_field: Option<(String, usize)> = None;
     let mut current_child_text = String::new();
     let mut conn_count: usize = 0;
 
@@ -1313,7 +1402,10 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
                 let text = &rem[..lt_idx];
                 let text_line = scanner.line;
                 scanner.advance_bytes(lt_idx);
-                if current_child_field.is_some() {
+                if current_child_field
+                    .as_ref()
+                    .is_some_and(|(_, depth)| *depth + 1 == stack.len())
+                {
                     let decoded = decode_xml_entities(text, text_line)?;
                     current_child_text.push_str(&decoded);
                 } else if !text.trim().is_empty() && (!root_seen || root_closed) {
@@ -1368,7 +1460,10 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
                     "Navicat .ncx XML 第 {tag_line} 行 CDATA 未闭合"
                 )));
             };
-            if current_child_field.is_some() {
+            if current_child_field
+                .as_ref()
+                .is_some_and(|(_, depth)| *depth + 1 == stack.len())
+            {
                 current_child_text.push_str(&scanner.remaining()[..end_idx]);
             }
             scanner.advance_bytes(end_idx + 3);
@@ -1405,18 +1500,47 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
                 )));
             }
 
-            if let Some(field_name) = current_child_field.take() {
-                if let Some(conn) = current_conn.as_mut() {
-                    conn.apply_field(&field_name, &current_child_text, &mut warnings);
+            if let Some(d) = conn_depth {
+                if stack.len() == d {
+                    conn_depth = None;
+                    current_child_field = None;
+                    current_child_text.clear();
+                    if let Some(conn) = current_conn.take() {
+                        conn_count += 1;
+                        conn.finalize(conn_count, &mut entries, &mut skipped, &mut warnings);
+                    }
+                } else if current_child_field
+                    .as_ref()
+                    .is_some_and(|(_, depth)| *depth == stack.len())
+                {
+                    if let Some((field_name, _)) = current_child_field.take()
+                        && let Some(conn) = current_conn.as_mut()
+                    {
+                        let parent_is_ssh = stack
+                            .last()
+                            .is_some_and(|parent| parent.eq_ignore_ascii_case("ssh"));
+                        let mapped_field = if parent_is_ssh {
+                            match field_name.to_ascii_lowercase().as_str() {
+                                "host" | "hostname" => "SSH_Host",
+                                "port" => "SSH_Port",
+                                "username" | "user" => "SSH_UserName",
+                                "privatekey" | "publickey" | "keyfile" | "identityfile" => {
+                                    "SSH_PrivateKey"
+                                }
+                                _ => field_name.as_str(),
+                            }
+                        } else {
+                            field_name.as_str()
+                        };
+                        conn.apply_field(mapped_field, &current_child_text, &mut warnings);
+                    }
+                    current_child_text.clear();
                 }
-                current_child_text.clear();
-            } else if close_name.eq_ignore_ascii_case("connection") {
-                if let Some(conn) = current_conn.take() {
-                    conn_count += 1;
-                    conn.finalize(conn_count, &mut entries, &mut skipped, &mut warnings);
-                }
-            } else if close_name.eq_ignore_ascii_case("folder")
-                || close_name.eq_ignore_ascii_case("group")
+            } else if (close_name.eq_ignore_ascii_case("folder")
+                || close_name.eq_ignore_ascii_case("group"))
+                && folder_stack
+                    .last()
+                    .is_some_and(|(_, depth)| *depth == stack.len())
             {
                 let _ = folder_stack.pop();
             }
@@ -1489,18 +1613,23 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
             root_seen = true;
         }
 
-        if current_conn.is_some() {
+        if conn_depth.is_some() {
+            if let Some(conn) = current_conn.as_mut() {
+                apply_navicat_child_attrs(conn, &tag_name, &attrs, &mut warnings);
+            }
             if !self_closing {
-                current_child_field = Some(tag_name.clone());
+                current_child_field = Some((tag_name.clone(), stack.len()));
                 current_child_text.clear();
             }
         } else if tag_name.eq_ignore_ascii_case("connection") {
+            let group_path = if folder_stack.is_empty() {
+                None
+            } else {
+                let parts: Vec<&str> = folder_stack.iter().map(|(n, _)| n.as_str()).collect();
+                Some(parts.join("/"))
+            };
             let mut raw = NavicatRawConn {
-                group: if folder_stack.is_empty() {
-                    None
-                } else {
-                    Some(folder_stack.join("/"))
-                },
+                group: group_path,
                 ..Default::default()
             };
             for (k, v) in &attrs {
@@ -1511,6 +1640,7 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
                 raw.finalize(conn_count, &mut entries, &mut skipped, &mut warnings);
             } else {
                 current_conn = Some(raw);
+                conn_depth = Some(stack.len());
             }
         } else if (tag_name.eq_ignore_ascii_case("folder")
             || tag_name.eq_ignore_ascii_case("group"))
@@ -1526,7 +1656,7 @@ fn parse_navicat_ncx(content: &str) -> Result<LegacyImportParseResult, VaultErro
                 .map(|(_, v)| v.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "folder".to_owned());
-            folder_stack.push(folder_name);
+            folder_stack.push((folder_name, stack.len()));
         }
 
         if !self_closing {
@@ -1575,6 +1705,22 @@ struct ParsedUrlParts {
     has_secret_hint: bool,
 }
 
+fn strip_network_authority_prefix(after_colon: &str) -> Option<&str> {
+    if let Some(rest) = after_colon.strip_prefix("//") {
+        return Some(rest);
+    }
+    // 支持 JDBC 子协议前缀，如 `jdbc:mysql:replication://...`、`jdbc:mysql:loadbalance://...`
+    if let Some((subproto, rest)) = after_colon.split_once("://")
+        && !subproto.is_empty()
+        && subproto
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+    {
+        return Some(rest);
+    }
+    None
+}
+
 fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlParts {
     let mut parts = ParsedUrlParts::default();
     let trimmed = raw_url.trim();
@@ -1584,6 +1730,9 @@ fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlPart
 
     let without_jdbc = strip_prefix_ci(trimmed, "jdbc:").unwrap_or(trimmed);
     let Some((scheme_raw, after_colon)) = without_jdbc.split_once(':') else {
+        if looks_like_inline_credential_or_uri(trimmed) {
+            parts.has_secret_hint = true;
+        }
         return parts;
     };
     let scheme = scheme_raw.to_ascii_lowercase();
@@ -1594,7 +1743,13 @@ fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlPart
             let (before_query, query) = split_url_query(after_colon);
             scan_url_query_params(query, &mut parts);
 
-            let path_part = strip_prefix_ci(before_query, "file:").unwrap_or(before_query);
+            let (before_semi, semi_params) = match before_query.split_once(';') {
+                Some((p, s)) => (p, s),
+                None => (before_query, ""),
+            };
+            scan_url_delimited_params(semi_params, ';', &mut parts);
+
+            let path_part = strip_prefix_ci(before_semi, "file:").unwrap_or(before_semi);
             let normalized = if let Some(rest) = path_part.strip_prefix("///") {
                 format!("/{rest}")
             } else if let Some(rest) = path_part.strip_prefix("//") {
@@ -1602,25 +1757,58 @@ fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlPart
             } else {
                 path_part.to_owned()
             };
-            if !normalized.trim().is_empty() {
-                parts.file_path = Some(normalized.trim().to_owned());
+            let clean_path = normalized.trim();
+            if !clean_path.is_empty() {
+                if looks_like_inline_credential_or_uri(clean_path) {
+                    parts.has_secret_hint = true;
+                    warnings
+                        .push("DBeaver SQLite URL 路径片段疑似包含凭据或非法 URI，已忽略".into());
+                } else {
+                    parts.file_path = Some(clean_path.to_owned());
+                }
             }
             return parts;
         }
         "mysql" | "mariadb" => parts.kind_hint = Some(ConnectionKind::Mysql),
         "postgresql" | "postgres" | "pgsql" => parts.kind_hint = Some(ConnectionKind::Postgres),
         "redis" | "rediss" => parts.kind_hint = Some(ConnectionKind::Redis),
-        _ => return parts,
+        _ => {
+            if looks_like_inline_credential_or_uri(after_colon) {
+                parts.has_secret_hint = true;
+            }
+            return parts;
+        }
     }
 
-    let rest = after_colon.strip_prefix("//").unwrap_or(after_colon);
+    let Some(rest) = strip_network_authority_prefix(after_colon) else {
+        // 非标准 `//` 或 `<subproto>://` 网络结构一律硬拒绝提取主机/库名，防止残串夹带密码落盘
+        let (before_q, query) = split_url_query(after_colon);
+        scan_url_query_params(query, &mut parts);
+        if let Some((_, semi)) = before_q.split_once(';') {
+            scan_url_delimited_params(semi, ';', &mut parts);
+        }
+        if looks_like_inline_credential_or_uri(after_colon) {
+            parts.has_secret_hint = true;
+        }
+        warnings
+            .push("DBeaver URL 不是标准 '//' 网络结构，出于安全策略已跳过主机与库名解析".into());
+        return parts;
+    };
+
     let (before_query, query) = split_url_query(rest);
     scan_url_query_params(query, &mut parts);
 
-    let (authority, path_after_slash) = match before_query.split_once('/') {
+    let (authority_raw, path_after_slash) = match before_query.split_once('/') {
         Some((a, p)) => (a, Some(p)),
         None => (before_query, None),
     };
+
+    // authority 末尾本身也可能紧跟分号参数（如 `host:3306;password=SECRET`）
+    let (authority, auth_semi) = match authority_raw.split_once(';') {
+        Some((a, s)) => (a, s),
+        None => (authority_raw, ""),
+    };
+    scan_url_delimited_params(auth_semi, ';', &mut parts);
 
     if let Some(db_raw) = path_after_slash {
         let (db_segment, semi_params) = match db_raw.split_once(';') {
@@ -1632,20 +1820,29 @@ fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlPart
         }
         let db = db_segment.trim_matches('/');
         if !db.is_empty() {
-            parts.database = Some(db.to_owned());
+            if looks_like_inline_credential_or_uri(db) {
+                parts.has_secret_hint = true;
+                warnings.push("DBeaver URL 库名片段疑似包含凭据或非法 URI，已忽略".into());
+            } else {
+                parts.database = Some(db.to_owned());
+            }
         }
     }
 
     let host_port_list = if let Some((userinfo, hostport)) = authority.rsplit_once('@') {
         if let Some((user, pass)) = userinfo.split_once(':') {
-            if !user.trim().is_empty() {
-                parts.username = Some(user.trim().to_owned());
+            let clean_user = user.trim();
+            if !clean_user.is_empty() && !looks_like_inline_credential_or_uri(clean_user) {
+                parts.username = Some(clean_user.to_owned());
             }
             if !pass.trim().is_empty() {
                 parts.has_secret_hint = true;
             }
-        } else if !userinfo.trim().is_empty() {
-            parts.username = Some(userinfo.trim().to_owned());
+        } else {
+            let clean_user = userinfo.trim();
+            if !clean_user.is_empty() && !looks_like_inline_credential_or_uri(clean_user) {
+                parts.username = Some(clean_user.to_owned());
+            }
         }
         hostport
     } else {
@@ -1662,30 +1859,43 @@ fn parse_dbeaver_url(raw_url: &str, warnings: &mut Vec<String>) -> ParsedUrlPart
         return parts;
     }
 
-    if let Some(bracket_rest) = first_node.strip_prefix('[') {
+    let (candidate_host, candidate_port) = if let Some(bracket_rest) = first_node.strip_prefix('[')
+    {
         if let Some((ipv6, tail)) = bracket_rest.split_once(']') {
-            if !ipv6.is_empty() {
-                parts.host = Some(ipv6.to_owned());
-            }
-            if let Some(port_raw) = tail.strip_prefix(':') {
-                parts.port = parse_port_str(port_raw, "DBeaver URL", warnings);
-            }
+            let h = if ipv6.is_empty() { None } else { Some(ipv6) };
+            let p = tail
+                .strip_prefix(':')
+                .and_then(|port_raw| parse_port_str(port_raw, "DBeaver URL", warnings));
+            (h, p)
+        } else {
+            (None, None)
         }
     } else if let Some((host, port_raw)) = first_node.rsplit_once(':') {
-        if !host.trim().is_empty() {
-            parts.host = Some(host.trim().to_owned());
-        }
-        parts.port = parse_port_str(port_raw, "DBeaver URL", warnings);
+        let h = Some(host.trim()).filter(|s| !s.is_empty());
+        let p = parse_port_str(port_raw, "DBeaver URL", warnings);
+        (h, p)
     } else {
-        parts.host = Some(first_node.to_owned());
+        (Some(first_node), None)
+    };
+
+    if let Some(host) = candidate_host {
+        if looks_like_inline_credential_or_uri(host) || host.contains('@') {
+            parts.has_secret_hint = true;
+            warnings.push("DBeaver URL 主机片段疑似包含凭据，已忽略".into());
+        } else {
+            parts.host = Some(host.to_owned());
+            parts.port = candidate_port;
+        }
     }
 
     parts
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
-        Some(&s[prefix.len()..])
+    let prefix_bytes = prefix.as_bytes();
+    let head = s.as_bytes().get(..prefix_bytes.len())?;
+    if head.eq_ignore_ascii_case(prefix_bytes) {
+        s.get(prefix_bytes.len()..)
     } else {
         None
     }
@@ -1713,12 +1923,16 @@ fn scan_url_delimited_params(params: &str, delimiter: char, parts: &mut ParsedUr
         };
         let key = k.trim();
         let val = v.trim();
-        if is_secret_field_name(key) {
+        if is_secret_field_name(key)
+            || key.eq_ignore_ascii_case("key")
+            || key.eq_ignore_ascii_case("hexkey")
+        {
             if !val.is_empty() {
                 parts.has_secret_hint = true;
             }
         } else if (key.eq_ignore_ascii_case("user") || key.eq_ignore_ascii_case("username"))
             && !val.is_empty()
+            && !looks_like_inline_credential_or_uri(val)
             && parts.username.is_none()
         {
             parts.username = Some(val.to_owned());
@@ -1824,10 +2038,12 @@ fn parse_dbeaver_json(content: &str) -> Result<LegacyImportParseResult, VaultErr
     let mut skipped = Vec::new();
     let mut warnings = Vec::new();
 
-    for (conn_key, conn_val) in connections_map {
+    for (idx, (conn_key, conn_val)) in connections_map.iter().enumerate() {
+        let entry_idx = idx + 1;
         let Some(conn_obj) = conn_val.as_object() else {
+            let safe_key = safe_diagnostic_label(conn_key, None);
             warnings.push(format!(
-                "DBeaver 连接项 '{conn_key}' 不是 JSON 对象，已跳过"
+                "DBeaver 第 {entry_idx} 条连接项 '{safe_key}' 不是 JSON 对象，已跳过"
             ));
             continue;
         };
@@ -1853,7 +2069,7 @@ fn parse_dbeaver_json(content: &str) -> Result<LegacyImportParseResult, VaultErr
         let Some(name) =
             sanitize_optional_text(name_raw, "DBeaver 连接名", &mut warnings, &mut secret_hint)
         else {
-            warnings.push(format!("DBeaver 连接项 '{conn_key}' 名称非法，已跳过"));
+            warnings.push(format!("DBeaver 第 {entry_idx} 条连接项名称非法，已跳过"));
             continue;
         };
 
@@ -1864,8 +2080,10 @@ fn parse_dbeaver_json(content: &str) -> Result<LegacyImportParseResult, VaultErr
                 .as_deref()
                 .or(provider.as_deref())
                 .unwrap_or("unknown");
+            let safe_name = safe_diagnostic_label(&name, Some(&mut secret_hint));
+            let safe_desc = safe_diagnostic_label(desc, Some(&mut secret_hint));
             skipped.push(format!(
-                "DBeaver 连接 '{name}' 驱动/提供方 '{desc}' 暂不支持，已跳过"
+                "DBeaver 连接 '{safe_name}' 驱动/提供方 '{safe_desc}' 暂不支持，已跳过"
             ));
             continue;
         };
@@ -2117,7 +2335,8 @@ fn parse_xshell_xsh(content: &str) -> Result<LegacyImportParseResult, VaultError
     if let Some(proto) = protocol.as_deref() {
         let upper = proto.trim().to_ascii_uppercase();
         if !matches!(upper.as_str(), "SSH" | "SSH2" | "SSH1" | "SFTP") {
-            skipped.push(format!("Xshell 会话协议 '{proto}' 非 SSH，已跳过"));
+            let safe_proto = safe_diagnostic_label(proto, None);
+            skipped.push(format!("Xshell 会话协议 '{safe_proto}' 非 SSH，已跳过"));
             return Ok(LegacyImportParseResult {
                 format: LegacyImportFormat::XshellXsh,
                 entries: Vec::new(),
@@ -2445,7 +2664,8 @@ fn parse_securecrt_ini(content: &str) -> Result<LegacyImportParseResult, VaultEr
     if let Some(proto) = protocol.as_deref() {
         let upper = proto.trim().to_ascii_uppercase();
         if !matches!(upper.as_str(), "SSH2" | "SSH1" | "SSH") {
-            skipped.push(format!("SecureCRT 会话协议 '{proto}' 非 SSH，已跳过"));
+            let safe_proto = safe_diagnostic_label(proto, None);
+            skipped.push(format!("SecureCRT 会话协议 '{safe_proto}' 非 SSH，已跳过"));
             return Ok(LegacyImportParseResult {
                 format: LegacyImportFormat::SecureCrtIni,
                 entries: Vec::new(),
@@ -2765,9 +2985,11 @@ fn parse_termius_host(
     if let Some(proto) = json_str(obj, &["protocol", "type"]) {
         let lower = proto.to_ascii_lowercase();
         if !matches!(lower.as_str(), "ssh" | "ssh2" | "sftp" | "host") {
-            let label = json_str(obj, &["label", "name"]).unwrap_or_else(|| "<unnamed>".into());
+            let raw_label = json_str(obj, &["label", "name"]).unwrap_or_else(|| "<unnamed>".into());
+            let safe_label = safe_diagnostic_label(&raw_label, None);
+            let safe_proto = safe_diagnostic_label(&proto, None);
             skipped.push(format!(
-                "Termius 主机 '{label}' 协议/类型 '{proto}' 非 SSH，已跳过"
+                "Termius 主机 '{safe_label}' 协议/类型 '{safe_proto}' 非 SSH，已跳过"
             ));
             return;
         }
