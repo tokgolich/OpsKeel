@@ -41,6 +41,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T019` 完成 `opskeel-redact` 全部核心模块（`error.rs` / `rules.rs` / `values.rs` / `limits.rs` / `engine.rs` / `lib.rs`）与 29 个单元/集成测试（覆盖列名规则、值正则与高熵规则、连接级 `Hide`/`Mask`/`Keep` 覆盖、Table/Json/Text/FileList 200 行/64 KB UTF-8 安全体量裁剪、主体分流用例 #10 与审计载荷脱敏用例 #11）；`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（130 passed / 0 failed）、`cargo run -p xtask -- check-deps` 全绿，实跑摘要落盘 `outputs/T019/acceptance-run.txt`；待 Reviewer 独立复查，合并后建议 Lead 同步刷新 `HANDOFF.md` 状态看板。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
