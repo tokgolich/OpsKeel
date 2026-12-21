@@ -11,11 +11,16 @@
 //! 审计写入失败一律返回 [`AuditError`]，不吞错误；按契约第 4 节，Dispatcher 收到错误后
 //! 不得返回执行结果。时间戳一律为 UTC RFC 3339。
 
+pub mod anchor;
 pub mod chain;
 mod error;
 mod event;
 mod store;
 
+pub use anchor::{
+    Anchor, AnchorError, AnchorVerification, export_anchor, read_anchor_file,
+    verify_against_anchor, write_anchor_file,
+};
 pub use chain::{CANONICAL_VERSION, CONTENT_COLUMNS, GENESIS_HASH};
 pub use error::AuditError;
 pub use event::{AuditDecision, AuditEvent, AuditRecord, Outcome, format_ts};

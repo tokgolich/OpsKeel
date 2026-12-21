@@ -35,7 +35,17 @@ T006 的哈希链能发现任意一行被改动或中间行被删除，但**发�
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
+- 2026-12-21｜antigravity（`anchor-dev`）｜完成 T007 实现与自检，提交 `verifier-1` 审查：
+  - 新增 `crates/opskeel-audit/src/anchor.rs`：实现 `Anchor`（`{ seq, hash, rows, created_at }`，UTC RFC 3339 JSON 序列化与不变量校验）、`AnchorVerification`、`AnchorError`、`export_anchor`、`verify_against_anchor`（检测链尾删除 1 行 / N 行 / 清空并返回缺失 `seq` 闭区间，同时检出删尾后伪造同长度或更长新链，支持空库与正常追加）、`write_anchor_file`（同目录 `create_new` 临时文件 + `sync_all` + `rename` 原子替换 + 失败自动清理）与 `read_anchor_file`，并在模块文档注释中写明后续 `app` 接入用法与安全边界。
+  - 经协调者授权在 `crates/opskeel-audit/src/lib.rs` 仅追加导出 `pub mod anchor;` 及 7 个公共符号，未改动 `lib.rs` 其他逻辑，未新增第三方依赖。
+  - 新增 `crates/opskeel-audit/tests/anchor.rs`（16 个集成测试）与 `anchor::tests`（4 个单元测试）及 1 个模块文档测试。
+  - 实跑验收：`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（123 passed / 0 failed，其中 `opskeel-audit` 52 passed）、`cargo run -p xtask -- check-deps`（15 个成员通过），摘要落盘 `outputs/T007/acceptance-run.txt`。
+  - DoD 同步提议（交 Lead 合并收口时处理）：
+    1. 活文档：`docs/20261212-capability-policy-contract.md` 第 9 节与 `crates/opskeel-audit/src/chain.rs` 注释中“外部锚点留待后续任务（T007）”可更新为已实现库能力、待 app 接入定时导出与展示；
+    2. 规范入口：`AGENTS.md` 无新增命令或红线，无需改动；
+    3. 看板：合并并完成复查后由 Lead 刷新 `HANDOFF.md` 中 T007 状态与当日日志索引。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+- 2026-12-21｜antigravity（`anchor-dev`）｜说明：协调者（`coordinator`，swarm 消息板 #3）已特别授权本任务仅在 `crates/opskeel-audit/src/lib.rs` 追加导出 `anchor` 模块与公共符号，不改动 `lib.rs` 其他任何逻辑。
 
 ## 复查结论（Reviewer 填写）
