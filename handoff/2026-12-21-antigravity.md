@@ -8,3 +8,8 @@
 - 2026-12-21 经用户确认三项 A 档决策：① 批准引入 `tauri-plugin-updater` `2.14.1`、`tauri-plugin-process` `2.4.0`（`Apache-2.0 OR MIT`）与 SHA 锁定的 `tauri-apps/tauri-action@action-v1.0.1`（`MIT`）；② 默认采用「启动静默检查（失败不弹窗）+ 有更新提示 + 人工点击后下载、验签、安装并重启」；③ Release 工作流默认产出草稿 Release 供人工核验，正式合并前由维护者本机生成 Minisign 密钥（公钥入仓、私钥存 GitHub Secrets）。
 - 已执行 `spec.py confirm-design` 写入规格指纹 `cc15226b7da47882`；`spec.py check`、`validate.py --strict` 与相对链接核验全部零警告零报错。
 - 建议 Lead 后续统一同步 `HANDOFF.md`（收口 `T011`～`T013` 并登记 `T014`、`T015` 及本日志索引）。
+
+## 受 Lead 授权收口 T011～T013 并同步看板
+
+- 独立核验 `main` 合并产物：`T011` 原型 SHA-256（`b1a789d9ef2963cc2d9909807c7eac15222b8232a8d5045d197afbb9cbbbf8f5`）及双主题各 48 张图集完整；`T012` 改动在写入边界内且公开仓 GitHub Actions `Desktop #50301682062` 五项作业全绿；`T013` 仅改测试且本地实跑 `cargo test --locked -p opskeel-audit`（31/31 通过）。
+- 已将 `T011`、`T012`、`T013` 补写复查收口结论、勾选验收项并置 `done`；同步更新 `HANDOFF.md`（新增决策 #21、刷新目录与 `T011`～`T015` 任务总览、滚动保留最近 10 条交接索引）与 `AGENTS.md`（增补 `docs/desktop-ci.md` 及已确认规格入口，未破坏软链接）。
