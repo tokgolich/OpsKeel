@@ -113,7 +113,7 @@ opskeel/
 ### 4.1 docs/ 归档
 - 9 类：调研、设计、方案、复盘、评测、排错 Runbook、合规风控、路线图、ADR（复盘、Runbook、技术债清单按需启用，不预建空文档）。
 - 命名优先 `YYYYMMDD-主题简称.md` 或稳定主题名；文首写日期、目标与信源；前期保持扁平，超过约 15~20 篇再分子目录。
-- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）、[桌面前端框架详细设计](docs/frontend-shell.md)（首批范围已确认）、[桌面端持续集成](docs/desktop-ci.md)、[ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md) 与 [ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md)（已确认）、[桌面端更新与 Release 发布方案](docs/specs/20261221-desktop-updater/spec.md)（已确认）。
+- 现有文档：`docs/design.md`（产品设计，活文档）、`docs/AGENT-PROTOCOL.md`（协作协议）、`docs/20261212-oss-landscape.md`（竞品与依赖调研）、`docs/20261212-capability-policy-contract.md`（能力与策略契约）、[桌面 UI 基线](docs/ui-design.md)、[产品规划与优先级](docs/product-roadmap.md)（候选扩展须另行批准）、[桌面前端框架详细设计](docs/frontend-shell.md)（首批范围已确认）、[桌面端持续集成](docs/desktop-ci.md)、[桌面端签包发布手册](docs/desktop-release.md)、[ADR-001](docs/20261216-adr-001-safety-rules-and-preview.md) 与 [ADR-002](docs/20261216-adr-002-session-model-and-terminal-boundary.md)（已确认）、[ADR-001 风险回归对比](docs/20261221-risk-adr001-regression.md)、[桌面端更新与 Release 发布方案](docs/specs/20261221-desktop-updater/spec.md)（已实现）。
 - 排除：常驻规范留本文件，进度留 `HANDOFF.md`，代码留源码目录，任何密钥严禁入仓。
 
 ### 4.2 文档先行门禁（A/B/C 三挡）

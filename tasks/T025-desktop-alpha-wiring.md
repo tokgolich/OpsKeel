@@ -1,8 +1,8 @@
 ---
 id: T025
 title: "桌面端 v0.1-alpha 后端真实联调（连接/只读SQL/审批/审计/MCP授权）"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - app/src-tauri/Cargo.toml
   - app/src-tauri/src/
@@ -49,12 +49,12 @@ reviewer:
    - 将 `T014` `canRestart` 回调接到真实审批/活跃请求态（有待处理审批或执行中查询时阻止静默重启，停在 `ready-to-restart` 等待用户确认！）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] Rust 桌面适配层端到端集成测试覆盖本地 SQLite 生产标记沙箱全闭环（场景 C4、B1～B3、C1～C3 后端不变量与零明文凭据泄露）
-- [ ] 前端桥接与逻辑单测覆盖 `revision` 防串数据、审计写失败全局阻断态、`T014` `test:updater`（10/10）与 `T024` `shell.test.mjs`（10/10）全绿
-- [ ] 严格遵守 `xtask check-deps`（`opskeel-app` 仅依赖 `opskeel-core` 与 `opskeel-dispatch`），不新增未批准依赖，无 `TAURI_SIGNING_PRIVATE_KEY` 环境下可编译调试桌面端
-- [ ] `npm --prefix app run typecheck`、`npm --prefix app run test:updater`、`node --test app/src/shell/__tests__/shell.test.mjs`、`npm --prefix app run build`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps`、`npm --prefix app run tauri -- build --debug --no-bundle` 全部通过，验收摘要存入 `outputs/T025/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] Rust 桌面适配层端到端集成测试覆盖本地 SQLite 生产标记沙箱全闭环（场景 C4、B1～B3、C1～C3 后端不变量与零明文凭据泄露）
+- [x] 前端桥接与逻辑单测覆盖 `revision` 防串数据、审计写失败全局阻断态、`T014` `test:updater`（10/10）与 `T024` `shell.test.mjs`（10/10）全绿
+- [x] 严格遵守 `xtask check-deps`（`opskeel-app` 仅依赖 `opskeel-core` 与 `opskeel-dispatch`），不新增未批准依赖，无 `TAURI_SIGNING_PRIVATE_KEY` 环境下可编译调试桌面端
+- [x] `npm --prefix app run typecheck`、`npm --prefix app run test:updater`、`node --test app/src/shell/__tests__/shell.test.mjs`、`npm --prefix app run build`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps`、`npm --prefix app run tauri -- build --debug --no-bundle` 全部通过，验收摘要存入 `outputs/T025/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
@@ -64,3 +64,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜verifier-2（首轮退回 #63 → 复审通过 #65）｜首轮交叉审计拦截审批页倒计时重复扣减与快速切卡竞态、`serde` `Option<Option<T>>` 无法清空可选字段及连接变更未递增 `revision` / 审计乱序 3 项中危缺陷；Author 于 `cb8a7c5f` 全部修复并补齐前后端单测。复审在无私钥环境下独立实跑全部 10 项门禁全绿；合入 `main`（`a4030b4`）后经终局全仓融合回归（含 `T023` MCP Server 共 15 成员与 `target/debug/opskeel-app` 构建）全部通过，同步 `HANDOFF.md` 后置 `done`。

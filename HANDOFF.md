@@ -2,11 +2,11 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-21（antigravity，受 Lead 授权完成 Wave 1～4 核心网关合龙收口：`T007`、`T014`～`T022`、`T024` 全部经独立审查合入 `main` 并置 `done`，新建 `T025` 进入 `T023` + `T025` 终局双线冲刺）
+- **最后更新**：2026-12-22（antigravity，受 Lead 授权完成 `/swarm` 全部 12 项实施收口：`v0.1-alpha` 网关最小切口、审计外部锚点与桌面更新/Release 发布方案全部合入 `main` 并置 `done`）
 - **当前 Lead**：用户
-- **当前阶段**：`v0.1-alpha` 后端底座与核心调度枢纽（`T007` 审计锚点、`T016` 风险 ADR-001 修订与 212 条回归集、`T017` 凭据隔离、`T018` 策略审批、`T019` 脱敏裁剪、`T020` 数据库只读连接层、`T021` 数据库只读能力、`T022` 10 步统一调度流水线）、桌面更新与 Release 发布方案（`T014`、`T015`）及桌面 9 入口离线外壳（`T024`）均已通过独立双审查合并进 `main` 并置 `done`（全仓 281 项测试零失败）。当前仅剩最后两张并行的 `v0.1-alpha` 入口收官卡：`T023`（`opskeel-mcp` MCP Server 默认只读入口）与 `T025`（桌面端 `v0.1-alpha` 后端真实联调）。
+- **当前阶段**：**`v0.1-alpha`（网关最小切口）+ 桌面更新与 GitHub Release 发布方案 + 审计链头外部锚点全部收官！** `T001`～`T025` 全部 25 张任务卡均已 `done` 且合入 `main`（终局全仓 10 项融合回归与无私钥 `target/debug/opskeel-app` 构建全绿，零告警零失败）。下一步可：① 维护者本机执行 `tauri signer generate` 替换开发占位公钥并配置 GitHub Secrets 后试跑首次草稿 Release；② 推送本地 `main` 至远端触发四平台 CI；③ 按[产品规划](docs/product-roadmap.md)启动 `v0.1-beta`（先做 Linux WebKitGTK 性能基线，再推进真交互终端 PTY + 录像、跨连接多标签分屏、SSH 跳板/MFA 与 SQL 事务会话）。
 
-- **前端下一步**：按已确认的[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节范围与[产品规划](docs/product-roadmap.md) v2 切口启动第一张桌面外壳实施卡（`v0.1-alpha` 保留 9 入口浅/深/跟随系统外壳与可用外观设置，首批真实接通连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权管理；跨连接多标签与分屏排入 `v0.1-beta`）。
+- **前端下一步**：`v0.1-alpha` 首批 9 入口外壳（T024）与 5 入口真实联调（T025：连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权）均已落地；下一步进入 `v0.1-beta`（跨连接多标签与分屏、交互终端 `xterm.js`、结果集高频手感与老工具导入）。
 - **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
@@ -39,7 +39,7 @@
 - `.github/workflows/`：`desktop.yml`（只读 PR 检查 + `main`/手动四平台未签名打包 CI）、`release.yml`（Tag/手动触发四平台签包草稿 Release 与 `latest.json`）
 - `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线含 V6 说明）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`desktop-ci.md`（桌面端持续集成说明）、`desktop-release.md`（桌面端签包发布与回滚 Runbook）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002）、`20261221-risk-adr001-regression.md`（212 条风险回归对比报告）、`specs/20261221-desktop-updater/`（桌面端更新与 Release 发布规格与技术设计）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T025 任务卡（仅 `T023`、`T025` 为 `todo`，其余全部 `done`）
+- `tasks/`：T001～T025 任务卡（全部 25 张均已 `done`）
 - `handoff/`：分 Agent 交接日志
 - `samples/`：`samples/risk/golden.json`（212 条风险分级回归用例集）
 - `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`～`outputs/T006/`（各任务验收记录）、`outputs/T008/`（首批交互原型与 30 组浅深色图集）、`outputs/T011/`（V6 完整概念定稿原型与 48 组双主题参考图）
@@ -70,14 +70,14 @@
 | T020-conn-db-readonly | done | antigravity（verifier-1 二轮加固） | `crates/opskeel-conn/`、`outputs/T020/` |
 | T021-caps-db-alpha | done | antigravity（verifier-2 复审加固） | `crates/opskeel-caps/`、`outputs/T021/` |
 | T022-dispatch-pipeline | done | antigravity（verifier-1 复审加固） | `crates/opskeel-dispatch/`、`crates/opskeel-audit/src/event.rs`、`outputs/T022/` |
-| T023-mcp-server-readonly | todo（Wave 4 已解锁） | — | `crates/opskeel-mcp/`、`outputs/T023/` |
+| T023-mcp-server-readonly | done | antigravity（verifier-1 复审加固） | `crates/opskeel-mcp/`、`outputs/T023/` |
 | T024-frontend-shell-impl | done | antigravity（verifier-2 核验） | `app/src/{App.tsx,styles.css,shell/,bridge/,features/}`、`outputs/T024/` |
-| T025-desktop-alpha-wiring | todo（Wave 4 已解锁） | — | `app/src-tauri/{Cargo.toml,src/}`、`app/src/{App.tsx,styles.css,bridge/,features/,shell/}`、`outputs/T025/` |
+| T025-desktop-alpha-wiring | done | antigravity（verifier-2 复审加固） | `app/src-tauri/{Cargo.toml,src/}`、`app/src/{App.tsx,styles.css,bridge/,features/,shell/}`、`outputs/T025/` |
 
 > 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 
 ## 4. 最近交接记录索引（只留最近 10 条，更早的见 `handoff/archive/`）
-- 2026-12-21｜antigravity｜定稿桌面端检查更新与 GitHub Release 发布方案（指纹 `cc15226b7da47882`）、建卡 `T014`/`T015`，并受 Lead 授权核验收口 `T011`～`T013` 与同步看板 → [交接日志](handoff/2026-12-21-antigravity.md)
+- 2026-12-21｜antigravity｜完成桌面更新方案定稿（T014/T015）、收口 T011～T013，并经 `/swarm` 四波并行与双审查完成 `v0.1-alpha` 全部 12 项（T007、T014～T025）合入 `main` 与终局融合验收 → [交接日志](handoff/2026-12-21-antigravity.md)
 - 2026-12-18｜codex｜完成 V6 桌面概念定稿（T011）、公开仓关联与四平台桌面 CI（T012，Run `#50301682062` 全绿）及审计微秒精度回归验证（T013）→ [交接日志](handoff/2026-12-18-codex.md)
 - 2026-12-16｜antigravity｜完成三方产品评审、三轮跨模型文档复审与用户终审，定稿 ADR-001 / ADR-002 并同步契约、开源规划、路线图、设计与看板（零业务代码改动）→ [交接日志](handoff/2026-12-16-antigravity.md)
 - 2026-12-16｜antigravity｜收口合并 T010 / T006 / T005、清理全部遗留 worktree 与分支、修复 audit 1/256 测试隐患并恢复全仓严格校验全绿 → [交接日志](handoff/2026-12-16-antigravity.md)

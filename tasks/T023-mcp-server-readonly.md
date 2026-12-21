@@ -2,7 +2,7 @@
 id: T023
 title: "opskeel-mcp MCP Server 默认只读入口实现"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-mcp/
   - outputs/T023/
@@ -40,7 +40,7 @@ reviewer:
 - [x] 覆盖契约用例 #9（未授权写能力不可见且强调被拒并审计）及撤权后立即失效、桌面未运行拒审测试
 - [x] 本地 SQLite 生产标记沙箱 MCP 端到端测试通过（含脱敏、自动 `LIMIT` 限行、审计按 `grant_id` 可查）
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T023/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

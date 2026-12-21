@@ -18,3 +18,12 @@
 
 - 按用户确认新建 `T016`～`T023` 共 8 张无写入边界冲突的 `v0.1-alpha` 实施卡，记录决策 #22（批准 `toml` `1.2.3+spec-1.1.0` 与 `regex` `1.13.2`；Wave 1 先推 `T014` 释出 `app/` 入口后再建桌面外壳与联调两张卡）并同步更新 `HANDOFF.md`。
 - 随后按 `/swarm` 指令启动 Wave 1 六路并行开发与双审查集群（`T007`、`T014`、`T016`、`T017`、`T018`、`T019`）。
+
+## `/swarm` 四波并行实施收官（T007、T014～T025 共 12 项全合入 `main`）
+
+- Wave 1～4 全部 12 张实施卡均在独立隔离 worktree 开发、经独立审查员（`verifier-1` / `verifier-2`）多轮深度安全审计加固后串行合入 `main`：
+  - **基础防线与审计**：`T007`（审计链头外部锚点防截断）、`T016`（`opskeel-risk` ADR-001 提权分级修订与 6 项绕过加固，`golden.json` 212/212）、`T017`（`opskeel-vault` 钥匙串凭据隔离与连接元数据）、`T018`（`opskeel-policy` 150 组矩阵/TOML 防越界/无人值守/审批队列）、`T019`（`opskeel-redact` 输出/载荷脱敏与 200 行/64 KB 裁剪）。
+  - **连接、能力与枢纽**：`T020`（`opskeel-conn` 三引擎只读连接层与两轮 OOM/超时/词法绕过加固）、`T021`（`opskeel-caps` 首批 4 项数据库能力与估算预览）、`T022`（`opskeel-dispatch` 10 步统一流水线、`AuditDecision::Unattended`、契约 §17 全 12 用例与 MCP 授权/端点哈希 TOCTOU 加固）。
+  - **更新发布、MCP 与桌面联调**：`T014`（Tauri 2 更新器组件与配置分离）、`T015`（GitHub Release 四平台签包草稿发布工作流与 `docs/desktop-release.md`）、`T023`（`opskeel-mcp` 基于 `rmcp 3.16.0` 默认只读 MCP Server 与场景 C4 端到端协议测试）、`T024`（9 入口浅/深/跟随系统离线外壳与 64 屏实测）、`T025`（桌面端 `v0.1-alpha` 24 个 Tauri commands 与首批 5 页真实联调、无私钥 `target/debug/opskeel-app` 构建通过）。
+- 终局合龙后在无私钥环境下实跑全套 10 项门禁全绿，已完成 DoD 三项收口（更新 `spec.md`、`AGENTS.md`、`HANDOFF.md` 与全部任务卡）。
+- 待维护者手动跟进项：正式发布前本机运行 `tauri signer generate` 替换 `app/src-tauri/tauri.conf.json` 开发占位公钥并配置 GitHub Secrets（见 `docs/desktop-release.md`）；推送本地 `main` 需经用户显式指令。
