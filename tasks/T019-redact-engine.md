@@ -1,8 +1,8 @@
 ---
 id: T019
 title: "opskeel-redact 结果集与载荷脱敏及体量裁剪层"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-redact/
   - outputs/T019/
@@ -32,11 +32,11 @@ reviewer:
 **架构约束**：严禁依赖除 `opskeel-core` 以外的内部 crate（受 `xtask check-deps` 守护）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] `regex` 依赖已获用户确认后再引入；列名规则、值正则规则、连接级覆盖规则均有全面单元测试（含表格、JSON、文本三类 `OutputBody`）
-- [ ] 覆盖契约用例 #10（含 `password` 列结果发给非人工主体为 `***`、人工保持原值）与用例 #11（载荷脱敏不残留密码/私钥/JWT/AK）
-- [ ] 体量裁剪测试验证超 200 行与超 64 KB 时截断准确且 UTF-8 字符边界安全不 panic，并附截断摘要
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T019/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] `regex` 依赖已获用户确认后再引入；列名规则、值正则规则、连接级覆盖规则均有全面单元测试（含表格、JSON、文本三类 `OutputBody`）
+- [x] 覆盖契约用例 #10（含 `password` 列结果发给非人工主体为 `***`、人工保持原值）与用例 #11（载荷脱敏不残留密码/私钥/JWT/AK）
+- [x] 体量裁剪测试验证超 200 行与超 64 KB 时截断准确且 UTF-8 字符边界安全不 panic，并附截断摘要
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T019/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -46,3 +46,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-2（独立隔离工作区核验，消息板 #25）｜已独立检出 `2afda9e2` 核验 `write_scope`、已批准 `regex` 依赖边界、列名/值正则/连接级规则优先级、主体分流与审计载荷脱敏（用例 #10/#11）及 200 行/64 KB UTF-8 安全裁剪；实跑 `fmt` / `clippy -D warnings` / `cargo test --workspace`（130/130，其中 `opskeel-redact` 29/29）/ `xtask check-deps` 全绿。代码已合入 `main`（`770e31a`），待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。

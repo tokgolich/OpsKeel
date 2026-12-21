@@ -1,8 +1,8 @@
 ---
 id: T014
 title: "桌面端接入 Tauri 2 检查更新与交互升级组件"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - app/src-tauri/Cargo.toml
   - app/src-tauri/tauri.conf.json
@@ -37,12 +37,12 @@ reviewer:
 4. 前端独立复用模块：`app/src/updater/` 封装状态机与展示组件（启动静默检查、手动检查、新版本弹窗/提示条、手动点击后下载进度、安装重启与 `canRestart` 拦截钩子、稍后提醒、纯浏览器与离线安全降级），并在 `app/src/App.tsx` 挂载验证；便于后续无缝迁入 9 入口桌面外壳的「顶栏通知」与「设置 → 关于」。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 如填写了 `spec:`：逐条满足对应规格的验收标准（AC-1～AC-5），并在进度记录中写明每条 AC 的验证结果
-- [ ] 前端单元测试覆盖状态机全部关键分支（发现更新不自动下载、用户确认下载与进度、稍后提醒、离线/预览态降级、防并发重入）
-- [ ] Rust 单元测试覆盖更新端点 HTTPS 校验，且实测验签失败/篡改包被硬拒绝（不覆盖本地文件）
-- [ ] 无 `TAURI_SIGNING_PRIVATE_KEY` 环境下，`typecheck`、`npm --prefix app run build`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps`、`cd app && cargo tauri build --debug --no-bundle` 全部通过，验收摘要存入 `outputs/T014/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 如填写了 `spec:`：逐条满足对应规格的验收标准（AC-1～AC-5），并在进度记录中写明每条 AC 的验证结果
+- [x] 前端单元测试覆盖状态机全部关键分支（发现更新不自动下载、用户确认下载与进度、稍后提醒、离线/预览态降级、防并发重入）
+- [x] Rust 单元测试覆盖更新端点 HTTPS 校验，且实测验签失败/篡改包被硬拒绝（不覆盖本地文件）
+- [x] 无 `TAURI_SIGNING_PRIVATE_KEY` 环境下，`typecheck`、`npm --prefix app run build`、`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps`、`cd app && cargo tauri build --debug --no-bundle` 全部通过，验收摘要存入 `outputs/T014/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
@@ -55,3 +55,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-1（独立隔离工作区核验，消息板 #24）｜已独立检出 `f1c54c7c` 核验 `write_scope`、已批准依赖、官方源 `package-lock.json`、零私钥残留、`tauri.release.conf.json` 配置分离与最小权限，并逐条核验 `spec.md` AC-1～AC-5（含真实 `tauri-plugin-updater` 验签与 1 字节篡改拒签）；无私钥环境实跑前端 `typecheck`/`test:updater`（10/10）/`build`、Rust `fmt`/`clippy`/`test`（108/108）/`check-deps` 与 `tauri build --debug --no-bundle` 全绿。代码已合入 `main`（`8ea0848`），正式发版前仅须由维护者替换 `tauri.conf.json` 开发占位公钥，按用户 2026-12-21 授权收口置 `done` 以解锁 `T015` 及桌面 9 入口外壳实施卡。
