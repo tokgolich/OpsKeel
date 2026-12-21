@@ -7,6 +7,7 @@
 //! - 无桌面审批在线时，需审批调用由 `Dispatcher` 拒绝并落审计；
 //! - `audit` 与 `mcp grants` 仅经 `Dispatcher` 公开只读门面执行，绝不暴露写接口或凭据读取。
 
+use std::io::Read as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -716,21 +717,38 @@ fn execute_mcp(dispatcher: &Dispatcher, action: &McpAction) -> Result<CommandOut
 // ========================================================================= 本地受限文件读写
 
 fn read_bounded_utf8(path: &Path, context: &str) -> Result<String, CliError> {
-    let meta = std::fs::metadata(path).map_err(|source| CliError::Io {
-        context: format!("{context}（无法访问 `{}`）", path.display()),
+    read_bounded_utf8_with_limit(path, context, MAX_LOCAL_INPUT_BYTES)
+}
+
+fn read_bounded_utf8_with_limit(
+    path: &Path,
+    context: &str,
+    max_bytes: u64,
+) -> Result<String, CliError> {
+    let file = std::fs::File::open(path).map_err(|source| CliError::Io {
+        context: format!("{context}（无法打开 `{}`）", path.display()),
         source,
     })?;
-    if meta.len() > MAX_LOCAL_INPUT_BYTES {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|source| CliError::Io {
+            context: format!("{context}（读取 `{}` 失败）", path.display()),
+            source,
+        })?;
+    if (buf.len() as u64) > max_bytes {
         return Err(CliError::InvalidArg(format!(
-            "文件 `{}` 体积 {} 字节超过单次允许上限 {} 字节",
+            "文件 `{}` 体积超过单次允许上限 {} 字节",
             path.display(),
-            meta.len(),
-            MAX_LOCAL_INPUT_BYTES
+            max_bytes
         )));
     }
-    std::fs::read_to_string(path).map_err(|source| CliError::Io {
-        context: format!("{context}（读取 `{}` 失败）", path.display()),
-        source,
+    String::from_utf8(buf).map_err(|e| {
+        CliError::InvalidArg(format!(
+            "文件 `{}` 不是合法 UTF-8 文本：{e}",
+            path.display()
+        ))
     })
 }
 
@@ -747,4 +765,48 @@ fn write_output_file(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
         context: format!("写入输出文件 `{}` 失败", path.display()),
         source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::error::EXIT_ARG_OR_CONN;
+
+    #[test]
+    fn read_bounded_utf8_enforces_size_limit_and_validates_utf8() {
+        let dir = std::env::temp_dir().join(format!("opskeel-cli-bounded-{}", Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+
+        let exact_path = dir.join("exact.txt");
+        std::fs::write(&exact_path, "12345678").expect("写入 exact.txt 失败");
+        let content = read_bounded_utf8_with_limit(&exact_path, "测试", 8).expect("恰好上限应通过");
+        assert_eq!(content, "12345678");
+
+        let over_path = dir.join("over.txt");
+        std::fs::write(&over_path, "123456789").expect("写入 over.txt 失败");
+        let over_err =
+            read_bounded_utf8_with_limit(&over_path, "测试", 8).expect_err("超过上限必须拒绝");
+        assert_eq!(over_err.exit_code(), EXIT_ARG_OR_CONN);
+        assert_eq!(over_err.error_code(), "invalid_argument");
+
+        let non_utf8_path = dir.join("binary.bin");
+        std::fs::write(&non_utf8_path, [0xff_u8, 0xfe, 0x00, 0x80]).expect("写入 binary.bin 失败");
+        let utf8_err = read_bounded_utf8_with_limit(&non_utf8_path, "测试", 64)
+            .expect_err("非法 UTF-8 必须拒绝");
+        assert_eq!(utf8_err.exit_code(), EXIT_ARG_OR_CONN);
+        assert_eq!(utf8_err.error_code(), "invalid_argument");
+
+        #[cfg(unix)]
+        {
+            let dev_zero = Path::new("/dev/zero");
+            if dev_zero.exists() {
+                let err = read_bounded_utf8_with_limit(dev_zero, "测试特殊文件", 64)
+                    .expect_err("/dev/zero 必须被流式上限立即阻断");
+                assert_eq!(err.exit_code(), EXIT_ARG_OR_CONN);
+                assert_eq!(err.error_code(), "invalid_argument");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

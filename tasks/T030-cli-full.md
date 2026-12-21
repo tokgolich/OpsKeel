@@ -43,6 +43,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在分支 `agent/antigravity/T030` 完成 `opskeel-cli` 完整子命令树（`db`/`redis`/`ssh`/`sftp`/`audit`/`mcp` 共 6 域 19 动作与全局 `--json`/`--data-dir`/`--timeout-secs`）、`Principal::Cli { tty }` 自动主体统一经 `Dispatcher` 调度、人类表格与 `--json` 机器可读输出、0/2/3/4 退出码映射及本地 SQLite 生产标记沙箱端到端测试；全仓 `fmt`/`clippy`/`test`（308 passed, 0 failed, 2 ignored）与 `xtask check-deps` 全绿，实跑记录写入 `outputs/T030/acceptance-run.txt`，待独立复查。
+- 2026-12-22｜antigravity｜按复审意见（板 #80）逐项修复并加固：① `rfc3339::parse_rfc3339` 增设 `is_ascii()` 守卫消除非 ASCII 多字节切片 panic；② `open_dispatcher` 改用 `symlink_metadata` 确保悬空软链/目录/权限受限/非法 `policy.toml` 一律 fail-closed 返回退出码 3；③ `read_bounded_utf8` 改用单句柄 `File::open` + `Read::take(max + 1)` 限长读入防 TOCTOU 与 FIFO/设备 OOM；④ 补齐 `PrincipalKindArg` snake_case 别名、跨平台缺失锚点路径及全套回归测试。复验全仓 `fmt`/`clippy`/`test`（309 passed, 0 failed, 2 ignored）与 `xtask check-deps` 全绿，已刷新 `outputs/T030/acceptance-run.txt` 提请复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

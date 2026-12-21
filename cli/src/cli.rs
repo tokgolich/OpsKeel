@@ -545,10 +545,13 @@ pub enum PrincipalKindArg {
     /// 桌面端人工操作。
     Human,
     /// 内置 Agent。
+    #[value(alias = "builtin_agent")]
     BuiltinAgent,
     /// ACP 外部 Agent。
+    #[value(alias = "acp_agent")]
     AcpAgent,
     /// MCP 外部客户端。
+    #[value(alias = "mcp_client")]
     McpClient,
     /// 命令行入口。
     Cli,
@@ -829,6 +832,27 @@ mod tests {
                 "denied",
                 "--limit",
                 "20",
+            ],
+            &[
+                "opskeel",
+                "audit",
+                "search",
+                "--principal-kind",
+                "builtin_agent",
+            ],
+            &[
+                "opskeel",
+                "audit",
+                "search",
+                "--principal-kind",
+                "acp_agent",
+            ],
+            &[
+                "opskeel",
+                "audit",
+                "search",
+                "--principal-kind",
+                "mcp_client",
             ],
             &["opskeel", "audit", "verify", "--json"],
             &[

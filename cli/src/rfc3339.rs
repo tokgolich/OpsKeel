@@ -7,6 +7,9 @@ use opskeel_dispatch::OffsetDateTime;
 /// 解析 RFC 3339 时间戳文本（支持 `Z`/`z` 或 `±HH:MM` 偏移量，以及可选小数秒）并归一化为 UTC [`OffsetDateTime`]。
 pub fn parse_rfc3339(input: &str) -> Result<OffsetDateTime, String> {
     let s = input.trim();
+    if !s.is_ascii() {
+        return Err(format!("时间戳 `{input}` 包含非法非 ASCII 字符"));
+    }
     let bytes = s.as_bytes();
     // 最短合法形式：`YYYY-MM-DDTHH:MM:SSZ`（20 字节）
     if bytes.len() < 20 {
@@ -160,6 +163,9 @@ mod tests {
             "2026-12-22T10:00:00",
             "2026-12-22T10:00:00.Z",
             "2026-12-22T10:00:00+25:00",
+            "2026-12-22T10:00:1中",
+            "2026-12-22T10:00:00中",
+            "中文2026-12-22T10:00:00Z",
         ] {
             assert!(parse_rfc3339(bad).is_err(), "{bad:?} 应被拒绝");
         }

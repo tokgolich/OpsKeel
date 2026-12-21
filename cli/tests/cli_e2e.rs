@@ -729,16 +729,50 @@ async fn exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_wa
     let missing_sql_val = parse_stdout_json(&missing_sql);
     assert_eq!(missing_sql_val["error"]["code"], "invalid_argument");
 
-    let missing_anchor = sb.run_bin(&[
-        "audit",
-        "anchor-verify",
-        "/nonexistent/opskeel-anchor-missing.json",
-        "--json",
-    ]);
+    let missing_anchor_path = sb.data_dir.join("missing-anchor.json");
+    let missing_anchor_str = missing_anchor_path.to_string_lossy().to_string();
+    let missing_anchor = sb.run_bin(&["audit", "anchor-verify", &missing_anchor_str, "--json"]);
     assert_eq!(
         missing_anchor.status.code(),
         Some(i32::from(EXIT_ARG_OR_CONN))
     );
+
+    // 退出码 2：含多字节中文的非法 RFC 3339 时间戳绝不能 panic，须返回合法 --json 错误
+    let non_ascii_ts = sb.run_bin(&[
+        "audit",
+        "search",
+        "--since",
+        "2026-12-22T10:00:1中",
+        "--json",
+    ]);
+    assert_eq!(
+        non_ascii_ts.status.code(),
+        Some(i32::from(EXIT_ARG_OR_CONN))
+    );
+    let non_ascii_val = parse_stdout_json(&non_ascii_ts);
+    assert_eq!(non_ascii_val["ok"], false);
+    assert_eq!(non_ascii_val["error"]["code"], "invalid_argument");
+
+    // 退出码 2：非 UTF-8 本地导入文件返回 invalid_argument
+    let bad_utf8_file = sb.data_dir.join("bad-utf8.sql");
+    std::fs::write(&bad_utf8_file, [0xff_u8, 0xfe, 0x00, 0x80]).expect("写入非 UTF-8 夹具失败");
+    let bad_utf8_str = bad_utf8_file.to_string_lossy().to_string();
+    let bad_utf8_out = sb.run_bin(&[
+        "db",
+        "import",
+        "--conn",
+        "prod-sqlite",
+        "--input",
+        &bad_utf8_str,
+        "--json",
+    ]);
+    assert_eq!(
+        bad_utf8_out.status.code(),
+        Some(i32::from(EXIT_ARG_OR_CONN))
+    );
+    let bad_utf8_val = parse_stdout_json(&bad_utf8_out);
+    assert_eq!(bad_utf8_val["ok"], false);
+    assert_eq!(bad_utf8_val["error"]["code"], "invalid_argument");
 
     // 退出码 4：Wave B/C 尚未注册的扩展能力（redis / ssh / sftp / db.edit_rows / db.export / db.import）
     // 全部走 Dispatcher::invoke，记入 meta.unknown 审计并返回 unknown_capability
@@ -930,6 +964,73 @@ decision = "allow"
     );
     let bad_policy_val = parse_stdout_json(&bad_policy_out);
     assert_eq!(bad_policy_val["error"]["code"], "policy_config_error");
+
+    // 退出码 3（fail-closed）：policy.toml 为语法非法 TOML、目录或悬空软链时均绝不可静默回退
+    let syntax_err_sb = SandboxDir::new("syntax-policy");
+    std::fs::write(
+        syntax_err_sb.child("policy.toml"),
+        "[[rule]\nnot valid toml",
+    )
+    .expect("写入非法 TOML 失败");
+    let syntax_out = Command::new(env!("CARGO_BIN_EXE_opskeel"))
+        .env("OPSKEEL_MEMORY_SECRETS", "1")
+        .arg("--data-dir")
+        .arg(syntax_err_sb.path())
+        .args(["db", "list", "--json"])
+        .output()
+        .expect("启动 opskeel 失败");
+    assert_eq!(
+        syntax_out.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL))
+    );
+    assert_eq!(
+        parse_stdout_json(&syntax_out)["error"]["code"],
+        "policy_config_error"
+    );
+
+    let dir_policy_sb = SandboxDir::new("dir-policy");
+    std::fs::create_dir(dir_policy_sb.child("policy.toml")).expect("创建 policy.toml 目录失败");
+    let dir_policy_out = Command::new(env!("CARGO_BIN_EXE_opskeel"))
+        .env("OPSKEEL_MEMORY_SECRETS", "1")
+        .arg("--data-dir")
+        .arg(dir_policy_sb.path())
+        .args(["db", "list", "--json"])
+        .output()
+        .expect("启动 opskeel 失败");
+    assert_eq!(
+        dir_policy_out.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL))
+    );
+    assert_eq!(
+        parse_stdout_json(&dir_policy_out)["error"]["code"],
+        "policy_config_error"
+    );
+
+    #[cfg(unix)]
+    {
+        let dangling_sb = SandboxDir::new("dangling-policy");
+        std::os::unix::fs::symlink(
+            dangling_sb.child("does-not-exist.toml"),
+            dangling_sb.child("policy.toml"),
+        )
+        .expect("创建悬空软链失败");
+        let dangling_out = Command::new(env!("CARGO_BIN_EXE_opskeel"))
+            .env("OPSKEEL_MEMORY_SECRETS", "1")
+            .arg("--data-dir")
+            .arg(dangling_sb.path())
+            .args(["db", "list", "--json"])
+            .output()
+            .expect("启动 opskeel 失败");
+        assert_eq!(
+            dangling_out.status.code(),
+            Some(i32::from(EXIT_POLICY_OR_APPROVAL)),
+            "悬空 policy.toml 软链必须 fail-closed 拒执行"
+        );
+        assert_eq!(
+            parse_stdout_json(&dangling_out)["error"]["code"],
+            "policy_config_error"
+        );
+    }
 }
 
 #[tokio::test]

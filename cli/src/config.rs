@@ -153,7 +153,14 @@ pub async fn open_dispatcher(paths: &DataPaths) -> Result<Dispatcher, CliError> 
     })?;
 
     let mut config = DispatcherConfig::default();
-    if paths.policy_toml.exists() {
+    // 严格 fail-closed：使用 symlink_metadata 仅在明确 NotFound 时视为未配置；
+    // 悬空软链、目录、权限受限（PermissionDenied）或路径循环（ELOOP）均交给 PolicyConfig::from_toml_file 报错（退出码 3）。
+    let should_load_policy = match std::fs::symlink_metadata(&paths.policy_toml) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    };
+    if should_load_policy {
         let policy_cfg = PolicyConfig::from_toml_file(&paths.policy_toml)
             .map_err(opskeel_dispatch::DispatchError::from)?;
         config.policy_config = Some(policy_cfg);
