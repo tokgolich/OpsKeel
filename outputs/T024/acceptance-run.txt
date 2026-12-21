@@ -1,0 +1,74 @@
+# T024 验收实测记录（桌面端 9 入口浅/深/跟随系统离线外壳与外观设置）
+
+- 日期：2026-12-21
+- 分支：`agent/antigravity/T024`
+- 运行环境：macOS · Node v26.13.0 · Vite 8.4.2 · React 19.3.1 · TypeScript 7.0.2 · Headless Google Chrome（CDP 实测，浏览器预览运行时）
+
+## 1. 工程检查与自动化测试命令结果
+
+1. `npm --prefix app run typecheck` (`tsc -b`)
+   - 结果：PASS（0 errors）
+2. `npm --prefix app run test:updater` (`node --test src/updater/__tests__/controller.test.mjs`)
+   - 结果：PASS（10/10 通过，T014 更新器单测零破坏）
+3. `node --test app/src/shell/__tests__/shell.test.mjs`
+   - 结果：PASS（10/10 通过，覆盖 PreferencesV1 白名单/首次浅色/损坏兜底、1390/1360/1151/1030/1001/800 断点状态机、安全路由哈希、快速访问过滤与键盘护栏、运行时版本读取失败不硬编码）
+4. `npm --prefix app run build` (`tsc -b && vite build`)
+   - 结果：PASS（产出 `dist/index.html` 0.39 kB、`dist/assets/*.css` 33.50 kB、`dist/assets/*.js` 366.84 kB）
+5. `cargo test --locked --workspace`
+   - 结果：PASS（全部 15 个 workspace crate 单测、集成测试与 doc-tests 通过）
+6. `cargo run --locked -p xtask -- check-deps`
+   - 结果：PASS（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
+7. Tauri API 边界核验（`grep -rn "@tauri-apps/" app/src/`）
+   - 结果：PASS（仅 `app/src/bridge/runtime.ts` 与既有 `app/src/updater/tauriAdapter.ts` 调用 `@tauri-apps/*`，业务页面与 `shell/` 零直调）
+
+## 2. A1～A4 逐项核验结果（单测 + Headless Chrome CDP 实机 DOM 校验）
+
+### A1：外观首启浅色、切换持久化、跟随系统与损坏兜底
+- 清除 `localStorage` 后在模拟深色系统（`prefers-color-scheme: dark`）下冷启动：
+  - `document.documentElement.dataset.theme === "light"`
+  - 主背景 `rgb(255, 255, 255)` (`#ffffff`)、导航栏 `rgb(245, 247, 251)` (`#f5f7fb`)
+  - 顶栏实测高 `53px`、底栏实测高 `26px`
+- 在「设置 → 外观」切换深色并强制刷新重载：
+  - 恢复 `data-theme="dark"`，主背景 `rgb(20, 25, 35)` (`#141923`)、导航栏 `rgb(16, 21, 30)` (`#10151e`)
+- 切换「跟随系统」并动态切换系统媒体特性 `light` / `dark`：
+  - `dataset.theme` 实时在 `light` 与 `dark` 之间切换
+- 顶栏快捷切换按钮点击后按当前实际颜色落到相反固定模式，并同步更新 `opskeel.preferences.v1` 与设置单选态
+- 向 `localStorage["opskeel.preferences.v1"]` 写入损坏 JSON（`{broken-json`）并重启：
+  - 应用不崩溃，按默认浅色安全启动，顶部与外观设置区显示明确告警提示条
+- 白名单与不可写存储（纯逻辑单测覆盖）：
+  - 剥离 `apiKey` / `password` 等非白名单键，绝不持久化敏感字段；`setItem` 抛异常时本次会话即时生效并给出提示
+
+### A2：双主题 × 双尺寸（1200×800 / 800×600）全入口与设置 7 分区走查
+- 覆盖矩阵：`light @ 1200×800`、`light @ 800×600`、`dark @ 1200×800`、`dark @ 800×600`
+- 每个组合下逐一点击全部 9 个一级入口（工作台、连接管理、数据库、服务器、AI 助手、操作审批、审计日志、MCP 访问、设置）及全部 7 个设置分区（外观、通用、AI 与模型、安全与策略、编辑器与终端、快捷键、关于 OpsKeel），共 4 × 16 = 64 屏实测：
+  - 导航顺序与设置分区顺序严格符合 `docs/frontend-shell.md` §2 基线
+  - 全部 64 屏均满足 `document.documentElement.scrollWidth <= window.innerWidth`（零全窗口横向溢出）
+  - 全部过程零未捕获控制台异常（`consoleErrors: []`）
+
+### A3：AI 侧栏断点切换（1390/1389、1030/1029、800）、结果区横向滚动与焦点/导航恢复
+- 打开数据库页并点击顶栏「AI 助手」按钮展开侧栏，依次改变窗口宽度：
+  - `1390px`：`aiMode=docked`，左栏保持展开 `220px`，资源栏 `186px`，无横向溢出
+  - `1389px`：`aiMode=docked`，左栏临时自动收起 `62px`，资源栏 `186px`，无横向溢出
+  - `1030px`：`aiMode=docked`，左栏 `62px`，资源栏 `186px`，无横向溢出
+  - `1029px`：`aiMode=overlay`（右侧覆盖），左栏 `62px`，资源栏 `188px`，无横向溢出
+  - `800px`：`aiMode=overlay`（右侧覆盖），左栏图标导航 `62px`，资源栏 `177px`，无横向溢出
+- 在 `1030×800` 并排状态下验证 `.ok-results-scroll` 结果区局部横向滚动：
+  - `scrollWidth=680 > clientWidth=527`，滚动至最右后末列表头（`数据来源状态`）完整进入可视区，同时全窗口零横向溢出
+- 回到 `1200×800` 按 `Esc` 关闭 AI 侧栏：
+  - 左栏自动恢复用户展开偏好（`204px`），焦点还原至 `aria-controls="opskeel-ai-sidebar"` 原触发按钮
+
+### A4：快速访问、键盘导航、浏览器预览与无伪造状态、T014 更新器集成
+- 浏览器预览态：顶栏明确展示「浏览器预览」标签，底栏显示「浏览器预览 | 预览态（无桌面版本）」，工作台与「设置 → 关于 OpsKeel」均诚实说明预览模式与「尚未接入」服务依赖，无任何伪造连接、审批数字、查询结果或模型响应
+- 桌面端版本读取失败（由 `shell.test.mjs` 注入失败 adapter 实测）：返回 `status="error"`（`VERSION_READ_FAILED`）并在 UI 展示失败文案，不硬编码 `0.1.0`
+- 快速访问（`Cmd/Ctrl + K`）：
+  - 仅索引已有页面、设置分区与本地安全操作，不含伪造连接
+  - 输入不匹配词显示「没有匹配的页面或本地操作」空态
+  - 输入「连接管理」并按 `Enter` 准确跳转至连接管理页
+- 新建连接（`Cmd/Ctrl + N`）：
+  - 支持 PostgreSQL / MySQL / SQLite / Redis / SSH 五类表单，切换类型清空不适用字段，本地校验可用，凭据输入与「测试连接 / 保存连接」均诚实禁用；按 `Esc` 关闭弹窗并还原焦点
+- T014 更新组件集成：
+  - `useUpdater` 挂载于外壳顶层，`<UpdateBanner />` 接入顶栏全局通知区与通知抽屉，`<UpdateCheckControl />` 接入「设置 → 关于 OpsKeel」（浏览器态实测展示「仅桌面端支持检查更新」与「查看历史版本」链接）
+
+## 3. 范围与未改动约束核验
+- 仅改动 `app/src/App.tsx`、`app/src/styles.css`、`app/src/bridge/`、`app/src/shell/`、`app/src/features/`、`outputs/T024/acceptance-run.txt` 与 `tasks/T024-frontend-shell-impl.md` 进度记录。
+- 未改动 `app/package.json`、`app/package-lock.json`、`app/src/updater/`、`app/src-tauri/`、`HANDOFF.md`、`AGENTS.md`；未新增第三方依赖；未勾选任务卡验收复选框。

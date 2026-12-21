@@ -43,6 +43,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T024` 完成 `app/src/bridge/`、`app/src/shell/`、`app/src/features/`、`app/src/App.tsx` 与 `app/src/styles.css` 实施，集成 T014 更新器组件；已通过 `typecheck`、`test:updater`（10/10）、`shell.test.mjs`（10/10）、`build`、`cargo test --locked --workspace`、`xtask check-deps` 及 Headless Chrome A1～A4 实测（详见 `outputs/T024/acceptance-run.txt`），待 Reviewer 独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
