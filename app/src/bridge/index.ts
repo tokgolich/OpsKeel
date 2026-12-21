@@ -2,9 +2,12 @@ export {
   AUDIT_WRITE_FAILED_BANNER,
   BROWSER_PREVIEW_BACKEND_REASON,
   canRestartForUpdate,
+  computeRemainingMs,
   createDesktopClient,
+  createLatestRequestGuard,
   createRevisionGuard,
   EVENT_APPROVAL_CHANGED,
+  hasAnyExpiredApproval,
   mapConnectionDto,
   normalizeBridgeError,
 } from "./desktopClient";
@@ -12,6 +15,7 @@ export type {
   BridgeCallResult,
   DesktopClient,
   DesktopIpcAdapter,
+  LatestRequestGuard,
   RequestToken,
   RevisionGuard,
 } from "./desktopClient";

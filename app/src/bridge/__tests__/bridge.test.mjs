@@ -4,8 +4,11 @@ import {
   AUDIT_WRITE_FAILED_BANNER,
   BROWSER_PREVIEW_BACKEND_REASON,
   canRestartForUpdate,
+  computeRemainingMs,
   createDesktopClient,
+  createLatestRequestGuard,
   createRevisionGuard,
+  hasAnyExpiredApproval,
   normalizeBridgeError,
 } from "../desktopClient.ts";
 
@@ -230,5 +233,56 @@ describe("QuickAccess 联调：仅索引后端返回的真实连接摘要", () =
       connectionRef: "01900000-0000-7000-8000-000000000010",
       kind: "sqlite",
     });
+  });
+});
+
+describe("审批倒计时独立锚点与快速切卡 / 审计乱序守卫", () => {
+  it("详情倒计时基于独立获取锚点计算，绝不重复扣减列表快照到点开详情之间的耗时", () => {
+    // 列表在 t=0 收到 5 分钟（300_000ms）剩余时长
+    const listAnchorMs = 1_000_000;
+    // 2.5 分钟（150_000ms）后用户点开详情，后端实时返回剩余 150_000ms
+    const detailAnchorMs = listAnchorMs + 150_000;
+    const detailServerRemainingMs = 150_000;
+
+    // 紧接着 1 秒后（t = detailAnchorMs + 1000）渲染详情倒计时：应剩余 149_000ms，而非被误判归零过期
+    const detailRemain = computeRemainingMs(
+      detailServerRemainingMs,
+      detailAnchorMs,
+      detailAnchorMs + 1_000,
+    );
+    assert.equal(detailRemain, 149_000);
+
+    // 若列表中有某条在 300_000ms 后归零，hasAnyExpiredApproval 返回 true 触发节流刷新
+    assert.equal(
+      hasAnyExpiredApproval(
+        [{ remainingMs: 300_000 }],
+        listAnchorMs,
+        listAnchorMs + 299_000,
+      ),
+      false,
+    );
+    assert.equal(
+      hasAnyExpiredApproval(
+        [{ remainingMs: 300_000 }],
+        listAnchorMs,
+        listAnchorMs + 300_000,
+      ),
+      true,
+    );
+  });
+
+  it("createLatestRequestGuard 拦截审批快速切卡与审计筛选并发时的晚返回旧响应", () => {
+    const guard = createLatestRequestGuard();
+    const seqA = guard.next();
+    assert.equal(guard.isLatest(seqA), true);
+
+    // 快速切到卡片 B（或切换新审计筛选）
+    const seqB = guard.next();
+    assert.equal(guard.isLatest(seqA), false, "晚返回的 A 响应必须丢弃");
+    assert.equal(guard.isLatest(seqB), true);
+
+    // 卡片消失 / 页面卸载调用 invalidate：B 同样失效
+    guard.invalidate();
+    assert.equal(guard.isLatest(seqB), false);
   });
 });

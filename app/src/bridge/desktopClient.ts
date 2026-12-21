@@ -147,6 +147,57 @@ export function canRestartForUpdate(state: {
   return state.pendingApprovalCount <= 0 && state.activeRequestCount <= 0;
 }
 
+/**
+ * 基于独立获取时刻锚点计算审批剩余毫秒数（避免将列表锚点误用于稍后拉取的详情，防止重复扣减导致提前过期）。
+ */
+export function computeRemainingMs(
+  initialRemainingMs: number,
+  anchorEpochMs: number,
+  nowEpochMs: number,
+): number {
+  const elapsed = Math.max(0, nowEpochMs - anchorEpochMs);
+  return Math.max(0, initialRemainingMs - elapsed);
+}
+
+/**
+ * 判断待审批快照中是否已有至少一项倒计时归零，需向后端刷新清理自然过期项。
+ */
+export function hasAnyExpiredApproval(
+  items: readonly { remainingMs: number }[],
+  listAnchorEpochMs: number,
+  nowEpochMs: number,
+): boolean {
+  return items.some(
+    (item) => computeRemainingMs(item.remainingMs, listAnchorEpochMs, nowEpochMs) === 0,
+  );
+}
+
+export interface LatestRequestGuard {
+  next(): number;
+  isLatest(seq: number): boolean;
+  invalidate(): void;
+}
+
+/**
+ * 轻量级单调递增请求序号守卫：
+ * 用于审批详情快速切卡、审计检索快速切换筛选等异步场景，丢弃晚返回的旧响应，卸载或切走时 `invalidate()` 一键失效。
+ */
+export function createLatestRequestGuard(): LatestRequestGuard {
+  let currentSeq = 0;
+  return {
+    next() {
+      currentSeq += 1;
+      return currentSeq;
+    },
+    isLatest(seq: number) {
+      return seq === currentSeq;
+    },
+    invalidate() {
+      currentSeq += 1;
+    },
+  };
+}
+
 export interface RequestToken {
   targetRef: string | null;
   revision: number;

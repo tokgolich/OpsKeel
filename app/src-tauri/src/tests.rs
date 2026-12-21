@@ -947,3 +947,68 @@ async fn e2e_c3_mcp_instant_revoke_ssh_import_and_batch_env_change() {
 
     backend.shutdown().await;
 }
+
+/// 回归测试：`UpdateConnectionInput` 双层 `Option<Option<T>>` 反序列化必须区分
+/// 「显式传 `null`（清空字段）」与「省略字段（保留原值）」。
+#[tokio::test]
+async fn update_connection_double_option_clears_explicit_null_and_preserves_omitted_fields() {
+    let backend =
+        DesktopBackend::open_in_memory("desktop-patch", DispatcherConfig::default(), None)
+            .await
+            .expect("初始化内存后端失败");
+
+    let created = backend
+        .create_connection(CreateConnectionInput {
+            name: "sandbox-pg-patch".to_owned(),
+            kind: ConnectionKind::Postgres,
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(5432),
+            database: Some("orders_db".to_owned()),
+            username: Some("readonly_user".to_owned()),
+            file_path: None,
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .expect("创建测试连接失败");
+
+    // 显式清空 database 与 port，同时省略 host 与 username
+    let patch_json = json!({
+        "connectionId": created.connection_ref,
+        "database": null,
+        "port": null
+    });
+    let parsed: UpdateConnectionInput =
+        serde_json::from_value(patch_json).expect("反序列化 UpdateConnectionInput 失败");
+    assert_eq!(
+        parsed.database,
+        Some(None),
+        "显式 null 必须反序列化为 Some(None)"
+    );
+    assert_eq!(
+        parsed.port,
+        Some(None),
+        "显式 null 必须反序列化为 Some(None)"
+    );
+    assert_eq!(parsed.host, None, "省略字段必须保持外层 None");
+    assert_eq!(parsed.username, None, "省略字段必须保持外层 None");
+
+    let updated = backend
+        .update_connection(parsed)
+        .await
+        .expect("执行 update_connection 清空可选字段失败");
+    assert_eq!(updated.database, None, "database 应已被清空");
+    assert_eq!(updated.port, None, "port 应已被清空");
+    assert_eq!(
+        updated.host.as_deref(),
+        Some("127.0.0.1"),
+        "省略的 host 应保持原值"
+    );
+    assert_eq!(
+        updated.username.as_deref(),
+        Some("readonly_user"),
+        "省略的 username 应保持原值"
+    );
+
+    backend.shutdown().await;
+}

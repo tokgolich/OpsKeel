@@ -11,6 +11,7 @@ import {
   BROWSER_PREVIEW_BACKEND_REASON,
   BROWSER_PREVIEW_VERSION_REASON,
   canRestartForUpdate,
+  createLatestRequestGuard,
   createRevisionGuard,
   desktopClient,
   detectRuntime,
@@ -224,6 +225,7 @@ export default function App() {
 
   // 工作区内存态与 targetRef + revision 防串数据守卫（B2/B3）
   const revisionGuardRef = useRef(createRevisionGuard(null));
+  const auditSearchGuardRef = useRef(createLatestRequestGuard());
   const [workspace, setWorkspace] = useState<Workspace>({
     targetRef: null,
     revision: 1,
@@ -445,13 +447,21 @@ export default function App() {
       if (shell.runtime !== "desktop") {
         return;
       }
+      const reqSeq = auditSearchGuardRef.current.next();
       if (append) {
         setAuditLoadingMore(true);
       } else {
+        setAuditLoadingMore(false);
         setAuditResource({ status: "loading" });
       }
       const res = await desktopClient.searchAudit(input);
       maybeTriggerAuditBlock(res);
+
+      if (!auditSearchGuardRef.current.isLatest(reqSeq)) {
+        // 快速切换筛选或并发刷新时晚返回的旧审计请求：直接丢弃，绝不覆写新筛选结果
+        return;
+      }
+
       if (append) {
         setAuditLoadingMore(false);
       }
@@ -633,20 +643,29 @@ export default function App() {
             response: res.data,
             error: null,
           });
-        } else if (!res.unavailable) {
-          if (res.error.auditBlocked) {
-            setQueryState({
-              phase: "audit_blocked",
-              response: null,
-              error: res.error,
-            });
-          } else {
-            setQueryState({
-              phase: "error",
-              response: null,
-              error: res.error,
-            });
-          }
+        } else if (res.unavailable) {
+          setQueryState({
+            phase: "error",
+            response: null,
+            error: {
+              code: "UNAVAILABLE",
+              message: res.reason,
+              auditBlocked: false,
+              retryable: false,
+            },
+          });
+        } else if (res.error.auditBlocked) {
+          setQueryState({
+            phase: "audit_blocked",
+            response: null,
+            error: res.error,
+          });
+        } else {
+          setQueryState({
+            phase: "error",
+            response: null,
+            error: res.error,
+          });
         }
       } finally {
         trackRequestEnd();
@@ -703,7 +722,18 @@ export default function App() {
             response: res.data,
             error: null,
           });
-        } else if (!res.unavailable) {
+        } else if (res.unavailable) {
+          setExplainState({
+            phase: "error",
+            response: null,
+            error: {
+              code: "UNAVAILABLE",
+              message: res.reason,
+              auditBlocked: false,
+              retryable: false,
+            },
+          });
+        } else {
           setExplainState({
             phase: res.error.auditBlocked ? "audit_blocked" : "error",
             response: null,
@@ -804,6 +834,28 @@ export default function App() {
     refreshMcp,
     runAuditSearch,
   ]);
+
+  // 当任意待审批项临近自然过期时，安排单次定时器自动刷新队列，防止角标残留并解除 T014 更新重启阻断
+  useEffect(() => {
+    if (
+      shell.runtime !== "desktop" ||
+      pendingApprovalsResource.status !== "ready" ||
+      pendingApprovalsResource.data.items.length === 0
+    ) {
+      return;
+    }
+    const minRemainingMs = pendingApprovalsResource.data.items.reduce(
+      (min, item) => Math.min(min, item.remainingMs),
+      Number.POSITIVE_INFINITY,
+    );
+    const delayMs = Number.isFinite(minRemainingMs)
+      ? Math.max(500, minRemainingMs + 250)
+      : 5000;
+    const timer = window.setTimeout(() => {
+      void refreshApprovals();
+    }, delayMs);
+    return () => window.clearTimeout(timer);
+  }, [shell.runtime, pendingApprovalsResource, refreshApprovals]);
 
   // 同步白名单路由哈希（严禁写入任何连接详情、原文或凭据）
   useEffect(() => {
@@ -990,15 +1042,35 @@ export default function App() {
     [refreshConnections],
   );
 
+  const invalidateActiveDatabaseTarget = useCallback(
+    (targetRef: string) => {
+      const nextRev = revisionGuardRef.current.bumpRevision();
+      setWorkspace((prev) =>
+        prev.targetRef === targetRef
+          ? { ...prev, revision: nextRev, activeRequest: null }
+          : prev,
+      );
+      setQueryState(IDLE_QUERY_STATE);
+      setExplainState(IDLE_EXPLAIN_STATE);
+      setSchemaResource({ status: "idle" });
+      void loadSchemaForCurrentTarget(targetRef);
+    },
+    [loadSchemaForCurrentTarget],
+  );
+
   const handleUpdateConnection = useCallback(
     async (payload: UpdateConnectionPayload) => {
       const res = await desktopClient.updateConnection(payload);
       if (res.ok) {
+        if (workspace.targetRef === payload.connectionId) {
+          // 目标连接元数据变更：递增 revision、清空旧查询结果并重载表结构（B2）
+          invalidateActiveDatabaseTarget(payload.connectionId);
+        }
         await refreshConnections();
       }
       return res;
     },
-    [refreshConnections],
+    [workspace.targetRef, invalidateActiveDatabaseTarget, refreshConnections],
   );
 
   const handleDeleteConnection = useCallback(
@@ -1067,11 +1139,26 @@ export default function App() {
       const res = await desktopClient.batchSetConnectionEnvironment(updates);
       maybeTriggerAuditBlock(res);
       if (res.ok) {
+        const activeRef = workspace.targetRef;
+        const activeTargetChanged =
+          activeRef !== null &&
+          res.data.items.some(
+            (item) => item.changed && item.connection_ref.id === activeRef,
+          );
+        if (activeRef && activeTargetChanged) {
+          // 当前工作区连接环境标签发生变更：递增 revision 并清空旧环境结果与缓存（B2）
+          invalidateActiveDatabaseTarget(activeRef);
+        }
         await refreshConnections();
       }
       return res;
     },
-    [refreshConnections, maybeTriggerAuditBlock],
+    [
+      workspace.targetRef,
+      invalidateActiveDatabaseTarget,
+      refreshConnections,
+      maybeTriggerAuditBlock,
+    ],
   );
 
   const handleImportSsh = useCallback(

@@ -259,6 +259,15 @@ impl fmt::Debug for CreateConnectionInput {
     }
 }
 
+/// 为 `Option<Option<T>>` 区分「省略字段 (`None`)」与「显式传入 `null` (`Some(None)`)」。
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 /// 更新既有连接非敏感元数据入参（不含 `environment` 与凭据）。
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -268,23 +277,23 @@ pub struct UpdateConnectionInput {
     /// 新连接名。
     #[serde(default)]
     pub name: Option<String>,
-    /// 新主机地址（外层 `Some` 表示更新）。
-    #[serde(default)]
+    /// 新主机地址（省略=`None` 不修改；显式 `null`=`Some(None)` 清空；有值=`Some(Some(v))` 更新）。
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub host: Option<Option<String>>,
     /// 新端口。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub port: Option<Option<u16>>,
     /// 新默认数据库名。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub database: Option<Option<String>>,
     /// 新用户名。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub username: Option<Option<String>>,
     /// 新 SQLite 文件路径。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub file_path: Option<Option<String>>,
     /// 新 SSH 附加选项。
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_double_option")]
     pub ssh_options: Option<Option<SshOptions>>,
 }
 

@@ -214,7 +214,7 @@ export interface Workspace {
   sessionRef: string | null;
 }
 
-export type ResultKind = "Table" | "Text" | "Json" | "FileList" | "Stream";
+export type ResultKind = "table" | "text" | "json" | "file_list" | "stream";
 
 export interface InvocationView {
   localRequestId: string;

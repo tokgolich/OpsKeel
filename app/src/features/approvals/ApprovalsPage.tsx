@@ -1,8 +1,11 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   backendEnvToTag,
+  computeRemainingMs,
+  createLatestRequestGuard,
   formatEnvironmentLabel,
   formatEnvironmentTone,
+  hasAnyExpiredApproval,
   SECURITY_BASELINE_RULES,
   type ApprovalDecisionAction,
   type ApprovalDetail,
@@ -108,34 +111,79 @@ export function ApprovalsPage({
     invocationId?: string;
   } | null>(null);
 
-  // 本地 1 秒倒计时驱动（由后端 remainingMs 锚定，到期时自动刷新）
-  const [tickAnchorMs, setTickAnchorMs] = useState<number>(() => Date.now());
+  // 列表与详情各自维护独立的获取时刻锚点，防止列表快照到点开详情之间流逝的时间被重复扣减
+  const [listAnchorMs, setListAnchorMs] = useState<number>(() => Date.now());
+  const [detailAnchorMs, setDetailAnchorMs] = useState<number>(() => Date.now());
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
+
+  // 详情加载序号守卫与组件存活标记（防快速切卡或卸载后晚返回覆写敏感原文）
+  const detailGuardRef = useRef(createLatestRequestGuard());
+  const mountedRef = useRef(true);
+  const lastExpiryRefreshAtRef = useRef(0);
 
   const pendingItems: ApprovalSummary[] =
     pendingResource.status === "ready" ? pendingResource.data.items : [];
-  const pendingVersion =
-    pendingResource.status === "ready" ? pendingResource.data.version : 0;
 
   useEffect(() => {
-    const t = Date.now();
-    setTickAnchorMs(t);
-    setNowMs(t);
-  }, [pendingVersion, pendingItems.length]);
+    mountedRef.current = true;
+    const guard = detailGuardRef.current;
+    return () => {
+      mountedRef.current = false;
+      guard.invalidate();
+    };
+  }, []);
 
   useEffect(() => {
-    if (pendingItems.length === 0) {
+    if (pendingResource.status === "ready") {
+      const t = Date.now();
+      setListAnchorMs(t);
+      setNowMs(t);
+    }
+  }, [pendingResource]);
+
+  useEffect(() => {
+    if (pendingItems.length === 0 && detail === null) {
       return;
     }
     const timer = window.setInterval(() => {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(timer);
-  }, [pendingItems.length]);
+  }, [pendingItems.length, detail]);
 
-  const elapsedMs = Math.max(0, nowMs - tickAnchorMs);
+  // 任意待审批项（或当前详情）倒计时归零时节流触发刷新，避免过期项残留角标并阻断更新重启
+  useEffect(() => {
+    if (runtime !== "desktop" || pendingItems.length === 0) {
+      return;
+    }
+    const listExpired = hasAnyExpiredApproval(
+      pendingItems,
+      listAnchorMs,
+      nowMs,
+    );
+    const activeDetailExpired =
+      detail !== null &&
+      computeRemainingMs(detail.remainingMs, detailAnchorMs, nowMs) === 0;
+    if (!listExpired && !activeDetailExpired) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastExpiryRefreshAtRef.current < 2000) {
+      return;
+    }
+    lastExpiryRefreshAtRef.current = now;
+    onRefresh();
+  }, [
+    runtime,
+    pendingItems,
+    listAnchorMs,
+    detail,
+    detailAnchorMs,
+    nowMs,
+    onRefresh,
+  ]);
 
-  // 当已选中的待审批卡片消失或切走时，立刻清除内存中的原文与二次确认输入（frontend-shell.md §3）
+  // 当已选中的待审批卡片消失或切走时，立刻使在途详情请求失效并清除内存中的原文与二次确认输入（frontend-shell.md §3）
   useEffect(() => {
     if (!selectedId) {
       return;
@@ -144,36 +192,40 @@ export function ApprovalsPage({
       (item) => item.invocationId === selectedId,
     );
     if (!stillPending) {
+      detailGuardRef.current.invalidate();
       setSelectedId(null);
       setDetail(null);
+      setDetailLoading(false);
       setConfirmConnInput("");
       setDenyReasonInput("");
     }
   }, [pendingItems, selectedId]);
 
-  // 卸载页面时清理敏感原文与确认输入
-  useEffect(() => {
-    return () => {
-      setDetail(null);
-      setConfirmConnInput("");
-      setDenyReasonInput("");
-    };
-  }, []);
-
   async function selectApproval(invocationId: string) {
+    const reqSeq = detailGuardRef.current.next();
     setSelectedId(invocationId);
+    setDetail(null);
     setConfirmConnInput("");
     setDenyReasonInput("");
     setDetailError(null);
     setActionFeedback(null);
     setDetailLoading(true);
+
     const res = await onLoadDetail(invocationId);
+    if (!mountedRef.current || !detailGuardRef.current.isLatest(reqSeq)) {
+      // 晚返回的旧卡片响应或组件已卸载：直接丢弃，绝不覆写当前详情面板的原文
+      return;
+    }
+
     setDetailLoading(false);
     if (!res.ok) {
       setDetail(null);
       setDetailError(res.unavailable ? res.reason : res.error.message);
       return;
     }
+    const fetchedAt = Date.now();
+    setDetailAnchorMs(fetchedAt);
+    setNowMs(fetchedAt);
     setDetail(res.data);
   }
 
@@ -203,6 +255,9 @@ export function ApprovalsPage({
       reason:
         decision === "deny_with_reason" ? denyReasonInput.trim() : undefined,
     });
+    if (!mountedRef.current) {
+      return;
+    }
     setSubmitting(false);
 
     if (!res.ok) {
@@ -213,7 +268,8 @@ export function ApprovalsPage({
       return;
     }
 
-    // 成功后立即清除原文与确认输入
+    // 成功后立即使任何在途详情请求失效并清除原文与确认输入
+    detailGuardRef.current.invalidate();
     setDetail(null);
     setSelectedId(null);
     setConfirmConnInput("");
@@ -229,7 +285,7 @@ export function ApprovalsPage({
   }
 
   const detailRemainingMs = detail
-    ? Math.max(0, detail.remainingMs - elapsedMs)
+    ? computeRemainingMs(detail.remainingMs, detailAnchorMs, nowMs)
     : 0;
   const detailExpired = detail !== null && detailRemainingMs === 0;
   const isProdL4 =
@@ -459,7 +515,11 @@ export function ApprovalsPage({
               ) : (
                 pendingItems.map((item) => {
                   const envTag = backendEnvToTag(item.environment);
-                  const remain = Math.max(0, item.remainingMs - elapsedMs);
+                  const remain = computeRemainingMs(
+                    item.remainingMs,
+                    listAnchorMs,
+                    nowMs,
+                  );
                   const active = selectedId === item.invocationId;
                   return (
                     <button
