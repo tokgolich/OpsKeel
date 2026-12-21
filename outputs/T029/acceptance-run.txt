@@ -1,0 +1,87 @@
+T029 验收实跑记录（opskeel-agent 内置 Agent 运行时：BYOK/本地模型/多步工具循环/安全上限）
+================================================================================
+日期（UTC）：2026-12-21T23:42:26Z
+分支：agent/antigravity/T029
+工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+依据：docs/design.md（§3、§4）、docs/20261212-capability-policy-contract.md（§4、§5、§12、§13）、
+      docs/20261216-adr-002-session-model-and-terminal-boundary.md（§2.2）、
+      tasks/T029-builtin-agent-runtime.md
+
+一、命令实跑结果（全仓门禁全通过）
+--------------------------------------------------------------------------------
+1. 静态安全核查：`! grep -rn -E '\bunsafe\b|#\[allow' crates/opskeel-agent/`
+   结果：通过（exit 0，0 处 `unsafe`，0 处 `#[allow]`）
+
+2. `cargo fmt --all --check`
+   结果：通过（exit 0，零格式差异）
+
+3. `cargo clippy --workspace --all-targets -- -D warnings`
+   结果：通过（exit 0，全 workspace lib 与 tests 目标 0 warnings）
+
+4. `cargo test --workspace`
+   结果：通过（exit 0，全仓合计 322 passed; 0 failed; 2 ignored［opskeel-conn 需 Docker 的 MySQL/PG 沙箱用例］）
+   其中 `opskeel-agent` 共 24 passed; 0 failed; 0 ignored：
+   - 单元测试（`crates/opskeel-agent/src/`，11 passed）：
+     * tests::smoke_crate_identity
+     * secret::tests::api_key_debug_is_always_redacted_and_constant_time_eq_works
+     * secret::tests::sanitize_error_text_removes_exact_key_and_auth_headers
+     * provider::tests::build_agent_tools_excludes_human_only_sessions_and_injects_connection_id
+     * provider::tests::endpoint_url_normalizes_all_three_protocols
+     * provider::tests::config_validation_enforces_retry_ceiling_and_api_key_rules
+     * provider::tests::anthropic_request_merges_system_and_adjacent_tool_results
+     * provider::tests::parses_invalid_openai_tool_arguments_without_panicking
+     * runtime::tests::agent_limits_validation_blocks_zero_and_unbounded_values
+     * runtime::tests::terminal_command_suggestion_forbids_pty_auto_enter_and_embedded_newlines
+     * runtime::tests::sanitized_terminal_excerpt_redacts_secrets_and_truncates_bounds
+   - 编译期防泄露文档测试（Doc-tests，2 passed）：
+     * secret::ApiKey 禁止 Display 格式化（compile_fail）
+     * secret::ApiKey 禁止 serde 序列化（compile_fail）
+   - 本机 `127.0.0.1` Mock HTTP 端到端集成测试（`crates/opskeel-agent/tests/agent_e2e.rs`，11 passed，零外部网络/付费 API 调用）：
+     * e2e_openai_compatible_prod_query_redaction_write_denial_and_audit
+       - OpenAI 兼容（`/v1/chat/completions` + Bearer 鉴权）经真实 `Dispatcher` 查询本地 SQLite 生产标记沙箱，
+         验证 `password`/`phone`/`email` 列脱敏为 `***`、生产 `UPDATE` 写操作被策略硬拒绝并回传拒绝原因、
+         审计固定记为 `builtin_agent` / `builtin:gpt-4.1-mini-mock`、哈希链 `Intact`、事件流完整、
+         API Key 与连接密码全文零泄露
+     * e2e_anthropic_messages_protocol_tool_loop_and_redaction
+       - Anthropic Messages（`/v1/messages` + `x-api-key` + `anthropic-version`）验证顶层 `system`、
+         `input_schema`、同回合多 `tool_use` 串行执行与相邻 `tool_result` 合并、敏感列脱敏、生产 `DELETE`
+         拒写标记 `is_error = true`、token 用量精确统计与审计核验
+     * e2e_ollama_local_protocol_tool_loop_auto_limit_and_write_denial
+       - Ollama 本地协议（`/api/chat`、免 API Key、`stream: false`、`arguments` JSON 对象与缺失 `id` 补全）
+         验证生产无 `LIMIT` 查询触发自动 `LIMIT` 截断与桌面端审批放行、无 `WHERE` 写被直接策略拒绝
+     * e2e_provider_transient_retry_ceiling_and_zero_api_key_leak
+       - 验证 429/503 瞬态重试恢复、持续 502 硬钳制最多 2 次重试（共 3 次请求）、401 鉴权错误 0 重试，
+         且响应体恶意回显 API Key 时 `ProviderError` 的 `Display` / `Debug` 全部清洗为 `[REDACTED]`
+     * e2e_contract_s13_default_30_steps_limit
+       - 覆盖契约 §13 上限 #1：默认 `AgentLimits::default()` 在 30 步精确截停（`MaxStepsReached { 30, 30 }`），
+         输出已完成步骤摘要与当前结论，审计恰好落盘 30 条
+     * e2e_contract_s13_consecutive_tool_failures_limit_3
+       - 覆盖契约 §13 上限 #2：同一工具连续失败 3 次即停（不发起第 4 轮推理），输出已完成步骤摘要；
+         补充验证插入成功调用（含 `meta.audit_search` 内置 Agent 权限校验）后连续失败计数正确清零
+     * e2e_contract_s13_total_duration_limit
+       - 覆盖契约 §13 上限 #3：单次任务总时长超时立即打断阻塞推理（`DurationLimitExceeded`）并汇报已完成步骤
+     * e2e_contract_s13_token_budget_limit
+       - 覆盖契约 §13 上限 #4：总 token 预算超限立即截停（`TokenBudgetExceeded`）且绝不执行超预算后的工具调用
+     * e2e_external_stop_and_human_takeover_during_approval
+       - 验证 `AgentCancelHandle::stop` 在等待模型响应期间即时中止，以及 `AgentCancelHandle::takeover`
+         在收到实时 `ToolCallAwaitingApproval` 事件后即时人工接管并阻断未决写入执行
+     * e2e_unattended_authority_guard_and_auto_revoke
+       - 验证对 `Prod` / `Unknown` 连接或 `L4` 申请 `UnattendedRequest` 被 `Dispatcher` 权威拒绝；
+         合法 `Dev + L3` 无人值守自动放行记 `AuditDecision::Unattended`，同会话内 `L4` 与跨连接 `Prod` 仍被硬拒，
+         任务结束后 RAII 守卫自动撤销全部会话级无人值守授权
+     * e2e_forbidden_pty_session_tunnel_never_exposed_or_executed
+       - 验证 `pty.write` / `session.open` / `ssh.tunnel_open` 绝不暴露给模型工具列表，模型强行调用时被 Agent
+         安全守卫直接拒绝（执行次数恒为 0）；同时验证 `TerminalCommandSuggestion` 无换行与 `auto_execute_in_pty = false`
+
+5. `cargo run -p xtask -- check-deps`
+   结果：通过（exit 0，输出：`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
+
+二、依赖与架构红线核对
+--------------------------------------------------------------------------------
+- 内部依赖：`opskeel-agent` 仅直接依赖 `opskeel-core` 与 `opskeel-dispatch`（`xtask check-deps` 通过）。
+- 外部依赖：仅复用 `Cargo.lock` 既有锁定版本（`reqwest 0.13.5` 采用与 workspace 既有 `tauri-plugin-updater`
+  一致的 `json` + `rustls-no-provider` 搭配已锁定 `rustls 0.23.49` / `ring 0.17.14` / `rustls-webpki 0.103.17`，
+  零新增外部 crate，`Cargo.lock` 仅增加 `opskeel-agent` 依赖边）。
+- 工具调用主体：100% 经 `Dispatcher::invoke` 且固定 `Principal::BuiltinAgent { session, model }`。
+- 凭据与密钥隔离：`ApiKey` 实现 `Debug -> [REDACTED]`、禁止 `Display`/`Serialize`、`Drop` 清零，
+  并通过全链路错误与响应体清洗测试。

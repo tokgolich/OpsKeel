@@ -47,6 +47,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜在分支 `agent/antigravity/T029` 完成 `opskeel-agent` 实现（`secret.rs`、`error.rs`、`provider.rs`、`runtime.rs`、`lib.rs` 及本机 `127.0.0.1` Mock HTTP 端到端测试 `tests/agent_e2e.rs`），`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（322 passed，其中 `opskeel-agent` 24 passed）、`cargo run -p xtask -- check-deps` 全绿，摘要已落盘 `outputs/T029/acceptance-run.txt`，待独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
