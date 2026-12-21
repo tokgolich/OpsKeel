@@ -1,0 +1,51 @@
+# T026 验收实跑摘要（opskeel-vault 老工具连接配置导入器）
+
+- 日期：2026-12-22
+- 执行者：antigravity（importers-dev）
+- 分支：agent/antigravity/T026
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+- 测试环境：本地临时目录（std::env::temp_dir 下随机目录，Drop 自动清理）与内存/临时 SQLite + InMemorySecretStore，未触碰真实操作系统钥匙串，未连接任何外部数据库或服务器。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo fmt --all --check` | 0 | 无差异 |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
+| `cargo test --locked --workspace` | 0 | 全 workspace 311 passed, 0 failed, 2 ignored（非 vault 外部依赖用例）；`opskeel-vault` 35 passed, 0 failed, 0 ignored |
+| `cargo run --locked -p xtask -- check-deps` | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+其中 `opskeel-vault` 共 35 个测试：单元测试 16 个（含 `importers` 3 个）、新增集成测试 `tests/importers.rs` 9 个、既有集成测试 `tests/vault_integration.rs` 7 个、编译期防泄露文档测试 3 个（`compile_fail`）。
+
+## 验收项与测试对照
+
+1. 五类老工具纯 Rust 非敏感配置解析器（零新增第三方依赖、0 `unsafe`、0 `#[allow]`）
+   - Navicat（`.ncx` XML，纯 Rust 扫描器，禁 DOCTYPE/XXE，支持属性与子元素、Folder 分组、MySQL/MariaDB/PostgreSQL/SQLite/Redis、SSH 跳板与密钥路径摘要、非支持类型跳过）：
+     `navicat_ncx_parses_mysql_pg_sqlite_redis_ssh_jump_and_hides_secrets`
+   - DBeaver（`data-sources.json` JSON，支持 MySQL/PG/SQLite/Redis、driver/provider/JDBC 与 Redis URL 提取、SSH 隧道摘要、忽略源工具 `type: "dev"` 强制默认 `Unknown`）：
+     `dbeaver_json_parses_mysql_pg_sqlite_redis_urls_and_ssh_tunnel`、
+     `edge_cases_ipv6_url_termius_array_invalid_port_no_echo_and_file_errors`
+   - Xshell（`.xsh` INI，支持 Host/Port/UserName/PublicKey/IdentityFile 路径摘要、Proxy/Jump 摘要、非 SSH 协议跳过，并使用 `chmod 000` 私钥文件实证绝不读取私钥正文）：
+     `xshell_xsh_parses_ssh_keys_proxy_never_reads_key_file_and_skips_non_ssh`
+   - SecureCRT（`.ini` 会话文件，兼容原生 `S:`/`D:` 类型前缀与 8 位十六进制 DWORD 端口以及常规 INI 分节、`SSH2 Authentications V2` 防误报、非 SSH 跳过）：
+     `securecrt_ini_parses_typed_dword_and_plain_ini_formats`、
+     `importers::tests::securecrt_dword_and_decimal_port_parsing`
+   - Termius（JSON 导出，支持顶层 `hosts`、嵌套 `groups`、`ssh_keys`/`identities` 名称解析与私钥正文隔离、`chain` 跳板与顶层主机数组）：
+     `termius_json_parses_hosts_groups_keys_identities_and_chains`、
+     `edge_cases_ipv6_url_termius_array_invalid_port_no_echo_and_file_errors`
+
+2. 统一门面、规则预演与权限守卫
+   - 统一门面 `parse_legacy_import` / `parse_legacy_import_file`、`preview_legacy_import` / `parse_and_preview_legacy_import`（复用现有 `EnvironmentTagRule` = `EnvironmentRule`，默认 `Environment::Unknown`）、`import_legacy_connections` / `Vault::import_legacy_connections`；
+   - 权限矩阵测试覆盖全部 4 类自动主体（`BuiltinAgent`、`AcpAgent`、`McpClient`、`Cli { tty: true/false }`）：尝试在导入时赋予任意非 `Unknown` 环境（含 `Dev`/`Test`/`Staging`/`Prod`）一律在写库前硬拒绝且 0 行落库；仅 `Principal::Human` 可赋予非 `Unknown` 环境并返回完整 `EnvironmentChangePlan`：
+     `non_human_principals_cannot_assign_non_unknown_environments_during_import`
+
+3. 安全与零泄露断言（含畸形输入与磁盘 SQLite 字节扫描）
+   - 畸形 XML/XXE/JSON/INI 及内联 PEM 私钥样本均安全报错或剥离，错误链（Display/Debug/source）与告警零回显高熵密码或私钥正文：
+     `malformed_inputs_and_inline_pem_fail_safely_without_leaking_secrets`、
+     `importers::tests::secret_field_detector_avoids_boolean_and_auth_method_false_positives`
+   - 五类工具端到端随机高熵密码与内联私钥零泄露测试覆盖 `LegacyImportParseResult` / `LegacyImportPreview` / `LegacyImportReport` / `ConnectionRecord` / `ConnectionSummary` / `Debug` / JSON / 磁盘 SQLite（`.db` + `-wal` + `-shm`）原始字节，并验证 `has_imported_secret_hint` 提示与人工后续写入钥匙串闭环：
+     `all_five_importers_zero_secret_leak_into_metadata_json_debug_and_sqlite_bytes`
+
+4. 写入范围与依赖边界检查
+   - 仅修改/新增：`crates/opskeel-vault/src/importers.rs`、`crates/opskeel-vault/src/lib.rs`、`crates/opskeel-vault/tests/importers.rs`、`outputs/T026/acceptance-run.txt` 及 `tasks/T026-vault-legacy-importers.md` 进度记录；
+   - 未改动 `Cargo.toml`、`Cargo.lock`、`store.rs`、`HANDOFF.md`、`AGENTS.md`，未勾选验收复选框。

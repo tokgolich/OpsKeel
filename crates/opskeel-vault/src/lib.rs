@@ -9,10 +9,12 @@
 //! - [`store`]：本地 SQLite 连接元数据存储 [`ConnectionStore`]（带嵌入 `migrations/`）与仅限
 //!   `Principal::Human` 的环境标签修改权限守卫；
 //! - [`ssh_config`]：`~/.ssh/config` 只读解析导入与按规则批量预标环境（绝不读取私钥正文）；
+//! - [`importers`]：老工具（Navicat/DBeaver/Xshell/SecureCRT/Termius）非敏感连接配置解析、预演与受控导入；
 //! - [`vault`]：协调元数据存储与凭据隔离存储的顶层 [`Vault`] 门面。
 
 mod connection;
 mod error;
+mod importers;
 mod secret;
 mod ssh_config;
 mod store;
@@ -24,6 +26,13 @@ pub use connection::{
     environment_strictness_rank, format_ts, is_environment_downgrade, parse_ts,
 };
 pub use error::VaultError;
+pub use importers::{
+    EnvironmentTagRule, LegacyImportEntry, LegacyImportFormat, LegacyImportParseResult,
+    LegacyImportPreview, LegacyImportPreviewItem, LegacyImportReport, LegacyImportSelection,
+    LegacySecretHintItem, import_legacy_connections, import_legacy_connections_to_store,
+    parse_and_preview_legacy_import, parse_legacy_import, parse_legacy_import_file,
+    preview_legacy_import,
+};
 pub use secret::{
     DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringSecretStore, SecretKind, SecretStore,
     SecretString,
