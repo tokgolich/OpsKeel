@@ -2,7 +2,7 @@
 id: T020
 title: "opskeel-conn 数据库连接层（SQLite/MySQL/PG 只读优先）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-conn/
   - outputs/T020/
@@ -42,7 +42,7 @@ reviewer:
 - [x] 凭据泄露防护测试通过：注入随机高熵密码触发各类建连/查询错误，全文断言错误文本与 `Debug` 输出不含密码（契约用例 #11）
 - [x] MySQL / PostgreSQL 驱动适配与只读会话选项代码完整，并附 `dev/` 本地容器沙箱集成测试（可按 `dev/README.md` 复现）
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T020/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

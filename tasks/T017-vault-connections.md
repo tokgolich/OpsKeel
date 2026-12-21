@@ -2,7 +2,7 @@
 id: T017
 title: "opskeel-vault 系统钥匙串凭据隔离与连接元数据管理"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-vault/
   - outputs/T017/
@@ -37,7 +37,7 @@ reviewer:
 - [x] 环境标签修改权限单测覆盖全部 5 种 `Principal`，非 `Human` 主体全部硬拒绝；批量标注/降级输出完整影响清单
 - [x] `~/.ssh/config` 导入单测覆盖多 Host、通配符忽略、注释、跳板字段与不读取私钥正文
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T017/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

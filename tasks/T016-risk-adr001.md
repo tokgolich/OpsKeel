@@ -2,7 +2,7 @@
 id: T016
 title: "opskeel-risk 按 ADR-001 修订提权分级与只读排障白名单"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-risk/
   - crates/opskeel-core/src/risk.rs
@@ -40,7 +40,7 @@ reviewer:
 - [x] 高频只读排障白名单补齐且 `jmap -histo:live` 等高危项被排除、`nginx -T` 不再被误判 L0
 - [x] `docs/20261221-risk-adr001-regression.md` 记录修订前后 `golden.json` 回归对比（含用例数、升降级明细与零漏拦核验）
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p opskeel-risk --test golden`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T016/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

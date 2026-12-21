@@ -2,7 +2,7 @@
 id: T007
 title: 审计链头外部锚点（防链尾截断）
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-audit/src/anchor.rs
   - crates/opskeel-audit/tests/anchor.rs
@@ -32,7 +32,7 @@ T006 的哈希链能发现任意一行被改动或中间行被删除，但**发�
 - [x] 锚点文件原子写入（有测试或说明）
 - [x] fmt / clippy -D warnings / test / check-deps 全部通过，输出摘要存 `outputs/T007/acceptance-run.txt`
 - [x] 不修改 `write_scope` 以外的已有文件
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板，见项目 AGENTS.md 验收章节）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity（`anchor-dev`）｜完成 T007 实现与自检，提交 `verifier-1` 审查：

@@ -2,7 +2,7 @@
 id: T018
 title: "opskeel-policy 策略引擎、审批队列与非生产无人值守模式"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-policy/
   - outputs/T018/
@@ -42,7 +42,7 @@ reviewer:
 - [x] 越界规则校验覆盖契约用例 #12（企图放宽「自动·生产·L3」或「任意·L4」或对 prod/unknown 开启无人值守均拒绝加载/拒绝生效）
 - [x] 审批队列测试覆盖超时（返回过期）、参数哈希篡改复核失败、生产 L3 连接名输错拒绝、重复批准拦截与桌面未运行直接拒绝
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T018/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

@@ -1,8 +1,8 @@
 ---
 id: T022
 title: "opskeel-dispatch 统一调用流水线、无人值守审计与 MCP 授权管理"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - crates/opskeel-dispatch/
   - crates/opskeel-audit/src/event.rs
@@ -39,12 +39,12 @@ reviewer:
 **依赖约束**：仅使用已确认依赖（`opskeel-core`/`vault`/`risk`/`policy`/`audit`/`redact`/`caps`、`jsonschema`、`sha2`、`serde`、`serde_json`、`thiserror`、`tokio`、`time`、`uuid`、`async-trait`）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] `crates/opskeel-audit/src/event.rs` 支持 `AuditDecision::Unattended` 且全部既有 `opskeel-audit` 测试通过
-- [ ] 集成测试逐条覆盖契约 §17 全部 12 条验收用例（含生产拒写、参数哈希篡改拦截、审批超时记 `expired`、审计写失败阻断结果返回、脱敏、凭据零泄露、越界规则拒载）
-- [ ] `meta.audit_search` 主体限制测试与 `McpGrantStore` 授权/校验/撤销即刻生效测试通过
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T022/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] `crates/opskeel-audit/src/event.rs` 支持 `AuditDecision::Unattended` 且全部既有 `opskeel-audit` 测试通过
+- [x] 集成测试逐条覆盖契约 §17 全部 12 条验收用例（含生产拒写、参数哈希篡改拦截、审批超时记 `expired`、审计写失败阻断结果返回、脱敏、凭据零泄露、越界规则拒载）
+- [x] `meta.audit_search` 主体限制测试与 `McpGrantStore` 授权/校验/撤销即刻生效测试通过
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T022/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
@@ -54,3 +54,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-1（首轮退回 #50 → 复审通过 #53）｜首轮拦截动态 `db.query` 写语句绕过 `McpGrantStore` 只读授权、审批等待耗尽 `request.timeout` 以及 `extract_exact_payload` 丢弃附加字段 / 目标哈希漏绑端点 3 项阻断缺陷；Author 于 `bb1c34c3` 全部修复并补齐端到端回归测试。复审独立核验 `write_scope`、零 `#[allow]`/`unsafe`、`AuditDecision::Unattended`、完整 10 步流水线、契约 §17 全 12 条用例、面向 `opskeel-mcp`/`opskeel-app` 的无凭据门面与 `fmt`/`clippy -D warnings`/`cargo test --workspace`（281 passed / 2 ignored）/`cargo build`/`xtask check-deps` 全绿。已合入 `main` 并同步 `HANDOFF.md`，置 `done`。

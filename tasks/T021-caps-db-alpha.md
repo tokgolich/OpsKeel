@@ -2,7 +2,7 @@
 id: T021
 title: "opskeel-caps v0.1-alpha 数据库只读能力与最小估算预览"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-caps/
   - outputs/T021/
@@ -40,7 +40,7 @@ reviewer:
 - [x] 覆盖自动主体无 `LIMIT` `SELECT` 自动附加 `LIMIT 500` 并返回截断提示（契约用例 #3），以及写语句 `EXPLAIN` 最小估算预览与 `v0.1-alpha` 写执行安全门控
 - [x] 严格遵守 `xtask check-deps`（`opskeel-caps` 绝不依赖 `opskeel-vault`、`opskeel-risk`、`opskeel-audit`）
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T021/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

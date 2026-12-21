@@ -2,7 +2,7 @@
 id: T024
 title: "桌面端 9 入口浅/深/跟随系统离线外壳与外观设置"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - app/src/App.tsx
   - app/src/styles.css
@@ -39,7 +39,7 @@ reviewer:
 - [x] 覆盖用例 A3（AI 侧栏在 1029/1030 与 1389/1390 断点正确切换覆盖/并排并还原焦点与导航偏好）与 A4（浏览器预览与桌面端快速访问、键盘导航、无伪造成功状态）
 - [x] `T014` 更新组件完整迁入外壳顶栏与「设置 → 关于」且 `npm --prefix app run test:updater`（10/10）持续通过
 - [x] `npm --prefix app run typecheck`、`npm --prefix app run build`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps` 全绿，验收摘要与实测验证记录存入 `outputs/T024/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

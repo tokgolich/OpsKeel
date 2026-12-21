@@ -2,7 +2,7 @@
 id: T015
 title: "新增 GitHub Release 四平台签包发布与 latest.json 工作流"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - .github/workflows/release.yml
   - docs/desktop-release.md
@@ -36,7 +36,7 @@ reviewer:
 - [x] `.github/workflows/release.yml` 通过 `actionlint` 校验，全部第三方 Action 固定 40 位 commit SHA，未修改 `.github/workflows/desktop.yml`
 - [x] 门禁防呆逻辑经实测验证（版本错配、缺失私钥 Secret、占位公钥均在打包前阻断失败，且不泄露 Secret 值）
 - [x] `docs/desktop-release.md` 相对链接全部有效且不包含任何真实私钥/令牌/内网地址；验收摘要与核验清单存入 `outputs/T015/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

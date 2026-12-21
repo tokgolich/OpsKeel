@@ -2,7 +2,7 @@
 id: T019
 title: "opskeel-redact 结果集与载荷脱敏及体量裁剪层"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-redact/
   - outputs/T019/
@@ -37,7 +37,7 @@ reviewer:
 - [x] 覆盖契约用例 #10（含 `password` 列结果发给非人工主体为 `***`、人工保持原值）与用例 #11（载荷脱敏不残留密码/私钥/JWT/AK）
 - [x] 体量裁剪测试验证超 200 行与超 64 KB 时截断准确且 UTF-8 字符边界安全不 panic，并附截断摘要
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T019/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。

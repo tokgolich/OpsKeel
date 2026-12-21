@@ -2,9 +2,9 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-21（antigravity，受 Lead 授权同步 `v0.1-alpha` 拆卡 `T016`～`T023` 与决策 #22，准备多代理并行启动 Wave 1）
+- **最后更新**：2026-12-21（antigravity，受 Lead 授权完成 Wave 1～4 核心网关合龙收口：`T007`、`T014`～`T022`、`T024` 全部经独立审查合入 `main` 并置 `done`，新建 `T025` 进入 `T023` + `T025` 终局双线冲刺）
 - **当前 Lead**：用户
-- **当前阶段**：工程骨架、核心类型、风险分级（`opskeel-risk`，147 条回归集）、审计存储与哈希链（`opskeel-audit` + T013）、桌面前端框架详细设计（T010）、V6 概念定稿（T011）及 GitHub 四平台桌面 CI（T012，Run `#50301682062` 五项全绿）均已合入 `main`。2026-12-21 已定稿[桌面端检查更新与 GitHub Release 自动发布](docs/specs/20261221-desktop-updater/spec.md)（`T014`、`T015`）并拆分完整 `v0.1-alpha` 核心网关实施卡（`T016`～`T023`）。当前 Wave 1 可 6 路并行开工（`T007`、`T014`、`T016`、`T017`、`T018`、`T019`）；待 `T014` 合入释出 `app/` 入口后立即补建桌面 9 入口离线外壳与 `v0.1-alpha` 后端联调两张实施卡。
+- **当前阶段**：`v0.1-alpha` 后端底座与核心调度枢纽（`T007` 审计锚点、`T016` 风险 ADR-001 修订与 212 条回归集、`T017` 凭据隔离、`T018` 策略审批、`T019` 脱敏裁剪、`T020` 数据库只读连接层、`T021` 数据库只读能力、`T022` 10 步统一调度流水线）、桌面更新与 Release 发布方案（`T014`、`T015`）及桌面 9 入口离线外壳（`T024`）均已通过独立双审查合并进 `main` 并置 `done`（全仓 281 项测试零失败）。当前仅剩最后两张并行的 `v0.1-alpha` 入口收官卡：`T023`（`opskeel-mcp` MCP Server 默认只读入口）与 `T025`（桌面端 `v0.1-alpha` 后端真实联调）。
 
 - **前端下一步**：按已确认的[桌面前端框架详细设计](docs/frontend-shell.md)第 7 节范围与[产品规划](docs/product-roadmap.md) v2 切口启动第一张桌面外壳实施卡（`v0.1-alpha` 保留 9 入口浅/深/跟随系统外壳与可用外观设置，首批真实接通连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权管理；跨连接多标签与分屏排入 `v0.1-beta`）。
 - **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
@@ -36,12 +36,12 @@
 
 ## 2. 当前目录状态
 - `AGENTS.md` / `CLAUDE.md` / `GEMINI.md`：总控规范（单源软链接）
-- `.github/workflows/`：`desktop.yml`（只读 PR 检查 + `main`/手动四平台未签名打包 CI）
-- `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线含 V6 说明）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`desktop-ci.md`（桌面端持续集成说明）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001，已确认）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002，已确认）、`specs/20261221-desktop-updater/`（桌面端更新与 Release 发布规格与技术设计，已确认）
+- `.github/workflows/`：`desktop.yml`（只读 PR 检查 + `main`/手动四平台未签名打包 CI）、`release.yml`（Tag/手动触发四平台签包草稿 Release 与 `latest.json`）
+- `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线含 V6 说明）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`desktop-ci.md`（桌面端持续集成说明）、`desktop-release.md`（桌面端签包发布与回滚 Runbook）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002）、`20261221-risk-adr001-regression.md`（212 条风险回归对比报告）、`specs/20261221-desktop-updater/`（桌面端更新与 Release 发布规格与技术设计）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T023 任务卡（`T007`、`T014`～`T023` 共 11 张 `todo`，其余全部 `done`）
+- `tasks/`：T001～T025 任务卡（仅 `T023`、`T025` 为 `todo`，其余全部 `done`）
 - `handoff/`：分 Agent 交接日志
-- `samples/`：`samples/risk/golden.json`（147 条风险分级回归用例集）
+- `samples/`：`samples/risk/golden.json`（212 条风险分级回归用例集）
 - `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`～`outputs/T006/`（各任务验收记录）、`outputs/T008/`（首批交互原型与 30 组浅深色图集）、`outputs/T011/`（V6 完整概念定稿原型与 48 组双主题参考图）
 - `LICENSE`（Apache-2.0 官方原文）、`NOTICE`（版权与商标声明）
 
@@ -54,23 +54,25 @@
 | T004-core-types | done | claude-subagent | `crates/opskeel-core/`、`Cargo.lock`、`outputs/T004/` |
 | T005-risk-classify | done | claude-subagent（antigravity 返工收口） | `crates/opskeel-risk/`、`samples/risk/`、`Cargo.lock`、`outputs/T005/` |
 | T006-audit-store | done | claude-subagent（antigravity 返工收口） | `crates/opskeel-audit/`、`crates/opskeel-core/src/ctx.rs`、`Cargo.lock`、`outputs/T006/` |
-| T007-audit-anchor | todo（前置 T006 已合，已解锁） | — | `crates/opskeel-audit/src/anchor.rs`、`crates/opskeel-audit/tests/anchor.rs`、`outputs/T007/` |
+| T007-audit-anchor | done | antigravity（verifier-1 核验） | `crates/opskeel-audit/src/anchor.rs`、`crates/opskeel-audit/tests/anchor.rs`、`outputs/T007/` |
 | T008-ui-baseline | done | codex | `outputs/T008/`、`docs/ui-design.md` |
 | T009-product-roadmap | done | codex | `docs/product-roadmap.md`、`docs/design.md` 第 6 节入口 |
 | T010-frontend-shell | done | codex（antigravity 改名收口） | `docs/frontend-shell.md`、`docs/ui-design.md` |
 | T011-ui-v6 | done | codex | `outputs/T011/`、`docs/ui-design.md` |
 | T012-desktop-ci | done | codex | `.github/workflows/desktop.yml`、`docs/desktop-ci.md`、`handoff/2026-12-16-antigravity.md` |
 | T013-audit-precision | done | codex | `crates/opskeel-audit/tests/audit_store.rs` |
-| T014-desktop-updater | todo（规格已确认，已解锁） | — | `app/src-tauri/`（`Cargo.toml`、`tauri.conf.json`、`tauri.release.conf.json`、`capabilities/default.json`、`src/lib.rs`、`src/updater.rs`）、`app/package.json`、`app/src/`（`App.tsx`、`styles.css`、`updater/`）、`outputs/T014/` |
-| T015-github-release-workflow | todo（依赖 T014） | — | `.github/workflows/release.yml`、`docs/desktop-release.md`、`outputs/T015/` |
-| T016-risk-adr001 | todo（Wave 1 已解锁） | — | `crates/opskeel-risk/`、`crates/opskeel-core/src/risk.rs`、`samples/risk/`、`docs/20261221-risk-adr001-regression.md`、`outputs/T016/` |
-| T017-vault-connections | todo（Wave 1 已解锁） | — | `crates/opskeel-vault/`、`outputs/T017/` |
-| T018-policy-approvals | todo（Wave 1 已解锁） | — | `crates/opskeel-policy/`、`outputs/T018/` |
-| T019-redact-engine | todo（Wave 1 已解锁） | — | `crates/opskeel-redact/`、`outputs/T019/` |
-| T020-conn-db-readonly | todo（Wave 2，依赖 T017） | — | `crates/opskeel-conn/`、`outputs/T020/` |
-| T021-caps-db-alpha | todo（Wave 3，依赖 T020） | — | `crates/opskeel-caps/`、`outputs/T021/` |
-| T022-dispatch-pipeline | todo（Wave 4，依赖 T016/T017/T018/T019/T021） | — | `crates/opskeel-dispatch/`、`crates/opskeel-audit/src/event.rs`、`outputs/T022/` |
-| T023-mcp-server-readonly | todo（Wave 4，依赖 T022） | — | `crates/opskeel-mcp/`、`outputs/T023/` |
+| T014-desktop-updater | done | antigravity（verifier-1 核验） | `app/src-tauri/` 更新器配置与代码、`app/package.json`、`app/src/updater/`、`outputs/T014/` |
+| T015-github-release-workflow | done | antigravity（verifier-2 核验） | `.github/workflows/release.yml`、`docs/desktop-release.md`、`outputs/T015/` |
+| T016-risk-adr001 | done | antigravity（verifier-1 复审加固） | `crates/opskeel-risk/`、`crates/opskeel-core/src/risk.rs`、`samples/risk/`、`docs/20261221-risk-adr001-regression.md`、`outputs/T016/` |
+| T017-vault-connections | done | antigravity（verifier-1 核验） | `crates/opskeel-vault/`、`outputs/T017/` |
+| T018-policy-approvals | done | antigravity（verifier-2 核验） | `crates/opskeel-policy/`、`outputs/T018/` |
+| T019-redact-engine | done | antigravity（verifier-2 核验） | `crates/opskeel-redact/`、`outputs/T019/` |
+| T020-conn-db-readonly | done | antigravity（verifier-1 二轮加固） | `crates/opskeel-conn/`、`outputs/T020/` |
+| T021-caps-db-alpha | done | antigravity（verifier-2 复审加固） | `crates/opskeel-caps/`、`outputs/T021/` |
+| T022-dispatch-pipeline | done | antigravity（verifier-1 复审加固） | `crates/opskeel-dispatch/`、`crates/opskeel-audit/src/event.rs`、`outputs/T022/` |
+| T023-mcp-server-readonly | todo（Wave 4 已解锁） | — | `crates/opskeel-mcp/`、`outputs/T023/` |
+| T024-frontend-shell-impl | done | antigravity（verifier-2 核验） | `app/src/{App.tsx,styles.css,shell/,bridge/,features/}`、`outputs/T024/` |
+| T025-desktop-alpha-wiring | todo（Wave 4 已解锁） | — | `app/src-tauri/{Cargo.toml,src/}`、`app/src/{App.tsx,styles.css,bridge/,features/,shell/}`、`outputs/T025/` |
 
 > 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 
