@@ -8,7 +8,7 @@ use sqlx::{Column, Row, TypeInfo, ValueRef};
 use time::{Date, OffsetDateTime, PrimitiveDateTime, Time};
 use uuid::Uuid;
 
-use crate::error::ConnError;
+use crate::error::{ConnError, sanitize_message};
 use crate::types::{DbEngine, QueryColumn};
 
 /// 从任意 SQLite 行提取列元数据。
@@ -52,7 +52,7 @@ pub(crate) fn decode_sqlite_row(row: &SqliteRow) -> Result<Vec<Value>, ConnError
         let raw = row.try_get_raw(idx).map_err(|e| ConnError::DecodeFailed {
             engine: DbEngine::Sqlite,
             column: col_name.to_owned(),
-            detail: e.to_string(),
+            detail: sanitize_message(&e.to_string(), &[]),
         })?;
         if raw.is_null() {
             values.push(Value::Null);
@@ -142,7 +142,7 @@ pub(crate) fn decode_mysql_row(row: &MySqlRow) -> Result<Vec<Value>, ConnError> 
         let raw = row.try_get_raw(idx).map_err(|e| ConnError::DecodeFailed {
             engine: DbEngine::Mysql,
             column: col_name.to_owned(),
-            detail: e.to_string(),
+            detail: sanitize_message(&e.to_string(), &[]),
         })?;
         if raw.is_null() {
             values.push(Value::Null);
@@ -235,7 +235,7 @@ pub(crate) fn decode_pg_row(row: &PgRow) -> Result<Vec<Value>, ConnError> {
         let raw = row.try_get_raw(idx).map_err(|e| ConnError::DecodeFailed {
             engine: DbEngine::Postgres,
             column: col_name.to_owned(),
-            detail: e.to_string(),
+            detail: sanitize_message(&e.to_string(), &[]),
         })?;
         if raw.is_null() {
             values.push(Value::Null);

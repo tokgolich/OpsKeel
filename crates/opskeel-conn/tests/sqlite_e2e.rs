@@ -563,7 +563,20 @@ async fn sqlite_query_timeout_interrupts_recursive_cte_and_pool_recovers() {
         "超时中断耗时过长（{elapsed:?}），疑似未真正中断 SQLite 执行"
     );
 
-    // 紧接着在唯一连接池（max_connections = 1）上再次查询，验证连接池已干净复原。
+    // 紧接着在唯一连接池（max_connections = 1）上先调用 inspect_schema 再调用 query_readonly，
+    // 验证超时后既不会遗留过期 progress_handler 导致 SQLITE_INTERRUPT，连接池也完全健康可复用。
+    let schema_after_timeout = manager
+        .inspect_schema(conn_ref, None)
+        .await
+        .expect("超时中断后单连接池上 inspect_schema 应立即成功且不报 SQLITE_INTERRUPT");
+    assert_eq!(schema_after_timeout.databases.len(), 1);
+    assert!(
+        schema_after_timeout.databases[0]
+            .tables
+            .iter()
+            .any(|t| t.name == "users")
+    );
+
     let ok = manager
         .query_readonly(
             conn_ref,
@@ -581,6 +594,79 @@ async fn sqlite_query_timeout_interrupts_recursive_cte_and_pool_recovers() {
         .await
         .expect("invalidate 后应可按需重建只读连接池");
     assert_eq!(after_invalidate.rows, vec![vec![json!(42)]]);
+
+    manager.close().await;
+}
+
+#[tokio::test]
+async fn sqlite_streaming_max_rows_stops_infinite_recursive_cte_immediately() {
+    let tmp = TempDirGuard::new("stream-cap");
+    let db_path = tmp.db_path("stream-cap.db");
+    seed_sqlite_fixture(&db_path).await;
+
+    let vault = Arc::new(Vault::open_in_memory().await.unwrap());
+    let rec = vault
+        .create_connection(
+            NewConnection::sqlite("stream-sqlite", db_path.to_string_lossy().to_string()),
+            None,
+        )
+        .await
+        .unwrap();
+    let manager = DbConnectionManager::with_config(
+        vault,
+        DbPoolConfig {
+            max_connections: 1,
+            ..Default::default()
+        },
+    );
+    let conn_ref = rec.connection_ref();
+
+    // 真正的无界无限递归 CTE：若未在流式拉取层早停，必然无限产出直到超时或 OOM！
+    let infinite_cte =
+        "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt) SELECT x FROM cnt";
+
+    let started = Instant::now();
+    let res = manager
+        .query_readonly(
+            conn_ref,
+            infinite_cte,
+            Some(Duration::from_secs(2)),
+            Some(5),
+        )
+        .await
+        .expect("流式 max_rows 早停应立即返回而非超时");
+    let elapsed = started.elapsed();
+
+    assert_eq!(res.row_count, 5);
+    assert_eq!(res.max_rows, 5);
+    assert!(res.truncated, "应标记 truncated = true");
+    assert_eq!(
+        res.rows,
+        vec![
+            vec![json!(1)],
+            vec![json!(2)],
+            vec![json!(3)],
+            vec![json!(4)],
+            vec![json!(5)],
+        ]
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "流式早停耗时过长（{elapsed:?}），疑似未在读满 max_rows+1 时立即中断行流"
+    );
+
+    // 紧接着在唯一连接池上复验 inspect_schema 与普通查询，确认流早停后连接状态干净可复用。
+    let schema = manager
+        .inspect_schema(conn_ref, None)
+        .await
+        .expect("流早停后 inspect_schema 应正常执行");
+    assert!(!schema.databases.is_empty());
+
+    let follow_up = manager
+        .query_readonly(conn_ref, "SELECT COUNT(*) FROM users", None, None)
+        .await
+        .expect("流早停后后续查询应正常复用连接池");
+    assert_eq!(follow_up.rows, vec![vec![json!(25)]]);
 
     manager.close().await;
 }

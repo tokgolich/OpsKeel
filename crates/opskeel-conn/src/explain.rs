@@ -1,8 +1,12 @@
 //! 三引擎只读 `EXPLAIN` 语句构造、按方言单语句词法校验与 `estimated_rows` 解析器。
 //!
 //! 安全约束（ADR-001 §2.3）：
-//! - 严禁下发 `EXPLAIN ANALYZE`（PostgreSQL / MySQL 8 中会真实执行目标语句并产生写副作用），
-//!   并跳过前置与行内 SQL 注释防止 `/* c */ EXPLAIN /* c */ ANALYZE` 等形式绕过；
+//! - 严禁下发 `EXPLAIN ANALYZE` / `EXPLAIN ANALYSE`（PostgreSQL / MySQL 8 中会真实执行目标语句并产生写副作用）；
+//! - 全部词法与注释扫描均显式感知 [`DbEngine`]：
+//!   - 块注释嵌套 `/* /* */ */` **仅在 PostgreSQL** 生效，SQLite / MySQL 遇到首个 `*/` 即闭合；
+//!   - `#` 行注释 **仅在 MySQL** 生效（PostgreSQL 中 `#` 为运算符）；
+//!   - MySQL 可执行版本注释 `/*!...*/` 绝不按无害注释跳过，防止 `EXPLAIN /*!80018 ANALYZE */` 绕过；
+//!   - `EXPLAIN (...)` 括号匹配按方言词法扫描，封堵 `EXPLAIN (/* ) */ ANALYZE)` 与未闭合注释绕过；
 //! - 按方言区分单引号反斜杠转义（SQLite 与标准 PostgreSQL 不把 `\'` 当转义，仅 PG `E'...'`
 //!   与 MySQL 支持反斜杠转义），封堵多语句分号逃逸；
 //! - 估算行数解析以“宁可返回 `None` 绝不伪造”为原则。
@@ -12,7 +16,7 @@ use serde_json::Value;
 use crate::error::ConnError;
 use crate::types::{DbEngine, ExplainFormat, QueryColumn};
 
-/// 按方言校验并清理待执行单条 SQL：禁止空 SQL，拒绝多条语句，返回去掉首尾空白与尾部分号的文本。
+/// 按方言校验并清理待执行单条 SQL：禁止空 SQL、未闭合块注释与多条语句，返回单语句文本。
 pub(crate) fn ensure_single_statement(engine: DbEngine, sql: &str) -> Result<String, ConnError> {
     let trimmed = sql.trim();
     if trimmed.is_empty() {
@@ -21,7 +25,7 @@ pub(crate) fn ensure_single_statement(engine: DbEngine, sql: &str) -> Result<Str
         });
     }
 
-    let statements = split_sql_statements(engine, trimmed);
+    let statements = split_sql_statements(engine, trimmed)?;
     if statements.is_empty() {
         return Err(ConnError::InvalidInput {
             detail: "SQL 不包含有效语句".into(),
@@ -37,23 +41,27 @@ pub(crate) fn ensure_single_statement(engine: DbEngine, sql: &str) -> Result<Str
 }
 
 /// 判断单条 MySQL 语句在遇到预处理协议 1295（`ER_UNSUPPORTED_PS`）时是否允许回退文本协议：
-/// 仅限去前置注释后以 `SHOW` / `DESCRIBE` / `DESC` / `EXPLAIN` 开头且全文不含分号 `;` 的只读语句。
+/// 仅限不含 `;`、不含 MySQL 可执行版本注释 `/*!`、注释合法闭合，且以 `SHOW`/`DESCRIBE`/`DESC`
+/// 或通过安全校验的只读 `EXPLAIN` 开头的单语句。
 pub(crate) fn is_safe_mysql_text_protocol_fallback(sql: &str) -> bool {
-    if sql.contains(';') {
+    if sql.contains(';') || sql.contains("/*!") {
         return false;
     }
-    let body = skip_ws_and_comments(sql);
+    let Ok(body) = skip_ws_and_comments(DbEngine::Mysql, sql) else {
+        return false;
+    };
     let upper = body.to_ascii_uppercase();
     starts_with_keyword(&upper, "SHOW")
         || starts_with_keyword(&upper, "DESCRIBE")
         || starts_with_keyword(&upper, "DESC")
-        || (starts_with_keyword(&upper, "EXPLAIN") && strip_safe_explain_prefix(body).is_ok())
+        || (starts_with_keyword(&upper, "EXPLAIN")
+            && strip_safe_explain_prefix(DbEngine::Mysql, body).is_ok())
 }
 
-/// 为指定引擎构造安全的只读 `EXPLAIN` SQL（绝不含 `ANALYZE`）。
+/// 为指定引擎构造安全的只读 `EXPLAIN` SQL（绝不含 `ANALYZE` / `ANALYSE`）。
 pub(crate) fn build_explain_sql(engine: DbEngine, sql: &str) -> Result<String, ConnError> {
     let single = ensure_single_statement(engine, sql)?;
-    let target = strip_safe_explain_prefix(&single)?;
+    let target = strip_safe_explain_prefix(engine, &single)?;
 
     let explain_sql = match engine {
         DbEngine::Sqlite => format!("EXPLAIN QUERY PLAN {target}"),
@@ -66,55 +74,170 @@ pub(crate) fn build_explain_sql(engine: DbEngine, sql: &str) -> Result<String, C
 /// 为 MySQL 构造降级表格版 `EXPLAIN <sql>`（当某些语句或旧版服务端不支持 `FORMAT=JSON` 时使用）。
 pub(crate) fn build_mysql_fallback_explain_sql(sql: &str) -> Result<String, ConnError> {
     let single = ensure_single_statement(DbEngine::Mysql, sql)?;
-    let target = strip_safe_explain_prefix(&single)?;
+    let target = strip_safe_explain_prefix(DbEngine::Mysql, &single)?;
     Ok(format!("EXPLAIN {target}"))
 }
 
-/// 跳过开头的全部空白与 SQL 注释（`-- ...`、`# ...`、`/* ... */`），防注释绕过关键字识别。
-fn skip_ws_and_comments(mut input: &str) -> &str {
+/// 扫描并跳过位于 `input[0..]` 的一段常规块注释 `/* ... */`，返回闭合 `*/` 之后的字节偏移。
+///
+/// - 仅在 `DbEngine::Postgres` 下支持嵌套块注释；SQLite 与 MySQL 遇首个 `*/` 立即闭合；
+/// - 遇未闭合块注释返回 `InvalidInput`（绝不默默吞掉尾部语句）。
+fn scan_block_comment_end(
+    engine: DbEngine,
+    bytes: &[u8],
+    start: usize,
+) -> Result<usize, ConnError> {
+    let nested = engine == DbEngine::Postgres;
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut depth = 1usize;
+
+    while i + 1 < len {
+        if nested && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+            if depth == 0 {
+                return Ok(i);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    Err(ConnError::InvalidInput {
+        detail: "SQL 包含未闭合的块注释".into(),
+    })
+}
+
+/// 判断 `bytes[i..]` 是否为 MySQL 可执行版本注释 `/*!...*/`（在 MySQL 中会实际执行，绝非无害注释）。
+fn is_mysql_executable_comment(engine: DbEngine, bytes: &[u8], i: usize) -> bool {
+    engine == DbEngine::Mysql
+        && i + 2 < bytes.len()
+        && bytes[i] == b'/'
+        && bytes[i + 1] == b'*'
+        && bytes[i + 2] == b'!'
+}
+
+/// 按方言跳过开头的全部空白与无害 SQL 注释（`-- ...`、仅 MySQL 的 `# ...`、常规 `/* ... */`）。
+///
+/// - MySQL 可执行版本注释 `/*!...*/` 不会被跳过，而是作为有效 SQL 正文保留；
+/// - 遇未闭合块注释立即报错。
+fn skip_ws_and_comments(engine: DbEngine, mut input: &str) -> Result<&str, ConnError> {
     loop {
         input = input.trim_start();
         let bytes = input.as_bytes();
         if bytes.len() >= 2 && bytes[0] == b'-' && bytes[1] == b'-' {
             match input.find('\n') {
                 Some(nl) => input = &input[nl + 1..],
-                None => return "",
+                None => return Ok(""),
             }
             continue;
         }
-        if bytes.first() == Some(&b'#') {
+        if engine == DbEngine::Mysql && bytes.first() == Some(&b'#') {
             match input.find('\n') {
                 Some(nl) => input = &input[nl + 1..],
-                None => return "",
+                None => return Ok(""),
             }
             continue;
         }
         if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1] == b'*' {
-            let mut i = 2;
-            let mut depth = 1usize;
-            while i + 1 < bytes.len() && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
+            if is_mysql_executable_comment(engine, bytes, 0) {
+                return Ok(input);
+            }
+            let end = scan_block_comment_end(engine, bytes, 0)?;
+            input = &input[end..];
+            continue;
+        }
+        return Ok(input);
+    }
+}
+
+/// 扫描以 `(` 开头的选项块，跳过字符串、标识符与按方言注释，找到匹配的闭合 `)` 字节索引。
+fn find_matching_paren(engine: DbEngine, input: &str) -> Result<usize, ConnError> {
+    let bytes = input.as_bytes();
+    if bytes.first() != Some(&b'(') {
+        return Err(ConnError::InvalidInput {
+            detail: "EXPLAIN 选项缺少起始括号".into(),
+        });
+    }
+
+    let len = bytes.len();
+    let mut i = 1;
+    let mut paren_depth = 1usize;
+
+    while i < len {
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                if paren_depth == 0 {
+                    return Ok(i);
+                }
+                i += 1;
+            }
+            b'\'' | b'"' | b'`' => {
+                i = scan_quoted_end(engine, bytes, i)?;
+            }
+            b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' if engine == DbEngine::Mysql => {
+                i += 1;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
+                if is_mysql_executable_comment(engine, bytes, i) {
+                    // MySQL 可执行注释内部内容视为正常语法继续扫描，不跳过其中的关键字或括号。
+                    i += 3;
+                    while i < len && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                } else {
+                    i = scan_block_comment_end(engine, bytes, i)?;
+                }
+            }
+            b'$' if engine == DbEngine::Postgres => {
+                if let Some(tag_len) = match_dollar_quote_tag(&bytes[i..]) {
+                    let tag = &bytes[i..i + tag_len];
+                    i += tag_len;
+                    while i + tag_len <= len && &bytes[i..i + tag_len] != tag {
+                        i += 1;
+                    }
+                    if i + tag_len <= len {
+                        i += tag_len;
+                    } else {
+                        return Err(ConnError::InvalidInput {
+                            detail: "EXPLAIN 选项包含未闭合的美元引号".into(),
+                        });
+                    }
                 } else {
                     i += 1;
                 }
             }
-            if depth > 0 {
-                return "";
+            _ => {
+                i += 1;
             }
-            input = &input[i..];
-            continue;
         }
-        return input;
     }
+
+    Err(ConnError::InvalidInput {
+        detail: "EXPLAIN 选项括号未闭合".into(),
+    })
 }
 
-/// 剥离括号内所有 SQL 注释，便于安全检测 PostgreSQL `EXPLAIN (...)` 选项中是否藏有 `ANALYZE`。
-fn strip_comments_in_segment(segment: &str) -> String {
+/// 按方言剥离片段内的无害注释（MySQL 可执行注释 `/*!...*/` 剥离壳体保留正文），便于安全检测 `ANALYZE`/`ANALYSE`。
+fn strip_comments_in_segment(engine: DbEngine, segment: &str) -> Result<String, ConnError> {
     let bytes = segment.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -127,122 +250,146 @@ fn strip_comments_in_segment(segment: &str) -> String {
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
-        } else if bytes[i] == b'#' {
+        } else if engine == DbEngine::Mysql && bytes[i] == b'#' {
             out.push(' ');
             i += 1;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
         } else if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out.push(' ');
-            i += 2;
-            let mut depth = 1usize;
-            while i + 1 < len && depth > 0 {
-                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
+            if is_mysql_executable_comment(engine, bytes, i) {
+                out.push(' ');
+                i += 3;
+                while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
+            } else {
+                out.push(' ');
+                i = scan_block_comment_end(engine, bytes, i)?;
             }
-            if depth > 0 {
-                break;
-            }
+        } else if engine == DbEngine::Mysql
+            && i + 1 < len
+            && bytes[i] == b'*'
+            && bytes[i + 1] == b'/'
+        {
+            out.push(' ');
+            i += 2;
         } else {
             let ch = segment[i..].chars().next().expect("valid utf-8 boundary");
             out.push(ch);
             i += ch.len_utf8();
         }
     }
-    out
+    Ok(out)
 }
 
-/// 剥离调用方可能已经传入的安全 `EXPLAIN` 前缀；若检测到任何形式的 `EXPLAIN ANALYZE` 立即拒绝。
-fn strip_safe_explain_prefix(sql: &str) -> Result<&str, ConnError> {
-    let body = skip_ws_and_comments(sql);
-    let upper = body.to_ascii_uppercase();
-    if !starts_with_keyword(&upper, "EXPLAIN") {
-        return Ok(body);
-    }
+fn is_analyze_keyword(upper_text: &str) -> bool {
+    starts_with_keyword(upper_text, "ANALYZE") || starts_with_keyword(upper_text, "ANALYSE")
+}
 
-    let rest = skip_ws_and_comments(&body["EXPLAIN".len()..]);
-    let rest_upper = rest.to_ascii_uppercase();
+fn contains_analyze_keyword(upper_text: &str) -> bool {
+    contains_keyword(upper_text, "ANALYZE") || contains_keyword(upper_text, "ANALYSE")
+}
 
-    // 显式拦截 `EXPLAIN ANALYZE` 及 PostgreSQL 括号选项 `EXPLAIN (... ANALYZE ...)`（含注释夹带）。
-    if starts_with_keyword(&rest_upper, "ANALYZE") {
-        return Err(ConnError::InvalidInput {
-            detail: "explain_readonly 禁止执行可能触发写副作用的 EXPLAIN ANALYZE".into(),
-        });
-    }
-    if rest.starts_with('(') {
-        let Some(close_idx) = rest.find(')') else {
-            return Err(ConnError::InvalidInput {
-                detail: "EXPLAIN 选项括号未闭合".into(),
-            });
-        };
-        let opts_clean = strip_comments_in_segment(&rest[1..close_idx]).to_ascii_uppercase();
-        if contains_keyword(&opts_clean, "ANALYZE") {
-            return Err(ConnError::InvalidInput {
-                detail: "explain_readonly 禁止执行包含 ANALYZE 选项的 EXPLAIN".into(),
-            });
+/// 剥离调用方可能已经传入的安全 `EXPLAIN` 前缀；若检测到任何形式的 `ANALYZE` / `ANALYSE`
+/// 或 MySQL 可执行版本注释选项，立即拒绝。
+fn strip_safe_explain_prefix(engine: DbEngine, sql: &str) -> Result<&str, ConnError> {
+    let mut current = skip_ws_and_comments(engine, sql)?;
+
+    loop {
+        let upper = current.to_ascii_uppercase();
+        if !starts_with_keyword(&upper, "EXPLAIN") {
+            return Ok(current);
         }
-        let inner = skip_ws_and_comments(&rest[close_idx + 1..]);
-        if inner.is_empty() {
+
+        let rest = skip_ws_and_comments(engine, &current["EXPLAIN".len()..])?;
+        if rest.is_empty() {
             return Err(ConnError::InvalidInput {
                 detail: "EXPLAIN 后缺少目标 SQL 语句".into(),
             });
         }
-        return Ok(inner);
-    }
 
-    // 处理 `EXPLAIN QUERY PLAN <stmt>`（兼容中间注释）。
-    if starts_with_keyword(&rest_upper, "QUERY") {
-        let after_query = skip_ws_and_comments(&rest["QUERY".len()..]);
-        let after_query_upper = after_query.to_ascii_uppercase();
-        if starts_with_keyword(&after_query_upper, "PLAN") {
-            let inner = skip_ws_and_comments(&after_query["PLAN".len()..]);
+        // MySQL 可执行版本注释跟在 EXPLAIN 之后可能藏有 `/*!80018 ANALYZE */`，直接拒绝。
+        if engine == DbEngine::Mysql && rest.starts_with("/*!") {
+            return Err(ConnError::InvalidInput {
+                detail: "explain_readonly 禁止在 EXPLAIN 中使用 MySQL 可执行版本注释".into(),
+            });
+        }
+
+        let rest_upper = rest.to_ascii_uppercase();
+        // 显式拦截 `EXPLAIN ANALYZE` / `EXPLAIN ANALYSE`（PostgreSQL 支持英式拼写）。
+        if is_analyze_keyword(&rest_upper) {
+            return Err(ConnError::InvalidInput {
+                detail: "explain_readonly 禁止执行可能触发写副作用的 EXPLAIN ANALYZE/ANALYSE"
+                    .into(),
+            });
+        }
+
+        if rest.starts_with('(') {
+            let close_idx = find_matching_paren(engine, rest)?;
+            let opts_clean =
+                strip_comments_in_segment(engine, &rest[1..close_idx])?.to_ascii_uppercase();
+            if contains_analyze_keyword(&opts_clean) {
+                return Err(ConnError::InvalidInput {
+                    detail: "explain_readonly 禁止执行包含 ANALYZE/ANALYSE 选项的 EXPLAIN".into(),
+                });
+            }
+            let inner = skip_ws_and_comments(engine, &rest[close_idx + 1..])?;
             if inner.is_empty() {
                 return Err(ConnError::InvalidInput {
-                    detail: "EXPLAIN QUERY PLAN 后缺少目标 SQL 语句".into(),
+                    detail: "EXPLAIN 后缺少目标 SQL 语句".into(),
                 });
             }
-            return Ok(inner);
+            current = inner;
+            continue;
         }
-    }
 
-    // 处理 `EXPLAIN FORMAT=JSON <stmt>` / `EXPLAIN FORMAT = TRADITIONAL <stmt>`。
-    if starts_with_keyword(&rest_upper, "FORMAT") {
-        let after_format = skip_ws_and_comments(&rest["FORMAT".len()..]);
-        if let Some(after_eq) = after_format.strip_prefix('=') {
-            let after_eq = skip_ws_and_comments(after_eq);
-            let fmt_len = after_eq
-                .find(|c: char| c.is_whitespace() || c == '/')
-                .unwrap_or(after_eq.len());
-            let inner = skip_ws_and_comments(&after_eq[fmt_len..]);
-            if inner.is_empty() {
-                return Err(ConnError::InvalidInput {
-                    detail: "EXPLAIN FORMAT=... 后缺少目标 SQL 语句".into(),
-                });
+        // 处理 `EXPLAIN QUERY PLAN <stmt>`。
+        if starts_with_keyword(&rest_upper, "QUERY") {
+            let after_query = skip_ws_and_comments(engine, &rest["QUERY".len()..])?;
+            let after_query_upper = after_query.to_ascii_uppercase();
+            if starts_with_keyword(&after_query_upper, "PLAN") {
+                let inner = skip_ws_and_comments(engine, &after_query["PLAN".len()..])?;
+                if inner.is_empty() {
+                    return Err(ConnError::InvalidInput {
+                        detail: "EXPLAIN QUERY PLAN 后缺少目标 SQL 语句".into(),
+                    });
+                }
+                current = inner;
+                continue;
             }
-            // 防止 `EXPLAIN FORMAT=TREE ANALYZE ...` 或后续夹带 ANALYZE。
-            if starts_with_keyword(&inner.to_ascii_uppercase(), "ANALYZE") {
-                return Err(ConnError::InvalidInput {
-                    detail: "explain_readonly 禁止执行可能触发写副作用的 EXPLAIN ANALYZE".into(),
-                });
-            }
-            return Ok(inner);
         }
-    }
 
-    if rest.is_empty() {
-        return Err(ConnError::InvalidInput {
-            detail: "EXPLAIN 后缺少目标 SQL 语句".into(),
-        });
+        // 处理 `EXPLAIN FORMAT=JSON <stmt>` / `EXPLAIN FORMAT = TRADITIONAL <stmt>`。
+        if starts_with_keyword(&rest_upper, "FORMAT") {
+            let after_format = skip_ws_and_comments(engine, &rest["FORMAT".len()..])?;
+            if let Some(after_eq) = after_format.strip_prefix('=') {
+                let after_eq = skip_ws_and_comments(engine, after_eq)?;
+                let fmt_len = after_eq
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(after_eq.len());
+                let inner = skip_ws_and_comments(engine, &after_eq[fmt_len..])?;
+                if inner.is_empty() {
+                    return Err(ConnError::InvalidInput {
+                        detail: "EXPLAIN FORMAT=... 后缺少目标 SQL 语句".into(),
+                    });
+                }
+                if (engine == DbEngine::Mysql && inner.starts_with("/*!"))
+                    || is_analyze_keyword(&inner.to_ascii_uppercase())
+                {
+                    return Err(ConnError::InvalidInput {
+                        detail:
+                            "explain_readonly 禁止执行可能触发写副作用的 EXPLAIN ANALYZE/ANALYSE"
+                                .into(),
+                    });
+                }
+                current = inner;
+                continue;
+            }
+        }
+
+        current = rest;
     }
-    Ok(rest)
 }
 
 fn starts_with_keyword(upper_text: &str, keyword: &str) -> bool {
@@ -355,7 +502,6 @@ pub(crate) fn extract_mysql_json_rows(val: &Value) -> Option<u64> {
 fn collect_mysql_rows(val: &Value, best: &mut Option<u64>) {
     match val {
         Value::Object(map) => {
-            // 优先取 `rows_examined_per_scan`，其次 `rows_produced_per_join` 或 `rows`。
             for key in ["rows_examined_per_scan", "rows_produced_per_join", "rows"] {
                 if let Some(n) = map.get(key).and_then(json_to_u64) {
                     *best = Some(best.map_or(n, |cur| cur.max(n)));
@@ -502,8 +648,51 @@ fn value_compact_string(v: &Value) -> String {
     }
 }
 
-/// 按方言感知的轻量级 SQL 语句分割器：忽略字面量、标识符、美元引号与注释内的分号，返回非空语句切片。
-fn split_sql_statements(engine: DbEngine, sql: &str) -> Vec<&str> {
+fn scan_quoted_end(engine: DbEngine, bytes: &[u8], start: usize) -> Result<usize, ConnError> {
+    let quote = bytes[start];
+    let allow_backslash = if quote == b'\'' {
+        match engine {
+            DbEngine::Mysql => true,
+            DbEngine::Sqlite => false,
+            DbEngine::Postgres => {
+                start > 0
+                    && matches!(bytes[start - 1], b'E' | b'e')
+                    && (start == 1
+                        || !(bytes[start - 2].is_ascii_alphanumeric() || bytes[start - 2] == b'_'))
+            }
+        }
+    } else {
+        false
+    };
+
+    let len = bytes.len();
+    let mut i = start + 1;
+    while i < len {
+        if allow_backslash && bytes[i] == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            if i + 1 < len && bytes[i + 1] == quote {
+                i += 2;
+                continue;
+            }
+            return Ok(i + 1);
+        }
+        i += 1;
+    }
+
+    Ok(len)
+}
+
+/// 按方言感知的 SQL 语句分割器：忽略字面量、标识符、美元引号与无害注释内的分号，返回非空语句切片。
+///
+/// 安全约束：
+/// - SQLite / MySQL 普通块注释不嵌套（防 `SELECT /* /* */ 1; DROP TABLE t` 吞分号）；
+/// - 仅 PostgreSQL 嵌套块注释；仅 MySQL 识别 `#` 行注释；
+/// - MySQL 可执行版本注释 `/*!...*/` 按代码正文扫描其中的分号；
+/// - 遇未闭合块注释直接拒绝。
+fn split_sql_statements(engine: DbEngine, sql: &str) -> Result<Vec<&str>, ConnError> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut out = Vec::new();
@@ -512,77 +701,32 @@ fn split_sql_statements(engine: DbEngine, sql: &str) -> Vec<&str> {
 
     while i < len {
         match bytes[i] {
-            // 单引号 / 双引号 / 反引号字面量与标识符。
             b'\'' | b'"' | b'`' => {
-                let quote = bytes[i];
-                // 仅 MySQL 普通单引号与 PostgreSQL `E'...'`/`e'...'` 扩展字符串支持反斜杠转义；
-                // SQLite 与标准 PostgreSQL 单引号不识别 `\'`，防止 `SELECT 'x\'; DROP TABLE t` 绕过切分。
-                let allow_backslash = if quote == b'\'' {
-                    match engine {
-                        DbEngine::Mysql => true,
-                        DbEngine::Sqlite => false,
-                        DbEngine::Postgres => {
-                            i > 0
-                                && matches!(bytes[i - 1], b'E' | b'e')
-                                && (i == 1
-                                    || !(bytes[i - 2].is_ascii_alphanumeric()
-                                        || bytes[i - 2] == b'_'))
-                        }
-                    }
-                } else {
-                    false
-                };
-                i += 1;
-                while i < len {
-                    if allow_backslash && bytes[i] == b'\\' && i + 1 < len {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == quote {
-                        if i + 1 < len && bytes[i + 1] == quote {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = scan_quoted_end(engine, bytes, i)?;
             }
-            // 行注释 `-- ...`
             b'-' if i + 1 < len && bytes[i + 1] == b'-' => {
                 i += 2;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
             }
-            // MySQL 行注释 `# ...`
             b'#' if engine == DbEngine::Mysql => {
                 i += 1;
                 while i < len && bytes[i] != b'\n' {
                     i += 1;
                 }
             }
-            // 块注释 `/* ... */`
             b'/' if i + 1 < len && bytes[i + 1] == b'*' => {
-                i += 2;
-                let mut depth = 1usize;
-                while i + 1 < len && depth > 0 {
-                    if bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                        depth += 1;
-                        i += 2;
-                    } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        depth -= 1;
-                        i += 2;
-                    } else {
+                if is_mysql_executable_comment(engine, bytes, i) {
+                    // MySQL 可执行版本注释内的 SQL 会真实执行，继续扫描其内部的分号与结构。
+                    i += 3;
+                    while i < len && bytes[i].is_ascii_digit() {
                         i += 1;
                     }
-                }
-                if depth > 0 {
-                    i = len;
+                } else {
+                    i = scan_block_comment_end(engine, bytes, i)?;
                 }
             }
-            // PostgreSQL 美元引号 `$tag$...$tag$`
             b'$' if engine == DbEngine::Postgres => {
                 if let Some(tag_len) = match_dollar_quote_tag(&bytes[i..]) {
                     let tag = &bytes[i..i + tag_len];
@@ -601,7 +745,7 @@ fn split_sql_statements(engine: DbEngine, sql: &str) -> Vec<&str> {
             }
             b';' => {
                 let candidate = sql[start..i].trim();
-                if has_non_comment_content(candidate) {
+                if has_non_comment_content(engine, candidate)? {
                     out.push(candidate);
                 }
                 i += 1;
@@ -614,10 +758,10 @@ fn split_sql_statements(engine: DbEngine, sql: &str) -> Vec<&str> {
     }
 
     let tail = sql[start..].trim();
-    if has_non_comment_content(tail) {
+    if has_non_comment_content(engine, tail)? {
         out.push(tail);
     }
-    out
+    Ok(out)
 }
 
 fn match_dollar_quote_tag(slice: &[u8]) -> Option<usize> {
@@ -638,8 +782,8 @@ fn match_dollar_quote_tag(slice: &[u8]) -> Option<usize> {
     None
 }
 
-fn has_non_comment_content(segment: &str) -> bool {
-    !skip_ws_and_comments(segment).is_empty()
+fn has_non_comment_content(engine: DbEngine, segment: &str) -> Result<bool, ConnError> {
+    Ok(!skip_ws_and_comments(engine, segment)?.is_empty())
 }
 
 #[cfg(test)]
@@ -648,7 +792,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn single_statement_allows_semicolon_in_literals_and_rejects_multi_statements() {
+    fn single_statement_enforces_dialect_quoting_comments_and_rejects_multi_statements() {
         assert_eq!(
             ensure_single_statement(DbEngine::Sqlite, "SELECT 'a;b' AS x; -- trailing comment")
                 .unwrap(),
@@ -657,7 +801,7 @@ mod tests {
         assert!(ensure_single_statement(DbEngine::Sqlite, "SELECT 1; DROP TABLE users").is_err());
         assert!(ensure_single_statement(DbEngine::Sqlite, "   ;  -- only comment").is_err());
 
-        // 防反斜杠单引号词法绕过：SQLite 与标准 PG 中 `'foo\'` 是已闭合字符串，后续 `; DROP TABLE` 必须被切出拒绝！
+        // 防反斜杠单引号词法绕过：SQLite 与标准 PG 中 `'foo\'` 是已闭合字符串，后续 `; DROP TABLE` 必须被切出拒绝。
         assert!(
             ensure_single_statement(DbEngine::Sqlite, "SELECT 'foo\\'; DROP TABLE users --'")
                 .is_err()
@@ -666,12 +810,51 @@ mod tests {
             ensure_single_statement(DbEngine::Postgres, "SELECT 'foo\\'; DROP TABLE users --'")
                 .is_err()
         );
-        // PG 显式扩展字符串 `E'...'` 中的 `\'` 与 `;` 合法。
         assert!(ensure_single_statement(DbEngine::Postgres, "SELECT E'foo\\';bar' AS txt").is_ok());
+
+        // SQLite / MySQL 不支持嵌套块注释：第一个 `*/` 立即闭合，`SELECT /* /* */ 1; DROP TABLE users` 必须识别为 2 条语句并拒绝！
+        assert!(
+            ensure_single_statement(DbEngine::Sqlite, "SELECT /* /* */ 1; DROP TABLE users")
+                .is_err(),
+            "SQLite 不应嵌套块注释而放行分号后语句"
+        );
+        assert!(
+            ensure_single_statement(DbEngine::Mysql, "SELECT /* /* */ 1; DROP TABLE users")
+                .is_err(),
+            "MySQL 不应嵌套块注释而放行分号后语句"
+        );
+        // PostgreSQL 支持嵌套块注释，合法嵌套且仅单语句应放行，但未闭合注释必须拒绝。
+        assert!(ensure_single_statement(DbEngine::Postgres, "SELECT /* /* */ */ 1").is_ok());
+        assert!(
+            ensure_single_statement(DbEngine::Postgres, "SELECT /* /* */ 1; DROP TABLE users")
+                .is_err()
+        );
+
+        // `#` 仅在 MySQL 为行注释，在 PostgreSQL 中是运算符，绝不把分号后内容吞成注释！
+        assert!(
+            ensure_single_statement(DbEngine::Postgres, "SELECT 1 # 2; DROP TABLE users").is_err()
+        );
+        assert!(
+            ensure_single_statement(DbEngine::Sqlite, "SELECT 1 # ; DROP TABLE users").is_err()
+        );
+        assert!(
+            ensure_single_statement(DbEngine::Mysql, "SELECT 1 # comment with ; inside").is_ok()
+        );
+
+        // MySQL 可执行版本注释 `/*!...*/` 不得被判空，且其中多语句分号必须被拦截！
+        assert!(
+            ensure_single_statement(DbEngine::Mysql, "/*!80000 SELECT 1 */").is_ok(),
+            "MySQL 可执行版本注释不应被误判为空注释"
+        );
+        assert!(
+            ensure_single_statement(DbEngine::Mysql, "/*!80000 SELECT 1; DROP TABLE users */")
+                .is_err(),
+            "MySQL 可执行版本注释内分号多语句必须被拦截"
+        );
     }
 
     #[test]
-    fn build_explain_blocks_analyze_including_comment_obfuscation() {
+    fn build_explain_blocks_analyze_analyse_paren_comment_and_mysql_version_comment() {
         assert_eq!(
             build_explain_sql(DbEngine::Sqlite, "SELECT * FROM users;").unwrap(),
             "EXPLAIN QUERY PLAN SELECT * FROM users"
@@ -684,30 +867,50 @@ mod tests {
             build_explain_sql(DbEngine::Postgres, "EXPLAIN (COSTS true) SELECT 1").unwrap(),
             "EXPLAIN (FORMAT JSON) SELECT 1"
         );
+        assert_eq!(
+            build_explain_sql(DbEngine::Postgres, "EXPLAIN (/* ) */ COSTS true) SELECT 1").unwrap(),
+            "EXPLAIN (FORMAT JSON) SELECT 1"
+        );
 
-        let blocked_cases = [
+        let blocked_pg = [
             "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN ANALYSE DELETE FROM users",
             "/* comment */ EXPLAIN ANALYZE DELETE FROM users",
+            "/* comment */ EXPLAIN ANALYSE DELETE FROM users",
             "-- lead comment\nEXPLAIN ANALYZE SELECT 1",
             "EXPLAIN /* inline */ ANALYZE DELETE FROM users",
             "EXPLAIN /* inline */ (ANALYZE) DELETE FROM users",
+            "EXPLAIN (ANALYSE true) DELETE FROM users",
+            "EXPLAIN (/* ) */ ANALYZE) DELETE FROM users",
+            "EXPLAIN (/* ) */ ANALYSE) DELETE FROM users",
             "EXPLAIN (FORMAT JSON, /* sneaky */ ANALYZE true) DELETE FROM users",
-            "EXPLAIN FORMAT=TREE ANALYZE SELECT 1",
+            "EXPLAIN EXPLAIN ANALYZE DELETE FROM users",
         ];
-        for sql in blocked_cases {
+        for sql in blocked_pg {
             assert!(
                 build_explain_sql(DbEngine::Postgres, sql).is_err(),
-                "应拒绝含 ANALYZE 的 EXPLAIN：{sql}"
+                "PostgreSQL 应拒绝危险 EXPLAIN：{sql}"
             );
+        }
+
+        let blocked_mysql = [
+            "EXPLAIN ANALYZE DELETE FROM users",
+            "EXPLAIN ANALYSE DELETE FROM users",
+            "EXPLAIN /*!80018 ANALYZE */ DELETE FROM users",
+            "EXPLAIN FORMAT=TREE /*!80018 ANALYZE */ SELECT 1",
+            "EXPLAIN FORMAT=TREE ANALYZE SELECT 1",
+            "EXPLAIN /* c */ ANALYZE DELETE FROM users",
+        ];
+        for sql in blocked_mysql {
             assert!(
                 build_explain_sql(DbEngine::Mysql, sql).is_err(),
-                "应拒绝含 ANALYZE 的 EXPLAIN：{sql}"
+                "MySQL 应拒绝危险 EXPLAIN：{sql}"
             );
         }
     }
 
     #[test]
-    fn mysql_text_protocol_fallback_is_strictly_allowlisted() {
+    fn mysql_text_protocol_fallback_is_strictly_allowlisted_and_blocks_version_comments() {
         assert!(is_safe_mysql_text_protocol_fallback("SHOW TABLES"));
         assert!(is_safe_mysql_text_protocol_fallback(
             "/* meta */ DESCRIBE users"
@@ -720,6 +923,9 @@ mod tests {
         ));
         assert!(!is_safe_mysql_text_protocol_fallback(
             "EXPLAIN ANALYZE DELETE FROM users"
+        ));
+        assert!(!is_safe_mysql_text_protocol_fallback(
+            "EXPLAIN /*!80018 ANALYZE */ DELETE FROM users"
         ));
         assert!(!is_safe_mysql_text_protocol_fallback(
             "SET SESSION TRANSACTION READ WRITE"
