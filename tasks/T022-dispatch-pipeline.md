@@ -48,6 +48,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T022` 完成 `opskeel-audit` `AuditDecision::Unattended` 补齐与 `opskeel-dispatch` 完整 10 步统一调用流水线、内置 `meta.audit_search`、`McpGrantStore` 及面向下游 `opskeel-mcp`/`opskeel-app` 的无凭据读取安全门面与一键组装工厂；已通过 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（276 通过 / 0 失败 / 2 忽略，含契约 §17 全部 12 条端到端验收用例）、`cargo build --workspace` 与 `cargo run -p xtask -- check-deps`（15 成员全通过），验收摘要已落盘 `outputs/T022/acceptance-run.txt`，待 Reviewer 独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
