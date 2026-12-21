@@ -1,8 +1,8 @@
 ---
 id: T023
 title: "opskeel-mcp MCP Server 默认只读入口实现"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-mcp/
   - outputs/T023/
@@ -35,11 +35,11 @@ reviewer:
 **依赖约束**：仅使用已确认依赖（`opskeel-core`、`opskeel-dispatch`、`rmcp`、`serde`、`serde_json`、`thiserror`、`tokio`、`uuid`）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 工具映射（`.` → `_`）、`readOnlyHint`/`destructiveHint` 注解与默认只读过滤测试通过
-- [ ] 覆盖契约用例 #9（未授权写能力不可见且强调被拒并审计）及撤权后立即失效、桌面未运行拒审测试
-- [ ] 本地 SQLite 生产标记沙箱 MCP 端到端测试通过（含脱敏、自动 `LIMIT` 限行、审计按 `grant_id` 可查）
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T023/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 工具映射（`.` → `_`）、`readOnlyHint`/`destructiveHint` 注解与默认只读过滤测试通过
+- [x] 覆盖契约用例 #9（未授权写能力不可见且强调被拒并审计）及撤权后立即失效、桌面未运行拒审测试
+- [x] 本地 SQLite 生产标记沙箱 MCP 端到端测试通过（含脱敏、自动 `LIMIT` 限行、审计按 `grant_id` 可查）
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T023/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -50,3 +50,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜verifier-1（首轮退回 #57 → 复审通过 #59）｜首轮捕获 `clippy::needless-bool` 门禁失败与 `McpServerConfig::bound_connection` 在 `ClientDynamic` 下可被显式传入他连接绕过的问题；Author 于 `e7c9a87e` 全部修复并补齐跨模式回归测试。复审独立核验 `write_scope`、`rmcp 3.16.0`（Apache-2.0）精简特性、工具映射与注解、契约用例 #9 与本地 SQLite 生产标记沙箱场景 C4 端到端闭环（脱敏/限行/按 `grant_id` 审计可查），实跑 `fmt` / `clippy -D warnings` / `cargo test --workspace`（293 passed / 2 ignored）/ `xtask check-deps` 全绿。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
