@@ -1,8 +1,8 @@
 ---
 id: T027
 title: "opskeel-audit 会话生命周期只追加迁移、缺口检测与 asciicast 录像器"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-audit/migrations/20261222000001_session_recordings.sql
   - crates/opskeel-audit/src/session.rs
@@ -36,10 +36,10 @@ reviewer:
 **依赖约束**：不新增未批准依赖（复用 `opskeel-audit` 已有的 `opskeel-core`、`sqlx`、`sha2`、`serde`、`serde_json`、`thiserror`、`time`、`tokio`、`uuid`）；不触碰 `event.rs`/`anchor.rs` 与历史迁移文件。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
-- [ ] 新迁移幂等且 `UPDATE`/`DELETE` 触发器生效，未改动已有 `20261212000001_audit_events.sql`
-- [ ] 集成测试覆盖 `session_started`/`session_closed` 只追加配对、缺少 `session_closed` 标缺口、篡改录像检出哈希不符、跨分块滑动窗口脱敏、Unix `0o600` 权限与写入故障冻结
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T027/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [x] 新迁移幂等且 `UPDATE`/`DELETE` 触发器生效，未改动已有 `20261212000001_audit_events.sql`
+- [x] 集成测试覆盖 `session_started`/`session_closed` 只追加配对、缺少 `session_closed` 标缺口、篡改录像检出哈希不符、跨分块滑动窗口脱敏、Unix `0o600` 权限与写入故障冻结
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T027/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -49,3 +49,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-1（独立隔离工作区核验，消息板 #81）｜已独立检出 `4810bb8e` 核验 `write_scope`（历史迁移/已有文件零触碰、0 新增依赖、0 `unsafe`/0 `#[allow]`）、只追加迁移与触发器、会话链/缺口/篡改校验、`asciicast` v2 录像器跨平台权限与跨分块滑窗脱敏及写失败冻结，并实跑 `fmt`/`clippy -D warnings`/`cargo test --workspace`（318 passed / 2 ignored）/`xtask check-deps` 全绿。代码已合入 `main`，待批次收口同步 `HANDOFF.md` 后置 `done`。
