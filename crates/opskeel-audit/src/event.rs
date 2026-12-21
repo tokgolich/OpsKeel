@@ -35,7 +35,8 @@ fn parse_ts(s: &str) -> Option<OffsetDateTime> {
 /// 审计记录的判定结果（契约第 9 节 `decision` 列）。
 ///
 /// 与 [`opskeel_core::Decision`] 的区别：这里记录的是**最终结局**——
-/// 审批通过记为 `Approved`，审批被拒记为 `Denied`，审批超时记为 `Expired`（契约第 17 节第 6 条）。
+/// 审批通过记为 `Approved`，非生产无人值守自动放行记为 `Unattended`（ADR-001 §2.2），
+/// 审批被拒记为 `Denied`，审批超时记为 `Expired`（契约第 17 节第 6 条）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditDecision {
@@ -43,6 +44,8 @@ pub enum AuditDecision {
     Allow,
     /// 经人工审批后放行。
     Approved,
+    /// 非生产「无人值守免审批模式」自动放行（严禁用于生产/未标注环境或 L4）。
+    Unattended,
     /// 策略拒绝或审批被拒。
     Denied,
     /// 审批超时（按拒绝处理）。
@@ -53,9 +56,10 @@ pub enum AuditDecision {
 
 impl AuditDecision {
     /// 全部取值。
-    pub const ALL: [AuditDecision; 5] = [
+    pub const ALL: [AuditDecision; 6] = [
         AuditDecision::Allow,
         AuditDecision::Approved,
+        AuditDecision::Unattended,
         AuditDecision::Denied,
         AuditDecision::Expired,
         AuditDecision::Failed,
@@ -66,6 +70,7 @@ impl AuditDecision {
         match self {
             AuditDecision::Allow => "allow",
             AuditDecision::Approved => "approved",
+            AuditDecision::Unattended => "unattended",
             AuditDecision::Denied => "denied",
             AuditDecision::Expired => "expired",
             AuditDecision::Failed => "failed",
@@ -433,5 +438,48 @@ mod tests {
         );
         ev.rows_affected = Some(u64::MAX);
         assert!(matches!(ev.to_cells(), Err(AuditError::InvalidEvent(_))));
+    }
+
+    #[test]
+    fn unattended_decision_roundtrips_across_str_serde_and_cells() {
+        assert_eq!(AuditDecision::ALL.len(), 6);
+        assert!(AuditDecision::ALL.contains(&AuditDecision::Unattended));
+        assert_eq!(AuditDecision::Unattended.as_str(), "unattended");
+        assert_eq!(
+            AuditDecision::parse("unattended"),
+            Some(AuditDecision::Unattended)
+        );
+        let json = serde_json::to_string(&AuditDecision::Unattended).unwrap();
+        assert_eq!(json, "\"unattended\"");
+        assert_eq!(
+            serde_json::from_str::<AuditDecision>(&json).unwrap(),
+            AuditDecision::Unattended
+        );
+
+        let ctx = InvokeCtx::from_request(
+            InvokeRequest {
+                principal: Principal::BuiltinAgent {
+                    session: Uuid::now_v7(),
+                    model: "example-model".into(),
+                },
+                target: Some(opskeel_core::ConnectionRef::generate()),
+                parent: None,
+                timeout: Duration::from_secs(10),
+            },
+            Environment::Test,
+        );
+        let mut ev = AuditEvent::from_ctx(
+            &ctx,
+            CapabilityId::new("db.query").unwrap(),
+            "UPDATE users SET status = 0",
+            [3u8; 32],
+            RiskLevel::L3,
+            AuditDecision::Unattended,
+        );
+        ev.outcome = Some(Outcome::Ok);
+        ev.ts = parse_ts(&format_ts(ev.ts).unwrap()).unwrap();
+        let back = AuditEvent::from_cells(1, ev.to_cells().unwrap()).unwrap();
+        assert_eq!(back, ev);
+        assert_eq!(back.decision, AuditDecision::Unattended);
     }
 }

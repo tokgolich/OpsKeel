@@ -13,6 +13,22 @@ opskeel-policy.workspace = true
 opskeel-audit.workspace = true
 opskeel-redact.workspace = true
 opskeel-caps.workspace = true
+async-trait = "0.1.92"
+# 禁用默认 HTTP/文件远程 $ref 解析与 TLS 特性，既保持轻量化又防止校验本地 Schema 时产生外网/文件 I/O。
+jsonschema = { version = "0.65.0", default-features = false }
+schemars = "1.2.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+time = { version = "0.3.55", features = ["formatting", "parsing"] }
+tokio = { version = "1.54.2", features = ["sync", "time"] }
+uuid = { version = "1.29.3", features = ["v7", "serde"] }
+
+[dev-dependencies]
+# 复用 workspace 已锁定的 sqlx（仅 sqlite + runtime-tokio）在本地沙箱集成测试中构建临时 .sqlite 夹具。
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
+tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt-multi-thread"] }
 
 [lints]
 workspace = true
