@@ -1,0 +1,64 @@
+# T017 验收实跑摘要（opskeel-vault 系统钥匙串凭据隔离与连接元数据管理）
+
+- 日期：2026-12-21
+- 执行者：antigravity（vault-dev）
+- 分支：agent/antigravity/T017
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+- 测试环境：本地临时目录（std::env::temp_dir 下随机目录，Drop 自动清理）与内存 SQLite / InMemorySecretStore，未触碰真实操作系统钥匙串，未连接任何外部数据库或服务器。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| cargo fmt --all --check | 0 | 无差异 |
+| cargo clippy --workspace --all-targets -- -D warnings | 0 | 0 告警 |
+| cargo test --workspace | 0 | 全 workspace 124 个测试通过，0 失败，0 忽略 |
+| cargo run -p xtask -- check-deps | 0 | “check-deps 通过：15 个 workspace 成员的依赖方向符合契约” |
+
+其中 `opskeel-vault` 共 23 个测试：单元测试 13 个（`secret` 4、`connection` 2、`store` 3、`ssh_config` 3、`smoke` 1）、集成测试 7 个（`tests/vault_integration.rs`）、编译期防泄露文档测试 3 个（`compile_fail`）。
+
+## 验收项与测试对照
+
+1. 凭据隔离层与防泄露（契约 §11、用例 #11 的 vault 侧要求）
+   - `SecretStore` trait、`KeyringSecretStore`（`keyring` 4.2.0 `v1` 特性）与 `InMemorySecretStore`：
+     `secret::tests::in_memory_secret_store_crud_and_debug_redaction`、
+     `secret::tests::keyring_account_key_only_contains_uuid_and_slot`、
+     `all_five_connection_kinds_and_validation_rules`
+   - 敏感值包装 `SecretString` 与 `ResolvedConnection`（`Debug` 固定 `[REDACTED]`、不实现 `Display`/`Serialize`、`Drop` 安全清零）：
+     `secret::tests::secret_string_redacts_debug_and_compares_correctly`、
+     3 个 `compile_fail` doctest（`SecretString` 禁止 `Display` / `Serialize`、`ResolvedConnection` 禁止 `Serialize`）
+   - 底层 `keyring::Error`（含 `BadEncoding(Vec<u8>)`、`BadDataFormat(Vec<u8>, _)` 等）脱敏映射：
+     `secret::tests::map_keyring_error_never_leaks_secret_bytes`
+   - 随机高熵密码 / 私钥口令 / Token 全文断言（`Debug` / `Display` / JSON / 错误链 / 磁盘 SQLite `.db`+`-wal`+`-shm` 原始字节零明文）与写钥匙串失败元数据自动回滚：
+     `random_high_entropy_secrets_never_leak_into_debug_json_errors_or_sqlite_file`、
+     `create_connection_rolls_back_metadata_and_never_leaks_secret_on_keyring_failure`
+
+2. 本地 SQLite 连接元数据存储（带可追踪迁移 `migrations/20261221000001_connections.sql`）
+   - 全部 5 类连接类型（`Sqlite | Mysql | Postgres | Redis | Ssh`）持久化、安全摘要 `ConnectionSummary`（序列化 `ref` 字段）与字段校验（拒绝 PEM 私钥头混入元数据）：
+     `store::tests::create_get_update_delete_connection_roundtrip`、
+     `store::tests::duplicate_name_is_rejected`、
+     `connection::tests::pem_private_key_in_metadata_is_rejected`、
+     `all_five_connection_kinds_and_validation_rules`
+   - SQLite 文件重开迁移幂等、孤立凭据防护与批量新建重名回滚：
+     `persistence_reopen_orphan_secret_guard_and_batch_rollback`
+
+3. 环境标签权限守卫与批量/降级清单（ADR-001 §2.2、契约 §5.2）
+   - 覆盖全部 5 类 `Principal`（`Human`、`BuiltinAgent`、`AcpAgent`、`McpClient`、`Cli { tty: true }`、`Cli { tty: false }`），非 `Human` 主体在 `set_environment` / `batch_set_environment` / `batch_set_environment_uniform` / `preview_environment_changes` 一律硬拒绝且不修改数据库；
+   - 降级与批量变更输出完整 `EnvironmentChangePlan`（`changed_count`、`downgrade_count`、`prod_downgrade_count`、`requires_confirmation`），缺失目标原子回滚、重复连接 id 拒绝：
+     `environment_change_permission_matrix_covers_all_five_principals`、
+     `connection::tests::downgrade_classification_matches_adr001`、
+     `store::tests::batch_set_environment_is_atomic_on_missing_connection`
+
+4. `~/.ssh/config` 只读解析导入与按规则批量预标环境
+   - 覆盖多 Host、`HostName` / `Port` / `User` / `IdentityFile` / `ProxyJump`（含 `none`）/ `IdentitiesOnly`、通配符忽略与否定模式（`*`、`*.corp`、`!pattern`）、全行与行内注释、`Match`/`Include` 安全跳过、省略 `HostName` 回退别名；
+   - 使用真实含高熵随机私钥正文的临时文件、不存在的私钥路径及 `chmod 000` 不可读私钥文件实测，验证只保存路径摘要且绝不打开或读取私钥正文（含磁盘 SQLite 字节扫描）：
+     `ssh_config::tests::parses_multi_host_comments_wildcards_and_proxy_jump`、
+     `ssh_config::tests::preview_environment_rules_matches_alias_cidr_and_jump`、
+     `ssh_config::tests::glob_and_cidr_edge_cases`、
+     `ssh_config_file_import_never_reads_private_key_content_and_supports_rule_preview`、
+     `ssh_config_negation_fallback_hostname_and_missing_file`
+
+5. 依赖与写入边界检查
+   - 仅使用契约 §15 / T002 已确认依赖（`opskeel-core`、`keyring` 4.2.0、`sqlx` 0.9.1、`serde`、`serde_json`、`thiserror`、`time`、`uuid`、`tokio`），未引入任何未批准依赖；
+   - `xtask check-deps` 通过，`opskeel-vault` 仅依赖内部 crate `opskeel-core`；
+   - 仅修改 `crates/opskeel-vault/`、`outputs/T017/`、`tasks/T017-vault-connections.md` 进度记录及随依赖更新的 `Cargo.lock`（合并时由协调者统一重建）；未改 `HANDOFF.md`、`AGENTS.md` 或勾选验收框。

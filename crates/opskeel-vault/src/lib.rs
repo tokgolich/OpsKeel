@@ -1,7 +1,43 @@
-//! 凭据：系统钥匙串读写与连接配置（不含明文）。
+//! 凭据隔离与连接元数据管理（契约 `docs/20261212-capability-policy-contract.md` §2、§5.2、§11；
+//! `docs/20261216-adr-001-safety-rules-and-preview.md` §2.2）。
 //!
-//! 当前为 T003 工程骨架占位，业务类型与实现由后续任务按
-//! `docs/20261212-capability-policy-contract.md` 补齐。
+//! 职责划分：
+//! - [`secret`]：敏感值防泄露包装 [`SecretString`]、[`SecretStore`] trait、基于 `keyring` 4.2.0 的
+//!   [`KeyringSecretStore`] 与内存测试实现 [`InMemorySecretStore`]；
+//! - [`connection`]：非敏感连接元数据 [`ConnectionRecord`]、安全摘要视图 [`ConnectionSummary`]、
+//!   瞬时建连视图 [`ResolvedConnection`] 及环境标签变更清单；
+//! - [`store`]：本地 SQLite 连接元数据存储 [`ConnectionStore`]（带嵌入 `migrations/`）与仅限
+//!   `Principal::Human` 的环境标签修改权限守卫；
+//! - [`ssh_config`]：`~/.ssh/config` 只读解析导入与按规则批量预标环境（绝不读取私钥正文）；
+//! - [`vault`]：协调元数据存储与凭据隔离存储的顶层 [`Vault`] 门面。
+
+mod connection;
+mod error;
+mod secret;
+mod ssh_config;
+mod store;
+mod vault;
+
+pub use connection::{
+    ConnectionKind, ConnectionRecord, ConnectionSummary, EnvironmentChangeItem,
+    EnvironmentChangePlan, NewConnection, ResolvedConnection, SshOptions, UpdateConnection,
+    environment_strictness_rank, format_ts, is_environment_downgrade, parse_ts,
+};
+pub use error::VaultError;
+pub use secret::{
+    DEFAULT_KEYRING_SERVICE, InMemorySecretStore, KeyringSecretStore, SecretKind, SecretStore,
+    SecretString,
+};
+pub use ssh_config::{
+    EnvironmentRule, EnvironmentRuleMatcher, SshConfigEntry, SshConfigParseResult,
+    SshImportPreviewItem, default_ssh_config_path, parse_ssh_config, parse_ssh_config_file,
+    preview_ssh_import_environments,
+};
+pub use store::{ConnectionStore, ConnectionStoreOptions, ensure_human_for_environment_change};
+pub use vault::Vault;
+
+/// 再导出：时间戳类型。
+pub use time::OffsetDateTime;
 
 /// 本 crate 的包名，用于骨架冒烟测试与诊断输出。
 pub const CRATE_NAME: &str = env!("CARGO_PKG_NAME");
