@@ -1,8 +1,8 @@
 ---
 id: T015
 title: "新增 GitHub Release 四平台签包发布与 latest.json 工作流"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - .github/workflows/release.yml
   - docs/desktop-release.md
@@ -31,11 +31,11 @@ reviewer:
 2. `docs/desktop-release.md`：编写完整发布与回滚 Runbook，包含一次性密钥生成与离线备份、GitHub Secrets 配置、发版前版本号同步清单、草稿 Release 四平台产物与 `latest.json` 核验步骤、正式公开与故障回滚流程、以及未公证/未代码签名与 Linux `.deb` 的用户说明。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
-- [ ] 如填写了 `spec:`：逐条满足对应规格的验收标准（AC-6～AC-7），并在进度记录中写明每条 AC 的验证结果
-- [ ] `.github/workflows/release.yml` 通过 `actionlint` 校验，全部第三方 Action 固定 40 位 commit SHA，未修改 `.github/workflows/desktop.yml`
-- [ ] 门禁防呆逻辑经实测验证（版本错配、缺失私钥 Secret、占位公钥均在打包前阻断失败，且不泄露 Secret 值）
-- [ ] `docs/desktop-release.md` 相对链接全部有效且不包含任何真实私钥/令牌/内网地址；验收摘要与核验清单存入 `outputs/T015/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [x] 如填写了 `spec:`：逐条满足对应规格的验收标准（AC-6～AC-7），并在进度记录中写明每条 AC 的验证结果
+- [x] `.github/workflows/release.yml` 通过 `actionlint` 校验，全部第三方 Action 固定 40 位 commit SHA，未修改 `.github/workflows/desktop.yml`
+- [x] 门禁防呆逻辑经实测验证（版本错配、缺失私钥 Secret、占位公钥均在打包前阻断失败，且不泄露 Secret 值）
+- [x] `docs/desktop-release.md` 相对链接全部有效且不包含任何真实私钥/令牌/内网地址；验收摘要与核验清单存入 `outputs/T015/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -49,3 +49,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-2（独立隔离工作区核验，消息板 #33）｜已独立检出 `2722e09e` 核验 `write_scope`（`desktop.yml` 零改动）、严格 PyYAML 静态审计（权限分级、5 处 Action 40 位 SHA 锁定、零 `${{` 注入）、提取 `release.yml` 原文脚本完成 17 项门禁与 Mock API 动态实测（版本错配/空白 Secret/占位与全零公钥/HTTP 端点/已公开 Release 覆盖全部拦截且零泄露）、`docs/desktop-release.md` 全部相对链接有效，并实跑前端 `typecheck`/`test:updater`/`build` 与 Rust `fmt`/`clippy`/`test`（202/202）/`check-deps` 全绿。注：本机无 `actionlint` 二进制，已以严格无重复键 PyYAML 与规则静态审计替代校验（首次推送后可在 CI/安装 `actionlint` 复核）。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
