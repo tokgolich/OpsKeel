@@ -1,0 +1,422 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v0.1.0; defaults to v<version> from Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event_name }}-${{ inputs.release_tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    name: Preflight checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.gate.outputs.release_tag }}
+      release_version: ${{ steps.gate.outputs.release_version }}
+      is_prerelease: ${{ steps.gate.outputs.is_prerelease }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag, versions, signing secret, and updater config
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import sys
+          import tomllib
+          from pathlib import Path
+          from urllib.parse import urlsplit
+
+          SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+          TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
+          PLACEHOLDER_MARKERS = ("DEV-PLACEHOLDER", "REPLACE-BEFORE-RELEASE")
+          MINISIGN_RAW_PUBKEY_LEN = 42
+
+          errors = []
+
+          cargo_version = None
+          pkg_version = None
+          tauri_version = None
+          tauri_conf = {}
+
+          # 1. 读取三处版本号并校验基本格式
+          try:
+              with Path("Cargo.toml").open("rb") as fh:
+                  cargo_data = tomllib.load(fh)
+              val = cargo_data.get("workspace", {}).get("package", {}).get("version")
+              if isinstance(val, str) and val.strip() and val == val.strip():
+                  cargo_version = val
+              else:
+                  errors.append("Cargo.toml 缺少合法的 [workspace.package].version")
+          except Exception as exc:
+              errors.append(f"读取 Cargo.toml 失败：{exc}")
+
+          try:
+              with Path("app/package.json").open("r", encoding="utf-8") as fh:
+                  pkg_data = json.load(fh)
+              val = pkg_data.get("version")
+              if isinstance(val, str) and val.strip() and val == val.strip():
+                  pkg_version = val
+              else:
+                  errors.append("app/package.json 缺少合法的 version 字段")
+          except Exception as exc:
+              errors.append(f"读取 app/package.json 失败：{exc}")
+
+          try:
+              with Path("app/src-tauri/tauri.conf.json").open("r", encoding="utf-8") as fh:
+                  tauri_conf = json.load(fh)
+              val = tauri_conf.get("version")
+              if isinstance(val, str) and val.strip() and val == val.strip():
+                  tauri_version = val
+              else:
+                  errors.append("app/src-tauri/tauri.conf.json 缺少合法的 version 字段")
+          except Exception as exc:
+              errors.append(f"读取 app/src-tauri/tauri.conf.json 失败：{exc}")
+
+          # 2. 解析目标发布标签并严格核对与三处版本号一致
+          event_name = os.environ.get("EVENT_NAME", "").strip()
+          ref_type = os.environ.get("REF_TYPE", "").strip()
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          input_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+
+          if event_name == "push":
+              if ref_type != "tag" or not ref_name:
+                  errors.append(
+                      f"push 触发必须来自版本标签（当前 ref_type={ref_type!r}, ref_name={ref_name!r}）"
+                  )
+              release_tag = ref_name
+          else:
+              if input_tag:
+                  release_tag = input_tag
+              elif ref_type == "tag" and ref_name:
+                  release_tag = ref_name
+              elif cargo_version:
+                  release_tag = f"v{cargo_version}"
+              else:
+                  release_tag = ""
+
+          tag_version = ""
+          if not release_tag or not TAG_RE.fullmatch(release_tag):
+              errors.append(
+                  f"发布标签格式非法：{release_tag!r}（须符合 v<major>.<minor>.<patch>[-prerelease]）"
+              )
+          else:
+              tag_version = release_tag[1:]
+              for label, ver in (
+                  ("Cargo.toml", cargo_version),
+                  ("app/package.json", pkg_version),
+                  ("app/src-tauri/tauri.conf.json", tauri_version),
+              ):
+                  if ver is not None and not SEMVER_RE.fullmatch(ver):
+                      errors.append(f"{label} 版本号格式非法：{ver!r}")
+              if None not in (cargo_version, pkg_version, tauri_version):
+                  if not (tag_version == cargo_version == pkg_version == tauri_version):
+                      errors.append(
+                          "版本号不一致："
+                          f"tag={release_tag} (去 v 为 {tag_version}), "
+                          f"Cargo.toml={cargo_version}, "
+                          f"app/package.json={pkg_version}, "
+                          f"app/src-tauri/tauri.conf.json={tauri_version}"
+                      )
+
+          # 3. 校验 TAURI_SIGNING_PRIVATE_KEY Secret 非空（绝不回显 Secret 值）
+          has_signing_key = bool(os.environ.get("TAURI_SIGNING_PRIVATE_KEY", "").strip())
+          if not has_signing_key:
+              errors.append(
+                  "缺少 TAURI_SIGNING_PRIVATE_KEY Secret（或仅为空白字符），请按 docs/desktop-release.md 完成配置"
+              )
+
+          # 4. 校验 plugins.updater.pubkey 非占位/非全零且为合法 Minisign 公钥，endpoints 全为 https://
+          updater_cfg = (
+              tauri_conf.get("plugins", {}).get("updater", {})
+              if isinstance(tauri_conf, dict)
+              else {}
+          )
+          if not isinstance(updater_cfg, dict) or not updater_cfg:
+              errors.append("app/src-tauri/tauri.conf.json 缺少 plugins.updater 配置块")
+          else:
+              pubkey = updater_cfg.get("pubkey")
+              if not isinstance(pubkey, str) or not pubkey.strip():
+                  errors.append("plugins.updater.pubkey 不能为空")
+              else:
+                  pubkey_trimmed = pubkey.strip()
+                  if any(m in pubkey_trimmed.upper() for m in PLACEHOLDER_MARKERS):
+                      errors.append(
+                          "plugins.updater.pubkey 包含开发占位标识，发布前须替换为正式公钥"
+                      )
+                  else:
+                      try:
+                          decoded_bytes = base64.b64decode(pubkey_trimmed, validate=True)
+                          decoded_text = decoded_bytes.decode("utf-8")
+                      except Exception as exc:
+                          errors.append(
+                              f"plugins.updater.pubkey 外层 Base64/UTF-8 解码失败：{exc}"
+                          )
+                      else:
+                          if any(m in decoded_text.upper() for m in PLACEHOLDER_MARKERS):
+                              errors.append(
+                                  "plugins.updater.pubkey 注释包含开发占位标识（DEV-PLACEHOLDER），发布前须替换为正式公钥"
+                              )
+                          lines = decoded_text.splitlines()
+                          if len(lines) != 2 or not lines[0].startswith("untrusted comment:"):
+                              errors.append(
+                                  "plugins.updater.pubkey 不符合 Minisign 两行公钥格式（须含 untrusted comment 与载荷行）"
+                              )
+                          else:
+                              try:
+                                  raw_key = base64.b64decode(lines[1].strip(), validate=True)
+                              except Exception as exc:
+                                  errors.append(
+                                      f"plugins.updater.pubkey 内层 Base64 解码失败：{exc}"
+                                  )
+                              else:
+                                  if len(raw_key) != MINISIGN_RAW_PUBKEY_LEN:
+                                      errors.append(
+                                          f"Minisign 公钥原始长度应为 {MINISIGN_RAW_PUBKEY_LEN} 字节，实际为 {len(raw_key)}"
+                                      )
+                                  elif raw_key[:2] != b"Ed":
+                                      errors.append("Minisign 公钥算法标识必须为 Ed")
+                                  elif raw_key[10:42] == b"\x00" * 32:
+                                      errors.append(
+                                          "plugins.updater.pubkey 为全零占位公钥，严禁用于正式发布"
+                                      )
+
+              endpoints = updater_cfg.get("endpoints")
+              if not isinstance(endpoints, list) or len(endpoints) == 0:
+                  errors.append("plugins.updater.endpoints 必须为非空数组")
+              else:
+                  for idx, ep in enumerate(endpoints):
+                      if not isinstance(ep, str) or not ep.strip() or ep != ep.strip():
+                          errors.append(
+                              f"plugins.updater.endpoints[{idx}] 必须为无首尾空白的非空字符串"
+                          )
+                          continue
+                      parsed = urlsplit(ep)
+                      if not ep.startswith("https://") or parsed.scheme != "https":
+                          errors.append(
+                              f"plugins.updater.endpoints[{idx}] 必须使用 https:// 协议（实际为 {parsed.scheme!r}）"
+                          )
+                      elif not parsed.hostname:
+                          errors.append(f"plugins.updater.endpoints[{idx}] 缺少主机名")
+                      elif parsed.username is not None or parsed.password is not None:
+                          errors.append(
+                              f"plugins.updater.endpoints[{idx}] 不允许包含内嵌凭据"
+                          )
+
+          # 5. 校验发布覆盖配置已开启更新产物签名
+          try:
+              with Path("app/src-tauri/tauri.release.conf.json").open("r", encoding="utf-8") as fh:
+                  release_conf = json.load(fh)
+              if release_conf.get("bundle", {}).get("createUpdaterArtifacts") is not True:
+                  errors.append(
+                      "app/src-tauri/tauri.release.conf.json 必须开启 bundle.createUpdaterArtifacts: true"
+                  )
+          except Exception as exc:
+              errors.append(f"读取 app/src-tauri/tauri.release.conf.json 失败：{exc}")
+
+          if errors:
+              print("Preflight 发布门禁校验失败：", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          is_prerelease = "true" if "-" in tag_version else "false"
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as fh:
+                  fh.write(f"release_tag={release_tag}\n")
+                  fh.write(f"release_version={tag_version}\n")
+                  fh.write(f"is_prerelease={is_prerelease}\n")
+
+          print(
+              f"Preflight 门禁校验通过：tag={release_tag}, version={tag_version}, "
+              f"prerelease={is_prerelease}, signing_secret=present(redacted), pubkey=release, endpoints=https"
+          )
+          PY
+
+      - name: Verify target release tag is not already published
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.gate.outputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          from urllib.error import HTTPError, URLError
+          from urllib.parse import quote
+          from urllib.request import Request, urlopen
+
+          api_url = os.environ.get("GITHUB_API_URL", "").rstrip("/")
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          tag = os.environ.get("RELEASE_TAG", "").strip()
+          token = os.environ.get("GITHUB_TOKEN", "").strip()
+
+          if not api_url or not repo or not tag:
+              print("错误：缺少 GITHUB_API_URL / GITHUB_REPOSITORY / RELEASE_TAG", file=sys.stderr)
+              sys.exit(1)
+
+          url = f"{api_url}/repos/{repo}/releases/tags/{quote(tag, safe='')}"
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28",
+              "User-Agent": "OpsKeel-Release-Preflight",
+          }
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          req = Request(url, headers=headers, method="GET")
+          try:
+              with urlopen(req, timeout=15) as resp:
+                  status = resp.status
+                  body = resp.read().decode("utf-8", errors="replace")
+          except HTTPError as err:
+              if err.code == 404:
+                  print(f"校验通过：未发现已公开的 Release {tag}，允许创建/更新草稿 Release。")
+                  sys.exit(0)
+              print(
+                  f"错误：查询 GitHub Release 状态失败（HTTP {err.code}），按安全默认中止发布。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+          except URLError as err:
+              print(
+                  f"错误：查询 GitHub Release 状态网络异常（{err.reason}），按安全默认中止发布。",
+                  file=sys.stderr,
+              )
+              sys.exit(1)
+
+          if status == 200:
+              try:
+                  payload = json.loads(body)
+              except Exception:
+                  payload = {}
+              if not payload.get("draft", False):
+                  print(
+                      f"错误：标签 {tag} 对应的 GitHub Release 已正式公开（id={payload.get('id', 'unknown')}），禁止覆盖已公开 Release。",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+              print(f"校验通过：标签 {tag} 当前仅为草稿状态，允许继续更新草稿 Release。")
+              sys.exit(0)
+
+          print(f"错误：查询 GitHub Release 返回非预期状态码 {status}，中止发布。", file=sys.stderr)
+          sys.exit(1)
+          PY
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install Linux prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libfuse2t64
+
+      - name: Show active Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install frontend dependencies
+        run: npm --prefix app ci
+
+      - name: Run full workspace checks
+        run: |
+          npm --prefix app run typecheck
+          npm --prefix app run test:updater
+          npm --prefix app run build
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo run --locked -p xtask -- check-deps
+
+  release:
+    name: Release (${{ matrix.platform }})
+    needs: [preflight]
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x64
+            os: ubuntu-24.04
+          - platform: windows-x64
+            os: windows-2022
+          - platform: macos-arm64
+            os: macos-15
+          - platform: macos-x64
+            os: macos-15-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+
+      - name: Install Linux prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev libfuse2t64
+
+      - name: Show active Rust toolchain
+        run: rustup show active-toolchain
+
+      - name: Install frontend dependencies
+        run: npm --prefix app ci
+
+      - name: Build signed installers and upload draft release
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          NO_STRIP: 'true'
+        with:
+          projectPath: app
+          tagName: ${{ needs.preflight.outputs.release_tag }}
+          releaseName: 'OpsKeel ${{ needs.preflight.outputs.release_tag }}'
+          releaseBody: 'See the assets below to download and install this version.'
+          releaseDraft: true
+          prerelease: ${{ needs.preflight.outputs.is_prerelease == 'true' }}
+          uploadUpdaterJson: true
+          updaterJsonPreferNsis: true
+          uploadUpdaterSignatures: true
+          retryAttempts: 3
+          args: '--config src-tauri/tauri.release.conf.json -- --locked'

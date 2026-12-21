@@ -1,0 +1,73 @@
+# T015 验收实跑记录（GitHub Release 四平台签包发布与 latest.json 工作流）
+
+- 日期：2026-12-21
+- 分支：`agent/antigravity/T015`
+- 对应规格与设计：`docs/specs/20261221-desktop-updater/spec.md` / `design.md`（指纹 `sha256:cc15226b7da47882`）
+- 交付文件：`.github/workflows/release.yml`、`docs/desktop-release.md`、`outputs/T015/acceptance-run.txt`（另在 `tasks/T015-github-release-workflow.md` 追加进度记录；未修改 `.github/workflows/desktop.yml`、`HANDOFF.md`、`AGENTS.md`）
+- 运行环境：macOS（Apple Silicon），Node `v26.13.0` / npm `11.20.0` / Rust `rustc 1.100.1` / `cargo 1.100.1` / Python `3.14.9`（`PyYAML 6.0.3`）
+- `actionlint` 状态：本机未安装 `actionlint`（已核查 `PATH` 及常见二进制目录），改用严格无重复键 `PyYAML` 解析 + GitHub Actions 规则/安全静态审计 + 从 `release.yml` 原文提取门禁脚本的 17 项实跑自测替代验证；后续在装有 `actionlint` 的环境或 CI 中可复核。
+
+---
+
+## 一、AC-6 与 AC-7 逐条验证结果
+
+- **AC-6（质量门禁失败、三处版本号错配、缺失签名私钥 Secret、占位公钥或已公开 Release 覆盖均在打包前中止）**：**通过（本地全量实测）**
+  1. **三处版本号严格一致性校验**：从 `.github/workflows/release.yml` 提取 `preflight` 的 `steps.gate` 原文脚本实跑，分别验证标签错配（`v0.2.0` vs `0.1.0`）、根 `Cargo.toml` 错配、`app/package.json` 错配、`app/src-tauri/tauri.conf.json` 错配以及非法标签格式/路径穿越输入均返回 `rc=1` 阻断；合法 `push` 标签、`workflow_dispatch` 留空自动推导 `v<version>` 及预发布标签（`v0.2.0-rc.1` 自动置 `is_prerelease=true`）均返回 `rc=0`。
+  2. **签名私钥 Secret 非空校验且零泄露**：空字符串与纯空白 `TAURI_SIGNING_PRIVATE_KEY` 均返回 `rc=1` 阻断；使用哨兵测试值在正常与失败路径全部断言 `stdout` / `stderr` 均不包含 Secret 内容。
+  3. **公钥非占位/非全零与 HTTPS 端点校验**：针对当前仓库真实的 `app/src-tauri/tauri.conf.json`（含 `DEV-PLACEHOLDER-REPLACE-BEFORE-RELEASE` 且底层为全零 Ed25519 公钥）直接实跑返回 `rc=1`；针对伪造正常注释的全零 Ed25519 公钥返回 `rc=1`；针对明文 `http://` 端点与含内嵌凭据端点返回 `rc=1`；针对 `tauri.release.conf.json` 关闭 `createUpdaterArtifacts` 返回 `rc=1`。
+  4. **禁止覆盖已公开 Release 校验**：提取 `Verify target release tag is not already published` 原文脚本对抗本机临时 `127.0.0.1` Mock GitHub API 实跑：`HTTP 404`（未公开）返回 `rc=0` 允许创建草稿；`HTTP 200` 且 `draft=false`（已公开）返回 `rc=1` 硬阻断；`HTTP 500` 接口异常按安全默认返回 `rc=1` 中止，且哨兵 `GITHUB_TOKEN` 全程零泄露。
+  5. **全套工作区质量门禁实跑**：`preflight` 明确编排并在本地完整实跑通过全部 8 项检查（见第二节），且 `release` job 强制声明 `needs: [preflight]`。
+
+- **AC-7（门禁通过后创建四平台草稿 Release、含签名文件与 NSIS 优先的 `latest.json`、全量 40 位 SHA 锁定与最小权限隔离）**：**静态契约与安全规则全通过；真实云端草稿产出 `[待维护者首次线上演练]`**
+  1. **权限最小化与隔离**：顶层 `permissions: { contents: read }`，`preflight` 显式声明 `contents: read`，仅 `release` job 在 `needs: [preflight]` 之后声明 `contents: write`；`.github/workflows/desktop.yml` 保持 0 改动（`git diff` 为空）。
+  2. **四平台矩阵与打包参数**：`release` job 启用 `fail-fast: false`，四平台矩阵与 `desktop.yml` 严格一致（`ubuntu-24.04` + `NO_STRIP: 'true'`、`windows-2022`、`macos-15`、`macos-15-intel`）；`tauri-action` 精确传入 `projectPath: app`、`releaseDraft: true`、`uploadUpdaterJson: true`、`updaterJsonPreferNsis: true`、`uploadUpdaterSignatures: true`、`retryAttempts: 3`、`args: "--config src-tauri/tauri.release.conf.json -- --locked"`，并按标签预发布后缀自动传递 `prerelease`。
+  3. **第三方 Action 100% 固定 40 位 commit SHA**：
+     - `actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1`（与 `desktop.yml` 一致，且全部启用 `persist-credentials: false`）
+     - `actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0`（与 `desktop.yml` 一致）
+     - `tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # action-v1.0.1`
+  4. **无脚本注入风险**：全部 `run:` 块经静态检查确认不包含任何 `${{ ... }}` 直接插值，所有上下文与输入均通过 `env:` 传递。
+  5. **首次云端发布演练前置说明**：因生产 Minisign 签名私钥与 GitHub Repository Secrets 须由维护者本人离线生成与配置，实际在 GitHub Actions 触发首次草稿 Release 并核验四平台产物与 `latest.json` 须在维护者完成 `docs/desktop-release.md` 第 2～4 节初始化后按第 5～7 节清单执行。
+
+---
+
+## 二、本地自动化命令与静态/动态校验明细
+
+### 2.1 工作区全套 `preflight` 质量检查（本地实跑）
+
+1. `npm --prefix app ci`：**PASS**（exit 0，安装 30 个依赖包）
+2. `npm --prefix app run typecheck`（`tsc -b`）：**PASS**（exit 0）
+3. `npm --prefix app run test:updater`（`node --test src/updater/__tests__/controller.test.mjs`）：**PASS**（10 passed / 0 failed）
+4. `npm --prefix app run build`（`tsc -b && vite build`）：**PASS**（28 modules transformed）
+5. `cargo fmt --all --check`：**PASS**（exit 0）
+6. `cargo clippy --locked --workspace --all-targets -- -D warnings`：**PASS**（0 warnings，exit 0）
+7. `cargo test --locked --workspace`：**PASS**（37 test suites，202 passed / 0 failed / 0 ignored）
+8. `cargo run --locked -p xtask -- check-deps`：**PASS**（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
+
+### 2.2 `.github/workflows/release.yml` 静态规则校验与 17 项提取脚本实测
+
+- **YAML 与安全规则校验**：**PASS**（严格无重复键解析、`on` 触发器、顶层与 job 级 `permissions`、`concurrency.cancel-in-progress: false`、5 处 `uses:` 全部 40 位小写十六进制 SHA、2 处 `checkout` 均 `persist-credentials: false`、全文件 `run:` 零 `${{` 插值、`tauri-action` 全部必选参数及 `NO_STRIP: 'true'`、`desktop.yml` 零改动）。
+- **提取 `steps.gate` 14 项实测**：
+  - `C01` 合法 `push` 标签 `v0.1.0` + 三处版本一致 + 正式公钥 + 非空 Secret：**PASS**（`rc=0`，`is_prerelease=false`，Secret 零泄露）
+  - `C02` `workflow_dispatch` 留空 `release_tag` 自动推导 `v0.1.0`：**PASS**（`rc=0`）
+  - `C03` 预发布标签 `v0.2.0-rc.1` 自动识别 `is_prerelease=true`：**PASS**（`rc=0`）
+  - `C04` 标签版本错配（`v0.2.0` vs `0.1.0`）：**BLOCKED**（`rc=1`）
+  - `C05` 根 `Cargo.toml` 版本错配（`0.1.9`）：**BLOCKED**（`rc=1`）
+  - `C06` `app/package.json` 版本错配（`0.1.8`）：**BLOCKED**（`rc=1`）
+  - `C07` `app/src-tauri/tauri.conf.json` 版本错配（`0.1.7`）：**BLOCKED**（`rc=1`）
+  - `C08` 非法标签格式（缺 `v` / 含路径穿越 `../`）：**BLOCKED**（`rc=1/1`）
+  - `C09` 空 `TAURI_SIGNING_PRIVATE_KEY` Secret：**BLOCKED**（`rc=1`）
+  - `C10` 纯空白 `TAURI_SIGNING_PRIVATE_KEY` Secret：**BLOCKED**（`rc=1`）
+  - `C11` 当前仓库真实 `DEV-PLACEHOLDER` + 全零占位公钥：**BLOCKED**（`rc=1`，且哨兵 Secret 零泄露）
+  - `C12` 伪造正常注释的全零 Ed25519 公钥：**BLOCKED**（`rc=1`）
+  - `C13` 明文 `http://` 端点与含内嵌凭据端点：**BLOCKED**（`rc=1/1`）
+  - `C14` `tauri.release.conf.json` 关闭 `createUpdaterArtifacts`：**BLOCKED**（`rc=1`）
+- **提取已公开 Release 防覆盖步骤 3 项本地回环 Mock API 实测**：
+  - `C15` `HTTP 404`（无已公开 Release）：**PASS**（`rc=0`）
+  - `C16` `HTTP 200` + `draft=false`（已正式公开）：**BLOCKED**（`rc=1`）
+  - `C17` `HTTP 500`（API 异常安全默认中止）：**BLOCKED**（`rc=1`，且哨兵 `GITHUB_TOKEN` 零泄露）
+
+### 2.3 文档相对链接、CLI 命令实核与敏感信息扫描
+
+- `npm --prefix app run tauri -- signer generate --help`：实测核对 `-w, --write-keys <WRITE_KEYS>` 用法，确保 `docs/desktop-release.md` 命令行参数无多余 `--`。
+- 相对链接校验：`docs/desktop-release.md` 全部 15 条相对链接与 `tasks/T015-github-release-workflow.md` 全部 2 条相对链接均指向真实存在的文件（**PASS**）。
+- 敏感信息扫描：`.github/workflows/release.yml`、`docs/desktop-release.md`、`tasks/T015-github-release-workflow.md` 扫描结果零私钥、零真实令牌、零内网地址（**PASS**）。
