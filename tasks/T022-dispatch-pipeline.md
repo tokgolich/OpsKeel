@@ -1,0 +1,54 @@
+---
+id: T022
+title: "opskeel-dispatch 统一调用流水线、无人值守审计与 MCP 授权管理"
+owner:
+status: todo
+write_scope:
+  - crates/opskeel-dispatch/
+  - crates/opskeel-audit/src/event.rs
+  - outputs/T022/
+workspace: agent/<agent>/T022
+depends_on: [T016, T017, T018, T019, T021]
+spec:
+sensitivity: none
+lease_until:
+reviewer:
+---
+
+## 背景与目标
+依据已锁定[能力与策略契约](../docs/20261212-capability-policy-contract.md)（§4、§8、§9、§12、§14、§17）与 [ADR-001](../docs/20261216-adr-001-safety-rules-and-preview.md)，实现核心枢纽 `opskeel-dispatch`：将 `vault`、`risk`、`policy`、`redact`、`caps`、`audit` 串联为不可绕过的单一调用流水线，内置 `meta.audit_search` 与 MCP 授权（`grant`）管理，并在 `opskeel-audit` 补齐 `AuditDecision::Unattended` 变体。
+
+**实施范围**：
+1. 审计判定枚举补齐（仅改 `crates/opskeel-audit/src/event.rs`，不触碰 `T007` 的 `anchor.rs` / `tests/anchor.rs`）：
+   - 按契约 §9 新增 `AuditDecision::Unattended`（文本值 `"unattended"`），更新 `AuditDecision::ALL` 与往返测试，不修改既有 SQLite migration。
+2. 能力注册中心与完整 10 步调用流水线（契约 §4）：
+   - 第 1 步：查注册中心；未注册 → `Deny`，审计 `capability` 记 `meta.unknown`，脱敏原始名称记入 `payload_redacted`；
+   - 第 2 步：用已确认的 `jsonschema` 校验参数 Schema → 不合法直接 `Deny` 并审计；
+   - 第 3 步：按 `target` 从 `opskeel-vault` 解析真实 `Environment`（无目标的 `Meta` 能力按安全默认），通过 `InvokeCtx::from_request` 构造只读上下文；
+   - 第 4 步：通过注入 `opskeel-risk` 完成 `capability.assess()`（无法预览时按契约 §7 等级 +1）；
+   - 第 5 步：调用 `opskeel-policy` 判定（支持非生产 `unattended` 放行并标记审计 `AuditDecision::Unattended`）；
+   - 第 6 步：`RequireApproval` 先执行 `preview()`，计算 `params_hash = sha256(规范化参数)` 进入审批队列等待；批准后严格复核 `params_hash` 与目标一致才执行；拒绝/超时分别记 `Denied`/`Expired`；
+   - 第 7 步：带 `deadline` 执行 `execute()`（同一 Agent 会话串行化防并发写同一连接）；
+   - 第 8 步：经 `opskeel-redact` 对非人工输出脱敏限行、对所有审计载荷脱敏；
+   - 第 9 步：**先审计后返回**：任意分支必写 `AuditStore::append`；**若审计写入失败，严禁返回执行结果**，返回明确的审计故障错误（契约用例 #8）。
+3. 内置管理能力与 MCP 授权管理（供 GUI 与 MCP 共用）：
+   - 内置注册 `meta.audit_search`（`Effect::Read`，按契约 §14 仅限 `Principal::Human` 与 `Principal::BuiltinAgent` 调用，其余主体拒绝）；
+   - 实现 `McpGrantStore`（按「客户端 × 连接 × 能力」创建、查询、校验与即时撤销授权；写能力默认未授权，MCP 调用必带并核验有效 `grant_id`）。
+4. 端到端契约验收测试集：完整覆盖契约 §17 用例 #1～#12（使用本地 SQLite 沙箱与模拟测试能力，不连真实生产），并额外验证 `unattended` 放行审计标记与 MCP 撤权即刻生效。
+
+**依赖约束**：仅使用已确认依赖（`opskeel-core`/`vault`/`risk`/`policy`/`audit`/`redact`/`caps`、`jsonschema`、`sha2`、`serde`、`serde_json`、`thiserror`、`tokio`、`time`、`uuid`、`async-trait`）；`Cargo.lock` 由 Lead 合并时同步。
+
+## 验收条件（acceptance，Reviewer 逐项勾选）
+- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [ ] `crates/opskeel-audit/src/event.rs` 支持 `AuditDecision::Unattended` 且全部既有 `opskeel-audit` 测试通过
+- [ ] 集成测试逐条覆盖契约 §17 全部 12 条验收用例（含生产拒写、参数哈希篡改拦截、审批超时记 `expired`、审计写失败阻断结果返回、脱敏、凭据零泄露、越界规则拒载）
+- [ ] `meta.audit_search` 主体限制测试与 `McpGrantStore` 授权/校验/撤销即刻生效测试通过
+- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T022/acceptance-run.txt`
+- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+
+## 进度记录（owner 追加）
+- 2026-12-21｜antigravity｜初始化建卡，待认领。
+
+## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+
+## 复查结论（Reviewer 填写）

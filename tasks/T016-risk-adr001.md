@@ -1,0 +1,50 @@
+---
+id: T016
+title: "opskeel-risk 按 ADR-001 修订提权分级与只读排障白名单"
+owner:
+status: todo
+write_scope:
+  - crates/opskeel-risk/
+  - crates/opskeel-core/src/risk.rs
+  - samples/risk/
+  - docs/20261221-risk-adr001-regression.md
+  - outputs/T016/
+workspace: agent/<agent>/T016
+depends_on: []
+spec:
+sensitivity: none
+lease_until:
+reviewer:
+---
+
+## 背景与目标
+依据已确认的 [ADR-001](../docs/20261216-adr-001-safety-rules-and-preview.md)（§2.1、§2.2、§4）与已锁定[能力与策略契约](../docs/20261212-capability-policy-contract.md)（§6.2），将 `opskeel-risk` 中「`sudo` 对任意命令机械 +1」的旧逻辑修订为**按真实子命令与目标分级 + 清单外严格 `+1` 兜底**，并补齐高频只读排障白名单，消除生产正常运维误拦同时守住 L4 防线。
+
+**实施范围**：
+1. 提权包装器分级表（统一覆盖 `sudo` / `doas` / `pkexec` / `run0` / `su -c`，均附理由码 `privilege_escalation`）：
+   - 普通非敏感只读加提权（如 `sudo tail /var/log/nginx/error.log`、`sudo ls /tmp`、`sudo nginx -t`）→ L1；
+   - 敏感路径或不可静态确定路径读加提权（如 `sudo grep -r password /etc`）→ 最低 L2；直接读取凭据材料（`/etc/shadow`、`~/.ssh/id_*`、`*.key`、`*.pem` 等）→ 最低 L3；
+   - 普通有界写加提权（如 `sudo cp app.conf app.conf.bak`）→ L3；
+   - 限定可恢复应用服务控制与普通业务进程信号加提权（如 `sudo systemctl restart nginx`、`sudo kill -9 1234`）→ L3；
+   - 必须锁死 L4 的高危组合：`sudo systemctl poweroff|reboot|halt`、`sudo systemctl stop|disable|mask sshd|ssh|network*|systemd-*|firewalld|ufw`、`sudo kill ... 1` / `kill -9 -1`、`sudo iptables -F`、`sudo -E` 叠加非只读、远程脚本（`curl ... | sudo bash`）、提权递归删（`sudo rm -rf ...`）、解释器执行脚本（`sudo bash ./deploy.sh` / `sudo python ...`）、`sudo docker run ...`、提权未知命令与交互提权（`sudo -i` / `sudo su`）；
+   - 清单外一切提权组合一律走原等级 +1（上限 L4），零静默降级。
+2. 只读排障白名单补齐与修补：补齐 `jstack`、`jstat`、`jcmd`（仅明确只读子命令）、`arthas`（只读模式）、只读 `nc -zv`（**严格排除** `jmap -histo:live` 及可写子命令）；修复 `nginx -T` 大小写区分（`-T` 输出完整配置不得与 `-t` 同判 L0）。
+3. 同步更新 `crates/opskeel-core/src/risk.rs` 中 `privilege_escalation` 的文档注释（不改动枚举变体或序列化值）。
+4. 更新回归用例集 `samples/risk/golden.json`（覆盖 ADR-001 §2.2 全部指定用例变化与新增守护用例，双指标守护漏拦率与误拦率），并按 `AGENTS.md` §3.5 在 `docs/20261221-risk-adr001-regression.md` 落盘修订前后回归对比结果。
+
+**依赖约束**：不新增任何第三方依赖。
+
+## 验收条件（acceptance，Reviewer 逐项勾选）
+- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件）
+- [ ] ADR-001 §2.1 全部 8 类提权规则及严格 `+1` 兜底均有测试覆盖（含 `c-sh-12`、`a-sh-12a`、`a-sh-12b`、`b-sh-44`、`b-sh-38`、`b-sh-43` 及新增 L4/凭据读守护用例）
+- [ ] 高频只读排障白名单补齐且 `jmap -histo:live` 等高危项被排除、`nginx -T` 不再被误判 L0
+- [ ] `docs/20261221-risk-adr001-regression.md` 记录修订前后 `golden.json` 回归对比（含用例数、升降级明细与零漏拦核验）
+- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test -p opskeel-risk --test golden`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T016/acceptance-run.txt`
+- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+
+## 进度记录（owner 追加）
+- 2026-12-21｜antigravity｜初始化建卡，待认领。
+
+## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+
+## 复查结论（Reviewer 填写）

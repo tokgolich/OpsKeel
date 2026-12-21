@@ -1,0 +1,50 @@
+---
+id: T023
+title: "opskeel-mcp MCP Server 默认只读入口实现"
+owner:
+status: todo
+write_scope:
+  - crates/opskeel-mcp/
+  - outputs/T023/
+workspace: agent/<agent>/T023
+depends_on: [T022]
+spec:
+sensitivity: none
+lease_until:
+reviewer:
+---
+
+## 背景与目标
+依据已锁定[能力与策略契约](../docs/20261212-capability-policy-contract.md)（§2、§12、§17）与[产品规划](../docs/product-roadmap.md)（`v0.1-alpha` 场景 C4），实现 `opskeel-mcp` 的 MCP Server 入口，让 Claude Code / Codex 等外部 Agent 能通过标准 MCP 协议安全只读查库并全程受统一策略、脱敏与审计约束。
+
+**实施范围**：
+1. MCP 协议服务实现（基于 T002 已确认的官方 Rust SDK `rmcp` `3.13.0`，`Apache-2.0`）：
+   - 仅依赖 `opskeel-core` 与 `opskeel-dispatch`（严禁绕过 Dispatcher 直接调用 `caps` 或 `conn`，受 `xtask check-deps` 守护）；
+   - 工具名映射：能力 ID `.` 转 `_`（如 `db.list_connections` → `db_list_connections`、`db.schema` → `db_schema`、`db.query` → `db_query`、`db.explain` → `db_explain`）；
+   - 自动由注册中心的 `CapabilitySpec` 生成工具定义与输入 Schema，`Effect::Read` 标注 `readOnlyHint: true`，`Effect::Admin` 标注 `destructiveHint: true`；
+   - 默认只暴露 `Effect::Read` 能力；写能力仅在该客户端对目标连接存在有效 `grant` 时可见；未授权能力既不出现在 `tools/list` 中，强行 `tools/call` 时经 `Dispatcher` 拒绝并落审计（契约用例 #9）；`PtySession`、`ssh.tunnel_*` 与 `meta.audit_search` 不对外部 MCP 暴露。
+2. 主体与授权绑定：
+   - 每次 MCP 调用绑定 `Principal::McpClient { client, grant }`；授权在 `McpGrantStore` 撤销后下一次调用立即失效；
+   - 桌面端未运行时，任何触发 `RequireApproval` 的 MCP 请求直接返回明确拒绝（契约 §8）。
+3. `v0.1-alpha` 端到端验收测试（覆盖场景 C4 的 MCP 侧）：
+   - 以本地 SQLite 沙箱（在 `opskeel-vault` 标记为 `Environment::Prod`）启动 MCP Server（stdio 传输或内存双工通道），模拟外部 MCP 客户端拉取工具列表、执行只读查订单 SQL、尝试发起写 SQL 被拒，验证：
+     1. 敏感列已脱敏为 `***` 且无 `LIMIT` 查询已限行截断；
+     2. 审计日志中 `principal_kind = mcp_client`、`grant_id` 与 `invocation_id` 完整可追溯；
+     3. 任何返回与错误文本中均无凭据泄露。
+
+**依赖约束**：仅使用已确认依赖（`opskeel-core`、`opskeel-dispatch`、`rmcp`、`serde`、`serde_json`、`thiserror`、`tokio`、`uuid`）；`Cargo.lock` 由 Lead 合并时同步。
+
+## 验收条件（acceptance，Reviewer 逐项勾选）
+- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [ ] 工具映射（`.` → `_`）、`readOnlyHint`/`destructiveHint` 注解与默认只读过滤测试通过
+- [ ] 覆盖契约用例 #9（未授权写能力不可见且强调被拒并审计）及撤权后立即失效、桌面未运行拒审测试
+- [ ] 本地 SQLite 生产标记沙箱 MCP 端到端测试通过（含脱敏、自动 `LIMIT` 限行、审计按 `grant_id` 可查）
+- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T023/acceptance-run.txt`
+- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+
+## 进度记录（owner 追加）
+- 2026-12-21｜antigravity｜初始化建卡，待认领。
+
+## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+
+## 复查结论（Reviewer 填写）

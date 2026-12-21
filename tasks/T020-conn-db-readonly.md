@@ -1,0 +1,52 @@
+---
+id: T020
+title: "opskeel-conn 数据库连接层（SQLite/MySQL/PG 只读优先）"
+owner:
+status: todo
+write_scope:
+  - crates/opskeel-conn/
+  - outputs/T020/
+workspace: agent/<agent>/T020
+depends_on: [T017]
+spec:
+sensitivity: none
+lease_until:
+reviewer:
+---
+
+## 背景与目标
+依据已锁定[能力与策略契约](../docs/20261212-capability-policy-contract.md)（§2、§11）、[ADR-001](../docs/20261216-adr-001-safety-rules-and-preview.md)（§2.3、§2.4）与[产品规划](../docs/product-roadmap.md)（`v0.1-alpha`），实现 `opskeel-conn` 的首批数据库连接层，支撑 SQLite、MySQL、PostgreSQL 的只读优先连接、表结构查询、只读 SQL 执行与 `EXPLAIN` 估算。
+
+**实施范围**：
+1. 凭据安全组装与零泄露（契约 §11、用例 #11）：
+   - 依赖 `opskeel-core` 与 `opskeel-vault`；建连时按 `ConnectionRef` 从 `opskeel-vault` 读取元数据与钥匙串凭据，组装 `sqlx` 连接选项后立即丢弃明文变量；
+   - 统一清洗底层驱动错误（映射为安全 `ConnError`），确保任何连接失败、认证失败、超时或 SQL 报错中都不回显密码或带口令的 DSN。
+2. 按引擎只读保护（ADR-001 §2.4）：
+   - **SQLite**：使用 `SQLITE_OPEN_READ_ONLY` 只读打开模式（硬防止写入，不可被后续 SQL 改回）；
+   - **MySQL**：连接建立后在会话层设置 `SET SESSION TRANSACTION READ ONLY`（作为辅助防护，同时文档明示第一道防线为只读账号）；
+   - **PostgreSQL**：连接选项设置 `default_transaction_read_only=on`。
+3. 统一数据库查询原语（供 `opskeel-caps` 消费，且绝不向上层暴露凭据）：
+   - `list_connections()`（转发安全摘要）；
+   - `query_readonly(conn_ref, sql, timeout, max_rows)`（返回列元数据 + 结构化行数据 + 耗时 + 是否触发上限）；
+   - `explain_readonly(conn_ref, sql, timeout)`（强制默认 ≤ 5 秒超时，解析并返回执行计划与可选估算行数 `estimated_rows`）；
+   - `inspect_schema(conn_ref, filter)`（读取库、表、列类型、可空性、主键与索引元数据，覆盖 SQLite / MySQL / PostgreSQL）。
+4. 沙箱测试规范（`AGENTS.md` §3.4 最高红线）：
+   - 默认单测使用临时本地 SQLite 文件（零外部依赖，CI 100% 可跑）；
+   - MySQL / PostgreSQL 集成测试仅面向本地 `dev/` Docker 沙箱（通过环境变量显式开启 `#[ignore]` 集成用例，严禁任何真实生产或内网地址入仓）。
+
+**依赖约束**：仅使用已确认依赖（`opskeel-core`、`opskeel-vault`、`sqlx`（`runtime-tokio` + `sqlite`/`mysql`/`postgres`）、`tokio`、`thiserror`、`serde`、`serde_json`、`time`、`uuid`）；`Cargo.lock` 由 Lead 合并时同步。
+
+## 验收条件（acceptance，Reviewer 逐项勾选）
+- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [ ] 本地 SQLite 端到端测试通过：只读打开拒绝写语句、`query_readonly`、`explain_readonly`、`inspect_schema`、超时中断全部验证通过
+- [ ] 凭据泄露防护测试通过：注入随机高熵密码触发各类建连/查询错误，全文断言错误文本与 `Debug` 输出不含密码（契约用例 #11）
+- [ ] MySQL / PostgreSQL 驱动适配与只读会话选项代码完整，并附 `dev/` 本地容器沙箱集成测试（可按 `dev/README.md` 复现）
+- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T020/acceptance-run.txt`
+- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+
+## 进度记录（owner 追加）
+- 2026-12-21｜antigravity｜初始化建卡，待认领。
+
+## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
+
+## 复查结论（Reviewer 填写）
