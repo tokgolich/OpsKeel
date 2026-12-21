@@ -1,8 +1,8 @@
 ---
 id: T018
 title: "opskeel-policy 策略引擎、审批队列与非生产无人值守模式"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-policy/
   - outputs/T018/
@@ -37,11 +37,11 @@ reviewer:
 **架构约束**：严禁依赖除 `opskeel-core` 以外的内部 crate（受 `xtask check-deps` 守护）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] `toml` 依赖已获用户确认后再引入；策略矩阵全组合（5 风险 × 5 环境 × 5 主体类别）表驱动单元测试全部通过
-- [ ] 越界规则校验覆盖契约用例 #12（企图放宽「自动·生产·L3」或「任意·L4」或对 prod/unknown 开启无人值守均拒绝加载/拒绝生效）
-- [ ] 审批队列测试覆盖超时（返回过期）、参数哈希篡改复核失败、生产 L3 连接名输错拒绝、重复批准拦截与桌面未运行直接拒绝
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T018/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] `toml` 依赖已获用户确认后再引入；策略矩阵全组合（5 风险 × 5 环境 × 5 主体类别）表驱动单元测试全部通过
+- [x] 越界规则校验覆盖契约用例 #12（企图放宽「自动·生产·L3」或「任意·L4」或对 prod/unknown 开启无人值守均拒绝加载/拒绝生效）
+- [x] 审批队列测试覆盖超时（返回过期）、参数哈希篡改复核失败、生产 L3 连接名输错拒绝、重复批准拦截与桌面未运行直接拒绝
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T018/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -51,3 +51,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-2（独立隔离工作区核验，消息板 #23）｜已独立检出 `a5959f72` 核验 `write_scope`、已批准 `toml` 依赖边界、150 组策略矩阵全覆盖、14 类越界拒载与无人值守三层边界及内存审批队列并发/超时/哈希/连接名复核；实跑 `fmt` / `clippy -D warnings` / `cargo test --workspace`（125/125，其中 `opskeel-policy` 24/24）/ `xtask check-deps` 全绿。代码已合入 `main`（`8e250e1`），待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
