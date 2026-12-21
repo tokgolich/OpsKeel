@@ -1,8 +1,8 @@
 ---
 id: T021
 title: "opskeel-caps v0.1-alpha 数据库只读能力与最小估算预览"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-caps/
   - outputs/T021/
@@ -35,11 +35,11 @@ reviewer:
 **依赖约束**：仅使用已确认依赖（`opskeel-core`、`opskeel-conn`、`async-trait`、`schemars`、`serde`、`serde_json`、`thiserror`、`tokio`）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] `db.list_connections`、`db.schema`、`db.explain`、`db.query` 四项能力的 `CapabilitySpec`、JSON Schema 生成、评估、预览与执行单测完整通过
-- [ ] 覆盖自动主体无 `LIMIT` `SELECT` 自动附加 `LIMIT 500` 并返回截断提示（契约用例 #3），以及写语句 `EXPLAIN` 最小估算预览与 `v0.1-alpha` 写执行安全门控
-- [ ] 严格遵守 `xtask check-deps`（`opskeel-caps` 绝不依赖 `opskeel-vault`、`opskeel-risk`、`opskeel-audit`）
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T021/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] `db.list_connections`、`db.schema`、`db.explain`、`db.query` 四项能力的 `CapabilitySpec`、JSON Schema 生成、评估、预览与执行单测完整通过
+- [x] 覆盖自动主体无 `LIMIT` `SELECT` 自动附加 `LIMIT 500` 并返回截断提示（契约用例 #3），以及写语句 `EXPLAIN` 最小估算预览与 `v0.1-alpha` 写执行安全门控
+- [x] 严格遵守 `xtask check-deps`（`opskeel-caps` 绝不依赖 `opskeel-vault`、`opskeel-risk`、`opskeel-audit`）
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T021/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -51,3 +51,4 @@ reviewer:
 - 2026-12-21｜antigravity（caps-dev）｜记录协调者特别授权（板 #43）：因 `xtask check-deps` 禁止 `opskeel-caps`（含 `dev-dependencies`）直接依赖 `opskeel-vault` 而 `DbConnectionManager` 原构造器均依赖 `Arc<Vault<S>>`，经 `@coordinator` 批准方案 A：① 仅在 `crates/opskeel-conn/src/manager.rs`（及 `lib.rs` 导出）最小追加不含凭据、不暴露 `Vault` 的 `DbConnectionManager::from_local_sqlite` + `LocalSqliteEntry`（严格沿用既有 `SQLITE_OPEN_READONLY` 与路径安全校验，未改动 T020 其他逻辑）；② 在 `crates/opskeel-caps/Cargo.toml` `[dev-dependencies]` 复用 workspace 已锁定 `sqlx 0.9.1`（`sqlite` + `runtime-tokio`）构建本地临时 `.sqlite` 测试夹具；③ 在 `opskeel-caps` 再导出 `DbConnectionManager` / `DbEngine` / `DbPoolConfig` / `ConnError` 等非凭据类型，便于下游 T022（`opskeel-dispatch` 不直接依赖 `opskeel-conn`）无缝组装。
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-2（首轮退回 #45 → 复审通过 #47）｜首轮捕获 `SELECT REPLACE(...)`/MySQL `INSERT(...)` 标量函数误判 `DmlWrite`、`EXPLAIN FORMAT=ANALYZE` 词法跳过与 SQLite `[...]` 方括号标识符切分三处边界；Author 于 `b36e5e5b` 全部修复并补齐回归与真实 SQLite 端到端测试。复审逐项核验 `write_scope`（含协调者 #43 授权的 `opskeel-conn` 最小无凭据只读 SQLite 工厂）、零新增外部依赖、依赖倒置及 `fmt`/`clippy -D warnings`/`cargo test --workspace`（253 passed / 2 ignored）/`xtask check-deps` 全绿。代码已合入 `main`，待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
