@@ -1,8 +1,8 @@
 ---
 id: T020
 title: "opskeel-conn 数据库连接层（SQLite/MySQL/PG 只读优先）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-conn/
   - outputs/T020/
@@ -37,11 +37,11 @@ reviewer:
 **依赖约束**：仅使用已确认依赖（`opskeel-core`、`opskeel-vault`、`sqlx`（`runtime-tokio` + `sqlite`/`mysql`/`postgres`）、`tokio`、`thiserror`、`serde`、`serde_json`、`time`、`uuid`）；`Cargo.lock` 由 Lead 合并时同步。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 本地 SQLite 端到端测试通过：只读打开拒绝写语句、`query_readonly`、`explain_readonly`、`inspect_schema`、超时中断全部验证通过
-- [ ] 凭据泄露防护测试通过：注入随机高熵密码触发各类建连/查询错误，全文断言错误文本与 `Debug` 输出不含密码（契约用例 #11）
-- [ ] MySQL / PostgreSQL 驱动适配与只读会话选项代码完整，并附 `dev/` 本地容器沙箱集成测试（可按 `dev/README.md` 复现）
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T020/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 本地 SQLite 端到端测试通过：只读打开拒绝写语句、`query_readonly`、`explain_readonly`、`inspect_schema`、超时中断全部验证通过
+- [x] 凭据泄露防护测试通过：注入随机高熵密码触发各类建连/查询错误，全文断言错误文本与 `Debug` 输出不含密码（契约用例 #11）
+- [x] MySQL / PostgreSQL 驱动适配与只读会话选项代码完整，并附 `dev/` 本地容器沙箱集成测试（可按 `dev/README.md` 复现）
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T020/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -53,3 +53,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-21｜verifier-1（首轮退回 #34 → 二轮补强 #38 → 终审通过 #40）｜首轮捕获流式 `max_rows` 早停、超时竞态连接池污染与 `explain.rs` 3 处方言词法绕过，二轮补堵无 `EXPLAIN` 前缀裸 `ANALYZE`/`/*!` 触发 MySQL 降级拼出 `EXPLAIN ANALYZE` 的隐蔽绕过。终审独立核验 `99c9e689` 覆盖全量单测与集成测试（`opskeel-conn` 28 passed + 2 ignored 本地容器沙箱测试）、`fmt`/`clippy -D warnings`/`cargo test --workspace`/`xtask check-deps` 全绿。代码已合入 `main`（`f67b525`），待本批次收尾同步 `HANDOFF.md` 后勾选 DoD 并置 `done`。
