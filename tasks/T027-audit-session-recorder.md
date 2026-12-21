@@ -44,6 +44,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity（recorder-dev）｜在分支 `agent/antigravity/T027` 完成只追加迁移 `20261222000001_session_recordings.sql`、`SessionAuditStore`（同池/同库双向幂等迁移、独立哈希链与缺口/录像篡改核验）、`AsciicastRecorder`（asciicast v2、默认仅录 stdout 与显式 stdin 确认枚举、Unix `0o600`/Windows 独占创建、跨分块滑动窗口与未闭合 PEM 脱敏、实时 SHA-256 与写失败硬冻结）及 13 项集成测试；全仓 `fmt` / `clippy --locked --workspace --all-targets -- -D warnings` / `test --locked --workspace`（318 passed，其中 `opskeel-audit` 72 passed 零回归） / `xtask check-deps` 全绿，摘要已写入 `outputs/T027/acceptance-run.txt`，待独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

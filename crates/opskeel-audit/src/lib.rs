@@ -15,6 +15,8 @@ pub mod anchor;
 pub mod chain;
 mod error;
 mod event;
+pub mod recorder;
+pub mod session;
 mod store;
 
 pub use anchor::{
@@ -24,11 +26,23 @@ pub use anchor::{
 pub use chain::{CANONICAL_VERSION, CONTENT_COLUMNS, GENESIS_HASH};
 pub use error::AuditError;
 pub use event::{AuditDecision, AuditEvent, AuditRecord, Outcome, format_ts};
+pub use recorder::{
+    AsciicastRecorder, DEFAULT_MAX_BUFFER_BYTES, DEFAULT_OVERLAP_BYTES, RecorderConfig,
+    RecorderError, RecordingSummary, RedactFn, StdinRecordingPolicy, StdinRiskAcknowledgement,
+};
+pub use session::{
+    GapReason, SESSION_CANONICAL_VERSION, SESSION_CONTENT_COLUMNS, SessionAuditEvent,
+    SessionAuditRecord, SessionAuditStore, SessionClosedEvent, SessionEventKind, SessionFilter,
+    SessionIntegrity, SessionIntegrityEntry, SessionIntegrityReport, SessionStartedEvent,
+    SessionSummary, SessionType,
+};
 pub use store::{
     AuditFilter, AuditPage, AuditStore, AuditStoreOptions, BreakKind, ChainBreak,
     ChainVerification, MAX_PAGE_SIZE,
 };
 
+/// 再导出：SQLite 连接池类型（供同库共享连接池初始化 [`SessionAuditStore::from_pool`]）。
+pub use sqlx::SqlitePool;
 /// 再导出：事件时间类型。
 pub use time::OffsetDateTime;
 

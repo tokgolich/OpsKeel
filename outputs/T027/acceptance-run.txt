@@ -1,0 +1,43 @@
+# T027 验收实跑摘要（opskeel-audit 会话生命周期只追加迁移、缺口检测与 asciicast 录像器）
+
+- 日期：2026-12-22
+- 执行者：antigravity（swarm worker `recorder-dev`）
+- 分支：`agent/antigravity/T027`
+- 工具链：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+- 测试环境：仅使用本机随机临时目录（Drop 自动清理）、内存 SQLite 与本地内存故障注入，未连接任何外部数据库、服务器或付费 API；未新增任何第三方或内部依赖（内部依赖维持仅 `opskeel-core`）；0 `unsafe` / 0 `#[allow]`；未触碰已有 `20261212000001_audit_events.sql`、`event.rs`、`anchor.rs`、`store.rs`、`chain.rs`、`error.rs`、`Cargo.toml`、`Cargo.lock`、`HANDOFF.md` 与 `AGENTS.md`。
+
+## 命令与结果（均在 worktree 根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo fmt --all --check` | 0 | 无格式差异 |
+| `cargo clippy --locked --workspace --all-targets -- -D warnings` | 0 | 0 告警 |
+| `cargo test --locked --workspace` | 0 | 全仓 44 个测试集共 318 passed / 0 failed / 2 ignored（既有沙箱 `#[ignore]` 用例） |
+| `cargo run --locked -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
+
+其中 `opskeel-audit` 共 72 个测试全部通过（既有 57 项审计测试零回归）：
+- 单元测试 `src/lib.rs`：22 passed（含新增 `session::tests` 3 项、`recorder::tests` 3 项）
+- 外部锚点集成测试 `tests/anchor.rs`：16 passed（零回归）
+- 主审计存储集成测试 `tests/audit_store.rs`：20 passed（零回归）
+- 会话审计与录像器集成测试 `tests/session_recording.rs`：13 passed（新增）
+- 文档测试 `opskeel_audit`：1 passed（零回归）
+
+## 交付清单与验收对照
+
+1. 只追加 SQLite 迁移 `crates/opskeel-audit/migrations/20261222000001_session_recordings.sql`：
+   - 建表 `session_audit_events`（全量 16 列）、唯一 `prev_hash` 防分叉索引、`UNIQUE(session_id, event_kind)` 防重索引与 `BEFORE UPDATE` / `BEFORE DELETE` 拒绝触发器；
+   - 通过独立迁移追踪表 `_sqlx_session_audit_migrations` 与 `IF NOT EXISTS` 双重幂等保护，确保与既有 `AuditStore` 的 `_sqlx_migrations` 在同一 SQLite 文件及同一 `SqlitePool` 下双向幂等共存，永不触发 `MigrateError::VersionMissing`；
+   - 覆盖测试：`migrations_are_idempotent_and_coexist_with_audit_store`、`update_and_delete_triggers_reject_mutations`。
+2. 会话生命周期审计与缺口检测 `crates/opskeel-audit/src/session.rs`：
+   - `SessionAuditStore`（`open` / `open_with` / `open_in_memory` / `from_pool` / `pool` / `record_session_started` / `record_session_closed` / `list_sessions` / `verify_session_chain` / `verify_session_integrity` / `verify_single_session`）；
+   - `BEGIN IMMEDIATE` + 进程内互斥锁 + 独立哈希链（`opskeel-session-audit/v1`）+ 跨批次校验；
+   - 缺失 `session_closed`、缺失 `session_started`、PTY 缺失录像元数据或磁盘录像缺失明确标为 `SessionIntegrity::IncompleteGap`；磁盘文件实际 SHA-256 与记录不符标为 `SessionIntegrity::RecordingTampered`；
+   - 覆盖测试：`session_chain_detects_tampering_on_every_content_column_and_deletion`、`concurrent_session_appends_across_two_stores_keep_chain_intact`、`complete_pty_and_non_pty_sessions_pass_integrity_and_filter`、`missing_session_closed_and_missing_recording_are_flagged_as_incomplete_gap`、`tampered_recording_bytes_are_detected_as_recording_tampered`、`verify_session_chain_with_batch_locates_later_batch_tamper`。
+3. `asciicast` v2 受控录像器 `crates/opskeel-audit/src/recorder.rs`：
+   - 首行立即写入合法 `asciicast` v2 header，后续事件帧为单调不减 `[elapsed, "o"|"i", data]`；
+   - 默认 `StdinRecordingPolicy::Disabled`（仅录 stdout），开启 stdin 须显式构造 `StdinRecordingPolicy::EnabledWithRiskAck(StdinRiskAcknowledgement::acknowledge_plaintext_keystroke_risk())`；
+   - 使用 `create_new(true)` 防覆盖及防符号链接劫持，Unix（macOS/Linux）强制 `0o600` 权限，Windows 条件编译使用独占 `share_mode(0)`；
+   - 支持注入 `RedactFn = Arc<dyn Fn(&str) -> String + Send + Sync>`，内置跨分块滑动窗口缓冲（保留未替换原始尾窗防半截正则漏尾、安全边界探测防切碎跨界敏感串、未闭合多行 PEM 保护防 2–4 KB 私钥超窗切碎、跨片多字节 UTF-8 拼接与硬内存上限防 OOM）；
+   - 实时计算 SHA-256，任意 `write`/`flush`/`sync_all` 失败立即释放句柄置冻结态返回 `RecorderError::WriteFailed` 并拒绝后续一切操作，关闭返回 `RecordingSummary`（路径/SHA-256/时长/字节数/是否录 stdin）；
+   - 覆盖测试：`asciicast_v2_format_default_stdout_only_and_explicit_stdin_ack`、`recording_file_enforces_0600_and_refuses_overwrite_or_symlink`、`sliding_window_redacts_secrets_split_across_chunks_and_preserves_utf8`、`sliding_window_redacts_large_multiline_pem_exceeding_overlap_bytes`、`sliding_window_respects_max_buffer_bound_without_leaking`、`write_and_flush_failure_freezes_recorder_and_rejects_all_further_writes`。
+4. 符号导出 `crates/opskeel-audit/src/lib.rs`：导出 `session`、`recorder` 模块及全部核心类型，既有公开 API 与 `smoke_crate_identity` 零回归。
