@@ -1,0 +1,10 @@
+# 2026-12-21 交接日志（antigravity）
+
+## 桌面端检查更新与 GitHub Release 自动发布方案定稿与建卡
+
+- 按用户要求将「应用内检查更新 + GitHub Release 自动构建发布」作为独立 A 档方案落盘，并创建两张不重叠写入边界的任务卡：
+  - 需求规格与技术设计：[spec.md](../docs/specs/20261221-desktop-updater/spec.md)、[design.md](../docs/specs/20261221-desktop-updater/design.md)
+  - 任务卡：[T014-desktop-updater.md](../tasks/T014-desktop-updater.md)、[T015-github-release-workflow.md](../tasks/T015-github-release-workflow.md)（依赖 `T014`）
+- 2026-12-21 经用户确认三项 A 档决策：① 批准引入 `tauri-plugin-updater` `2.14.1`、`tauri-plugin-process` `2.4.0`（`Apache-2.0 OR MIT`）与 SHA 锁定的 `tauri-apps/tauri-action@action-v1.0.1`（`MIT`）；② 默认采用「启动静默检查（失败不弹窗）+ 有更新提示 + 人工点击后下载、验签、安装并重启」；③ Release 工作流默认产出草稿 Release 供人工核验，正式合并前由维护者本机生成 Minisign 密钥（公钥入仓、私钥存 GitHub Secrets）。
+- 已执行 `spec.py confirm-design` 写入规格指纹 `cc15226b7da47882`；`spec.py check`、`validate.py --strict` 与相对链接核验全部零警告零报错。
+- 建议 Lead 后续统一同步 `HANDOFF.md`（收口 `T011`～`T013` 并登记 `T014`、`T015` 及本日志索引）。
