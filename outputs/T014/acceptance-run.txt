@@ -1,0 +1,58 @@
+# T014 验收实跑记录（桌面端接入 Tauri 2 检查更新与交互升级组件）
+
+- 日期：2026-12-21
+- 分支：`agent/antigravity/T014`
+- 对应规格与设计：`docs/specs/20261221-desktop-updater/spec.md` / `design.md`（指纹 `sha256:cc15226b7da47882`）
+- 运行环境：macOS（Apple Silicon），Node `v26.13.0` / npm `11.20.0` / Rust `rustc 1.100.1` / `cargo 1.100.1`
+- 签名私钥环境：显式清空 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`（`env -u`）
+
+## 一、AC-1 ～ AC-5 逐条验证结果
+
+- **AC-1（发现高版本仅展示不自动下载）**：通过
+  - 前端状态机单测 `app/src/updater/__tests__/controller.test.mjs`（`AC-1` 用例）验证启动静默检查发现 `0.2.0` 后进入 `available`，完整保留 `version` / `currentVersion` / `date` / `body`，且 `downloadAndInstall` 与 `relaunch` 调用次数均为 `0`。
+  - `<UpdateBanner />` 仅以纯文本 `<pre>` 展示更新说明，绝不执行 HTML，未获用户点击「下载并安装」前不发起下载或写盘。
+- **AC-2（人工确认下载进度、安装重启、`canRestart` 拦截、稍后提醒）**：通过
+  - 前端状态机单测（3 项 `AC-2` 用例）验证：
+    1. 人工触发 `downloadAndInstall()` 后处理 `Started` / `Progress` / `Finished` 事件并更新已下载字节与百分比（`undefined → 0 → 25 → 100`），允许重启时进入 `ready-to-restart` 并调用 `relaunch()`；
+    2. `canRestart` 返回 `false` 时停留在 `ready-to-restart`（`restartBlocked: true`），同时拦截自动重启与提前点击 `restartNow()`；条件放行后调用 `restartNow()` 执行 `relaunch()`；
+    3. 点击「稍后提醒」（`dismissForSession()`）关闭提示、调用 `update.close()` 释放 Rust 端资源、保持当前版本运行；同一会话内再次静默检查不再打扰，但用户手动点击「检查更新」时重新展示（会话态仅存内存，不写入 `localStorage`）。
+- **AC-3（无更新、纯浏览器预览、离线/超时、非法 JSON 降级与防并发重入）**：通过
+  - 前端状态机单测（3 项 `AC-3` 与并发重入用例）验证：
+    1. `!isTauri()` 纯浏览器预览态直接置为 `unsupported`，按钮禁用且不调用 Tauri 更新/重启插件；
+    2. 无更新时静默检查回落 `idle`，手动检查进入 `up-to-date`（展示检查时间）；
+    3. 网络超时、离线或非法 JSON 时，启动静默检查静默回落 `idle` 不弹窗打扰，手动检查展示清晰中文错误、重试入口与 Releases 手动下载链接；
+    4. `checking` 与 `downloading` 期间重复触发检查或下载均被防重入保护忽略；Linux `.deb` 不可自更新错误引导至 GitHub Releases 手动下载。
+- **AC-4（明文 HTTP 下载链接、缺失签名、公钥不匹配与篡改包安装前硬拒绝）**：通过
+  - Rust 单测 `app/src-tauri/src/updater.rs`（6 项 `updater::tests::*` 全部通过）：
+    1. `validate_updater_endpoints` 强制校验全部更新端点必须使用 `https://` 且含有效主机名、禁止内嵌凭据（开发与发布构建一致生效）；
+    2. `validate_download_url` 与 `validate_remote_release_security` 拒绝明文 `http://` 下载链接与空白签名；
+    3. 使用 `tauri signer generate` + `tauri signer sign` 在 `tmp/T014-signer-check/` 生成一次性临时密钥对并签名测试样本（私钥全程重定向不入日志，测试向量提取后立即 `rm -rf tmp/T014-signer-check` 彻底销毁），通过真实 `tauri-plugin-updater 2.14.1` 实测：
+       - 合法签名 + 匹配公钥 + 未篡改包 → `Update::verify` 通过；
+       - 篡改 1 字节 → `Update::verify` 与 `Update::install` 均硬拒绝，且磁盘模拟目标文件字节完全未被改动；
+       - 公钥不匹配（使用开发占位公钥验证合法签名包）→ `Update::verify` 与 `Update::install` 均硬拒绝，磁盘模拟目标文件完好；
+       - 缺失 `signature` 字段的清单 → 反序列化硬拒绝；
+       - 声称版本 `0.3.0` 与受信任注释签名版本 `0.2.0` 不一致 → `SignedVersionMismatch` 硬拒绝。
+  - 前端 `validateManifestSecurity(rawJson)` 对明文 `http://` 下载地址、缺失签名及缺少下载源字段做纵深校验，直接释放资源并报错，不发起下载。
+  - `app/src-tauri/tauri.conf.json` 内置合法 Base64 Minisign 格式的开发占位公钥（注释明标 `DEV-PLACEHOLDER-REPLACE-BEFORE-RELEASE`，底层为全零 Ed25519 公钥，不存在对应私钥；正式发版前须由维护者运行 `tauri signer generate` 替换）。
+- **AC-5（无 `TAURI_SIGNING_PRIVATE_KEY` 环境下开发与日常 CI 构建全绿）**：通过
+  - 配置分离：`app/src-tauri/tauri.conf.json` 保持 `bundle.createUpdaterArtifacts: false`；新增 `app/src-tauri/tauri.release.conf.json` 仅开启 `bundle.createUpdaterArtifacts: true`（由单测断言守护）。
+  - 最小权限：`app/src-tauri/capabilities/default.json` 仅限主窗口 `main`，仅包含 `core:default`、`updater:allow-check`、`updater:allow-download`、`updater:allow-install`、`updater:allow-download-and-install`、`process:allow-restart`（无 `fs:*`、`shell:*`、`http:*`、`process:allow-exit`）。
+  - 在 `env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 环境下执行下列全部门禁与构建命令均通过。
+
+## 二、自动化命令实跑结果
+
+1. `npm --prefix app run typecheck`（`tsc -b`）：**PASS**（exit 0）
+2. `npm --prefix app run test:updater`（`node --test src/updater/__tests__/controller.test.mjs`）：**PASS**（10 passed / 0 failed，75ms）
+3. `npm --prefix app run build`（`tsc -b && vite build`）：**PASS**（28 modules transformed，产物 `dist/` 生成成功）
+4. `cargo fmt --all --check`：**PASS**（exit 0）
+5. `cargo clippy --workspace --all-targets -- -D warnings`：**PASS**（0 warnings，exit 0）
+6. `cargo test --workspace`：**PASS**（108 passed / 0 failed / 0 ignored；其中 `opskeel-app` 7 passed：1 依赖方向测试 + 6 更新配置与真实 Minisign 验签/防篡改测试）
+7. `cargo run -p xtask -- check-deps`：**PASS**（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
+8. 无签名私钥桌面调试构建：
+   - 命令：`env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD npm --prefix app run tauri -- build --debug --no-bundle`
+   - 说明：本机未全局安装 `cargo-tauri`，通过仓库 `app/package.json` 已安装的 `@tauri-apps/cli` 2.13.0 执行等价构建命令（与 `.github/workflows/desktop.yml` 一致）。
+   - 结果：**PASS**（产出 `target/debug/opskeel-app`）
+9. 依赖与卫生核查：
+   - 依赖增量：Rust 仅引入已批准的 `tauri-plugin-updater = "2.14.1"`、`tauri-plugin-process = "2.4.0"`，复用工作区既有 `serde_json = "1.0.157"`（`tauri::generate_context!()` 展开 `plugins` 配置所必需）并在 `[dev-dependencies]` 启用零新增 crate 的 `tauri` `test` 特性；前端仅引入已批准的 `@tauri-apps/plugin-updater` `2.14.1`、`@tauri-apps/plugin-process` `2.4.0`，未引入任何未批测试框架。
+   - `app/package-lock.json` 镜像源扫描：**PASS**（全部指向官方源 `https://registry.npmjs.org`，无镜像地址）。
+   - 临时私钥清理与敏感词扫描：**PASS**（`tmp/T014-signer-check` 已彻底删除，仓内零私钥）。
