@@ -41,6 +41,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity（vault-dev）｜在分支 `agent/antigravity/T017` 完成 `opskeel-vault` 实现：① `SecretString` / `ResolvedConnection` 防泄露包装（`Debug` 输出 `[REDACTED]`，无 `Display`/`Serialize`）及 `SecretStore`（`keyring` 4.2.0 `KeyringSecretStore` + `InMemorySecretStore`）；② 本地 SQLite 连接元数据存储（嵌入迁移 `migrations/20261221000001_connections.sql`、`ConnectionRecord`/`ConnectionSummary`/`Vault`）；③ 环境标签修改权限守卫（仅 `Principal::Human`，含预览与批量/降级完整清单）；④ `~/.ssh/config` 只读解析导入与按规则批量预标预览（不读私钥正文）。实跑 `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（124 passed，其中 `opskeel-vault` 23 passed 含 3 个编译期防泄露 doctest）、`cargo run -p xtask -- check-deps`（15 个成员符合契约）全绿，摘要写入 `outputs/T017/acceptance-run.txt`，待 Reviewer 复查。建议 Lead 合并后同步 `HANDOFF.md` 阶段状态与当日交接索引。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
