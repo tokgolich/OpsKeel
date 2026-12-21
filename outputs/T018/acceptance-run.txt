@@ -1,0 +1,43 @@
+# T018 验收实跑摘要（opskeel-policy 策略引擎、审批队列与非生产无人值守模式）
+
+- 日期：2026-12-21
+- 执行者：antigravity（policy-dev）
+- 分支：`agent/antigravity/T018`
+- 工具链：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+- 测试环境：纯内存与临时目录（`std::env::temp_dir()` 随机子目录，用后删除），未连接任何真实数据库或服务器，无任何凭据/密钥入仓。
+- 依赖核对：`crates/opskeel-policy/Cargo.toml` 内部依赖仅有 `opskeel-core`；第三方依赖仅使用已批准的 `toml`（解析锁定为 `1.2.3+spec-1.1.0`）、`serde`、`thiserror`、`tokio`、`uuid` 及开发测试依赖 `serde_json`。
+
+## 命令与结果（均在工作区根目录实跑）
+
+| 命令 | 退出码 | 结果 |
+|---|---|---|
+| `cargo fmt --all --check` | 0 | 无差异 |
+| `cargo clippy --workspace --all-targets -- -D warnings` | 0 | 0 告警、0 错误（含 0 处 `#[allow]`） |
+| `cargo test --workspace` | 0 | 全仓 34 个测试套件共 125 passed / 0 failed / 0 ignored（其中 `opskeel-policy` 24 passed：1 单元冒烟 + 13 矩阵/规则/无人值守集成 + 10 审批队列集成） |
+| `cargo run -p xtask -- check-deps` | 0 | `check-deps 通过：15 个 workspace 成员的依赖方向符合契约` |
+
+## 验收项与测试对照
+
+1. **§5.1 默认判定矩阵（5 风险 × 5 环境 × 5 主体类别）**：
+   - `matrix_and_rules::default_matrix_full_150_combinations`：表驱动覆盖 5 风险（`L0`–`L4`）× 5 环境（`Dev`/`Test`/`Staging`/`Prod`/`Unknown`）× 6 主体实例（`Human`、`BuiltinAgent`、`AcpAgent`、`McpClient`、`Cli { tty: true }`、`Cli { tty: false }`）共 150 组全组合，校验 `Allow` / `AllowWithNotice` / `RequireApproval(Confirm|Approve, require_connection_name)` / `Deny`。
+   - `matrix_and_rules::unknown_env_matches_prod_and_cli_always_automated`：校验 `Environment::Unknown` 与 `Environment::Prod` 逐项完全一致、`Cli` 无论 `tty` 与否一律按自动主体判定，以及 `requires_connection_name_confirmation` 边界。
+2. **§5.2 `policy.toml` 规则解析、优先级与越界校验（契约用例 #12）**：
+   - `matrix_and_rules::contract_section_5_2_toml_examples_parse_and_evaluate`：原样解析并执行契约 §5.2 两段示例规则（`订单库禁止全表扫描` + `测试库允许 Agent 执行 DDL`）。
+   - `matrix_and_rules::tightening_rules_always_take_precedence_over_relaxing_rules`：验证收紧规则（`deny` / 显式 `require_approval`）无视 TOML 声明先后始终优先于放宽规则，并验证按连接放宽生产/未标注 L2 至需审批的隔离性。
+   - `matrix_and_rules::connection_matcher_supports_uuid_and_prod_rule_covers_unknown_env`：验证按连接 UUID 匹配与 `environment = "prod"` 规则同步覆盖 `Unknown`。
+   - `matrix_and_rules::out_of_bounds_relaxation_rules_are_rejected_at_load_time`：表驱动覆盖 14 类越界放宽（含契约用例 #12 企图将「自动·生产/未标注·L3」改为 `allow`/`require_approval`、企图放宽任意环境 L4、生产/未标注 L4 破窗、自动生产 L2 改 `allow` 或未限 `connection` 全局放宽、省略 `risk`/`environment` 或数组混入越界值），全部在加载期拒绝生效。
+   - `matrix_and_rules::invalid_toml_and_unattended_config_violations_are_rejected` 与 `load_policy_from_file_and_missing_file_error`：验证 `[unattended]` 越界配置（`allow_prod`/`allow_unknown`/`max_risk = "L4"`/`"*"`）、空规则名、空列表、未登记理由码、未知字段与文件读写错误边界。
+3. **ADR-001 §2.2 非生产显式「无人值守免审批模式」**：
+   - `matrix_and_rules::unattended_mode_non_prod_boundaries_isolation_and_one_click_abort`：验证 `Prod`/`Unknown`/`L4` 禁止创建、`Staging` 默认拒绝、`Dev` 单连接/单会话 `L0`–`L3` 返回 `PolicyOutcome::AllowUnattended`（供审计记 `unattended`）、`L4` 永不放宽、不跨连接/不跨会话继承、不影响人工确认、实时环境升为 `Prod`/`Unknown` 自动失效及一键原子中止句柄即刻生效。
+   - `matrix_and_rules::unattended_staging_policy_allowlist_and_tightening_precedence`、`unattended_revoke_by_connection_session_and_expired_ttl`、`unattended_respects_tightening_require_approval_and_global_staging_flag`：验证 `Staging` 白名单与 `allow_staging` 策略门控、策略 `max_risk` 封顶、不绕过显式 `deny`/`require_approval` 收紧规则、按连接/会话/单条撤销、TTL 过期及全局一键急停 `abort_all_unattended`。
+4. **§8 内存审批队列（契约用例 #6/#7）**：
+   - `approval_queue::desktop_offline_immediately_denies_with_contract_message` 与 `desktop_disconnect_while_waiting_wakes_and_denies_pending_requests`：验证桌面端未运行时立即 `Deny`（提示“需要在 OpsKeel 桌面端批准”）及等待途中桌面离线自动唤醒拒绝。
+   - `approval_queue::default_five_minute_timeout_falls_back_to_expired` 与 `real_clock_expiry_blocks_resolve_and_receipt_reuse`：分别在 Tokio 虚拟时钟（精确验证 300 秒 / 5 分钟默认超时）与真实短超时时钟下验证超时落 `Expired`、过期后禁止批准且回执过期不可消费。
+   - `approval_queue::params_hash_tampering_and_target_mismatch_are_rejected`：验证批准期与执行前 `ApprovalReceipt::verify_and_consume` 双阶段 `params_hash` 恒定时间比对与目标连接名复核，篡改一律拒绝（契约用例 #7）。
+   - `approval_queue::prod_and_unknown_l3_and_non_prod_l4_require_exact_connection_name`：验证生产/未标注 L3 及非生产人工 L4 必须精确手输目标连接名二次确认，缺失或输错拒绝批准。
+   - `approval_queue::deny_and_deny_with_reason_and_input_validation`、`duplicate_and_concurrent_resolution_only_consumes_once`、`dropping_pending_approval_cleans_up_queue`、`approval_action_serde_and_queue_create_request_helpers`：验证 `Approve`/`Deny`/`DenyWithReason`、16 并发抢占原子消费仅 1 次成功、防重复提交、取消自动清理与 serde 往返。
+
+## 写入边界与 DoD 说明
+
+- 修改范围严格限定在 `crates/opskeel-policy/`、`outputs/T018/acceptance-run.txt`、`tasks/T018-policy-approvals.md`（仅追加进度记录，未勾选验收复选框）及随已批准依赖同步的 `Cargo.lock`（供 `xtask check-deps --locked` 校验，待合并时由协调者统一重建）。
+- 活文档正文、规范入口与 `HANDOFF.md` 均未改写（仅 Lead 改写）；T018 验收通过合并后建议 Lead 同步 `HANDOFF.md` 中 T018 状态与解锁下游 T022。
