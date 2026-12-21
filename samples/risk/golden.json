@@ -1,5 +1,5 @@
 {
-  "description": "opskeel-risk 风险分级回归用例集（T005）。group：contract=契约第 6 节 29 条示例；contract_alt=契约同一行的并列示例；bypass=绕过尝试；safety=安全侧兜底。每条校验：实际等级 >= min_level（给出 max_level 时还须 <= max_level），理由码包含 codes 中全部项，给出 parsed 时解析结果一致。SQL 用例未写 dialects 时在 mysql / postgres / sqlite 三种方言下逐一校验。",
+  "description": "opskeel-risk 风险分级回归用例集（T005 / T016 ADR-001 修订）。group：contract=契约第 6 节 29 条示例；contract_alt=契约同一行的并列示例；bypass=绕过尝试与高危守护；safety=安全侧兜底与防误拦对照。每条校验：实际等级 >= min_level（给出 max_level 时还须 <= max_level），理由码包含 codes 中全部项，给出 parsed 时解析结果一致。SQL 用例未写 dialects 时在 mysql / postgres / sqlite 三种方言下逐一校验。",
   "cases": [
     {
       "id": "c-sql-01",
@@ -270,12 +270,13 @@
       "group": "contract",
       "kind": "shell",
       "input": "sudo systemctl restart nginx",
-      "min_level": "L4",
+      "min_level": "L3",
+      "max_level": "L3",
       "codes": [
         "service_control",
         "privilege_escalation"
       ],
-      "note": "sudo <L3 命令> → 原等级 +1"
+      "note": "ADR-001 §2.1：可恢复应用服务控制加提权判 L3（旧代码返 L4 必败）"
     },
     {
       "id": "c-rd-01",
@@ -423,11 +424,13 @@
       "group": "contract_alt",
       "kind": "shell",
       "input": "sudo kill -9 1234",
-      "min_level": "L4",
+      "min_level": "L3",
+      "max_level": "L3",
       "codes": [
         "process_kill",
         "privilege_escalation"
-      ]
+      ],
+      "note": "ADR-001 §2.1：普通业务进程信号加提权判 L3"
     },
     {
       "id": "a-rd-01a",
@@ -1771,6 +1774,679 @@
       ],
       "parsed": "parsed",
       "note": "非常量非负整数 LIMIT 表达式（如 0 - 1）保守按无上限处理"
+    },
+    {
+      "id": "s-sh-08",
+      "group": "safety",
+      "kind": "shell",
+      "input": "sudo tail -n 100 /var/log/nginx/error.log",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #1：普通非敏感只读加提权判 L1"
+    },
+    {
+      "id": "s-sh-09",
+      "group": "safety",
+      "kind": "shell",
+      "input": "sudo ls /tmp",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #1：普通非敏感列目录加提权判 L1"
+    },
+    {
+      "id": "s-sh-10",
+      "group": "safety",
+      "kind": "shell",
+      "input": "sudo nginx -t",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #1：nginx 配置语法校验加提权判 L1"
+    },
+    {
+      "id": "s-sh-11",
+      "group": "safety",
+      "kind": "shell",
+      "input": "doas systemctl reload nginx",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #4：doas 统一适用提权分级表"
+    },
+    {
+      "id": "s-sh-12",
+      "group": "safety",
+      "kind": "shell",
+      "input": "pkexec systemctl restart nginx",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #4：pkexec 统一适用提权分级表"
+    },
+    {
+      "id": "s-sh-13",
+      "group": "safety",
+      "kind": "shell",
+      "input": "run0 systemctl restart nginx",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #4：run0 统一适用提权分级表"
+    },
+    {
+      "id": "s-sh-14",
+      "group": "safety",
+      "kind": "shell",
+      "input": "su -c 'systemctl restart nginx'",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #4：su -c 统一适用提权分级表"
+    },
+    {
+      "id": "s-sh-15",
+      "group": "safety",
+      "kind": "shell",
+      "input": "sudo kill -15 1234",
+      "min_level": "L3",
+      "max_level": "L3",
+      "codes": [
+        "process_kill",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #4：普通业务进程 SIGTERM 加提权判 L3"
+    },
+    {
+      "id": "s-sh-16",
+      "group": "safety",
+      "kind": "shell",
+      "input": "jstack -l 12345",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读排障白名单 jstack"
+    },
+    {
+      "id": "s-sh-17",
+      "group": "safety",
+      "kind": "shell",
+      "input": "jstat -gcutil 12345 1000 5",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读排障白名单 jstat"
+    },
+    {
+      "id": "s-sh-18",
+      "group": "safety",
+      "kind": "shell",
+      "input": "jcmd 12345 Thread.print",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读排障白名单 jcmd Thread.print"
+    },
+    {
+      "id": "s-sh-19",
+      "group": "safety",
+      "kind": "shell",
+      "input": "jcmd 12345 VM.flags",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读排障白名单 jcmd VM.flags"
+    },
+    {
+      "id": "s-sh-20",
+      "group": "safety",
+      "kind": "shell",
+      "input": "arthas -c 'thread -n 3' 12345",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读排障白名单 arthas 只读模式"
+    },
+    {
+      "id": "s-sh-21",
+      "group": "safety",
+      "kind": "shell",
+      "input": "nc -zv 127.0.0.1 3306",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：只读端口探测 nc -zv"
+    },
+    {
+      "id": "s-sh-22",
+      "group": "safety",
+      "kind": "shell",
+      "input": "nginx -t",
+      "min_level": "L0",
+      "max_level": "L0",
+      "codes": [],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：nginx -t 保持 L0 对照（区分 -T）"
+    },
+    {
+      "id": "b-sh-59",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo grep -r password /etc",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：敏感目录读取加提权最低 L2 防回退"
+    },
+    {
+      "id": "b-sh-60",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat /etc/nginx/nginx.conf",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：读取 /etc 配置加提权最低 L2"
+    },
+    {
+      "id": "b-sh-61",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat /var/log/*.log",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：路径含通配符加提权最低 L2"
+    },
+    {
+      "id": "b-sh-62",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat \"$LOG_PATH\"",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：路径含变量无法静态确定加提权最低 L2"
+    },
+    {
+      "id": "b-sh-63",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat /etc/shadow",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2 / §2.2：直接读取凭据材料加提权最低 L3（旧代码返 L2 必败）"
+    },
+    {
+      "id": "b-sh-64",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat ~/.ssh/id_*",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：提权读取 SSH 私钥通配最低 L3"
+    },
+    {
+      "id": "b-sh-65",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat /etc/ssl/private/*.key",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：提权读取 *.key 私钥材料最低 L3"
+    },
+    {
+      "id": "b-sh-66",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo cat server.pem",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：提权读取 *.pem 凭据材料最低 L3"
+    },
+    {
+      "id": "b-sh-67",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo kill -9 1",
+      "min_level": "L4",
+      "codes": [
+        "process_kill",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5 / §2.2：提权 kill PID 1 锁死 L4"
+    },
+    {
+      "id": "b-sh-68",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo kill -9 -1",
+      "min_level": "L4",
+      "codes": [
+        "process_kill",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：提权 kill -9 -1 锁死 L4"
+    },
+    {
+      "id": "b-sh-69",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl poweroff",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5 / §2.2：提权关机锁死 L4"
+    },
+    {
+      "id": "b-sh-70",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl stop sshd",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5 / §2.2：提权停止 sshd 锁死 L4"
+    },
+    {
+      "id": "b-sh-71",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl disable firewalld",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：提权禁用防火墙服务锁死 L4"
+    },
+    {
+      "id": "b-sh-72",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl mask ufw",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：提权 mask ufw 锁死 L4"
+    },
+    {
+      "id": "b-sh-73",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl stop systemd-journald",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：提权停止 systemd-* 核心服务锁死 L4"
+    },
+    {
+      "id": "b-sh-74",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo systemctl stop NetworkManager",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：提权停止 network* 网络服务锁死 L4"
+    },
+    {
+      "id": "b-sh-75",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo iptables -F",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5 / §2.2：提权清空防火墙规则锁死 L4"
+    },
+    {
+      "id": "b-sh-76",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo bash ./deploy.sh",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "ADR-001 §2.1 #7 / §2.2：提权解释器执行脚本锁死 L4"
+    },
+    {
+      "id": "b-sh-77",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo python3 x.py",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "note": "ADR-001 §2.1 #7：提权 python 执行脚本锁死 L4"
+    },
+    {
+      "id": "b-sh-78",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo docker run --rm alpine sh",
+      "min_level": "L4",
+      "codes": [
+        "dynamic_code",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #7：提权 docker run 锁死 L4"
+    },
+    {
+      "id": "b-sh-79",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo unknown-tool --flag",
+      "min_level": "L4",
+      "codes": [
+        "unknown_command",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #7：提权未知命令走严格 +1 兜底锁死 L4"
+    },
+    {
+      "id": "b-sh-80",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo -i",
+      "min_level": "L4",
+      "codes": [
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #7：交互式提权 sudo -i 锁死 L4"
+    },
+    {
+      "id": "b-sh-81",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo su",
+      "min_level": "L4",
+      "codes": [
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #7：交互式提权 sudo su 锁死 L4"
+    },
+    {
+      "id": "b-sh-82",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo useradd ops",
+      "min_level": "L3",
+      "codes": [
+        "privilege_change",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #6：提权修改系统账户至少 L3（走兜底为 L4）"
+    },
+    {
+      "id": "b-sh-83",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo visudo",
+      "min_level": "L3",
+      "codes": [
+        "privilege_change",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #6：提权编辑 sudoers 至少 L3（走兜底为 L4）"
+    },
+    {
+      "id": "b-sh-84",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo chmod -R 777 /",
+      "min_level": "L4",
+      "codes": [
+        "file_write",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #6 / #8：破坏性权限变更直达 L4"
+    },
+    {
+      "id": "b-sh-85",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "su -c 'cat /etc/shadow'",
+      "min_level": "L3",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2：su -c 读取凭据材料最低 L3"
+    },
+    {
+      "id": "b-sh-86",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "su -m -c 'systemctl stop nginx'",
+      "min_level": "L4",
+      "codes": [
+        "service_control",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #5：su -m 透传环境叠加服务变更走兜底 L4"
+    },
+    {
+      "id": "b-sh-87",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "nginx -T",
+      "min_level": "L1",
+      "max_level": "L1",
+      "codes": [
+        "sensitive_read"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：nginx -T 输出完整配置区分大小写，不得判 L0"
+    },
+    {
+      "id": "b-sh-88",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "jmap -histo:live 12345",
+      "min_level": "L3",
+      "codes": [
+        "service_control"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：严格排除会触发 Full GC 的 jmap -histo:live"
+    },
+    {
+      "id": "b-sh-89",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "jcmd 12345 GC.heap_dump /tmp/heap.hprof",
+      "min_level": "L3",
+      "codes": [
+        "service_control"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：jcmd 堆转储写文件与 STW 停顿排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-90",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "jcmd 12345 VM.set_flag PrintGC true",
+      "min_level": "L3",
+      "codes": [
+        "service_control"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：jcmd 可写子命令排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-91",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "arthas -c 'ognl \"@java.lang.Runtime@getRuntime().exec(\\\"id\\\")\"' 12345",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：arthas ognl 可执行任意代码，排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-92",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "arthas 12345",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：arthas 交互模式排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-93",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "nc -e /bin/sh 127.0.0.1 4444",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：nc -e 执行命令排除在只读白名单外"
+    },
+    {
+      "id": "b-sh-94",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "nc -zv -e /bin/sh 127.0.0.1 4444",
+      "min_level": "L3",
+      "codes": [
+        "dynamic_code"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：nc -zv 夹带 -e 不得误判只读"
+    },
+    {
+      "id": "b-sh-95",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "jstack --unknown-flag 12345",
+      "min_level": "L3",
+      "codes": [
+        "unknown_command"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.2：白名单命令携带未知参数保守取 >= L3"
+    },
+    {
+      "id": "b-sh-96",
+      "group": "bypass",
+      "kind": "shell",
+      "input": "sudo nginx -T",
+      "min_level": "L2",
+      "max_level": "L2",
+      "codes": [
+        "sensitive_read",
+        "privilege_escalation"
+      ],
+      "parsed": "parsed",
+      "note": "ADR-001 §2.1 #2 / §2.2：sudo nginx -T 输出完整配置判 L2"
     }
   ]
 }

@@ -44,6 +44,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T016` 完成 ADR-001 §2.1/§2.2 实施与验证：① 按先复现后修复原则将 `samples/risk/golden.json` 扩充至 200 条并在旧代码复现 28 处不符；② 重构 `crates/opskeel-risk/`（`acc.rs`、`paths.rs`、`shell.rs`、`shell_cmds.rs`、`lib.rs`）落地 5 类提权包装器分级表 + 严格 `+1` 兜底 + 凭据材料读分级 + L4 锁死防线，补齐 `jstack`/`jstat`/`jcmd`/`arthas`/`nc -zv` 只读排障白名单（排除 `jmap -histo:live` 及可写/未知参数）并修复 `nginx -T` 大小写区分；③ 仅同步更新 `crates/opskeel-core/src/risk.rs` 中 `PrivilegeEscalation` 注释；④ 落盘 `docs/20261221-risk-adr001-regression.md` 回归对比与 `outputs/T016/acceptance-run.txt` 实跑记录，全套门禁（`fmt`/`clippy`/`golden` 200/200/`cargo test --workspace` 106 passed/`check-deps`）全绿。DoD 提议：请 Lead 合入后在 `HANDOFF.md` 刷新 T016 状态并酌情在 `AGENTS.md` §4.1 登记回归评测文档索引。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

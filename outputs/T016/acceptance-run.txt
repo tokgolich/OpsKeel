@@ -1,0 +1,81 @@
+# T016 验收实跑记录
+
+- 时间：2026-12-21 22:22 +0800
+- 执行者：antigravity（分支 `agent/antigravity/T016`，基于 `fa02aab`）
+- 工具链：rustc 1.100.1 (20ddd0171 2026-11-25) / cargo 1.100.1 (3acc79c0c 2026-11-05)
+- 依赖变更：未新增任何第三方依赖，未改动 `Cargo.toml` 与 `Cargo.lock`。
+- 说明：纯函数式风险分析与静态回归验证，未连接任何真实数据库或服务器。
+
+## 0. 修订前旧代码失败复现（按 AGENTS.md §3.3）
+
+先将 ADR-001 修订后的 200 条用例写入 `samples/risk/golden.json`，在旧代码（`fa02aab`）上实跑 `cargo test -p opskeel-risk --test golden -- --nocapture`：
+- 退出码：101（预期失败）
+- 分组通过情况：`contract` 28/29、`contract_alt` 14/15、`bypass` 113/128、`safety` 17/28，合计 172/200 通过、28 处不符：
+  - 13 处误拦：`c-sh-12`、`a-sh-12b`、`s-sh-11`～`s-sh-15`（均误判 L4）；`s-sh-16`～`s-sh-21`（`jstack`/`jstat`/`jcmd`/`arthas`/`nc -zv` 均误判 L3）；
+  - 8 处漏拦：`b-sh-61`（通配路径返 L1）、`b-sh-63`～`b-sh-66` & `b-sh-85`（提权读凭据材料均返 L2）、`b-sh-87`（`nginx -T` 误判 L0）、`b-sh-96`（`sudo nginx -T` 返 L1）；
+  - 7 处理由码待细化：`b-sh-88`～`b-sh-94`（原为 `L3 unknown_command`，修订后为显式 `L3 service_control` / `dynamic_code`）。
+
+## 1. cargo fmt --all --check
+
+命令：
+    cargo fmt --all --check
+
+结果：退出码 0，无输出（全仓格式符合 rustfmt）。
+
+## 2. cargo clippy --workspace --all-targets -- -D warnings
+
+命令：
+    cargo clippy --workspace --all-targets -- -D warnings
+
+结果：退出码 0，0 warning / 0 error。末尾输出：
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 7.32s
+
+## 3. cargo test -p opskeel-risk --test golden
+
+命令：
+    cargo test -p opskeel-risk --test golden -- --nocapture
+
+结果：退出码 0，2 passed / 0 failed / 0 ignored：
+    test golden_coverage_requirements ... ok
+    golden 分组 bypass：128/128 通过
+    golden 分组 contract：29/29 通过
+    golden 分组 contract_alt：15/15 通过
+    golden 分组 safety：28/28 通过
+    test golden_cases ... ok
+    test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+合计 200/200 条用例全部通过（相对基线 147 条新增 53 条，修订 2 条，详见 `docs/20261221-risk-adr001-regression.md`）。
+
+## 4. cargo test --workspace
+
+命令：
+    cargo test --workspace
+
+结果：退出码 0，合计 106 passed / 0 failed / 0 ignored（另有 13 个 doc-tests 二进制均为 0 个测试）：
+    unittests src/lib.rs → opskeel_acp: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_agent: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_app_lib: 1 passed, 0 failed
+    unittests src/main.rs → opskeel_app: 0 passed, 0 failed
+    unittests src/lib.rs → opskeel_audit: 11 passed, 0 failed
+    tests/audit_store.rs → audit_store: 20 passed, 0 failed
+    unittests src/lib.rs → opskeel_caps: 1 passed, 0 failed
+    unittests src/main.rs → opskeel: 1 passed, 0 failed
+    tests/version.rs → version: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_conn: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_core: 31 passed, 0 failed
+    unittests src/lib.rs → opskeel_dispatch: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_mcp: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_policy: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_redact: 1 passed, 0 failed
+    unittests src/lib.rs → opskeel_risk: 25 passed, 0 failed
+    tests/golden.rs → golden: 2 passed, 0 failed
+    unittests src/lib.rs → opskeel_vault: 1 passed, 0 failed
+    unittests src/main.rs → xtask: 5 passed, 0 failed
+
+## 5. cargo run -p xtask -- check-deps
+
+命令：
+    cargo run -p xtask -- check-deps
+
+结果：退出码 0：
+    check-deps 通过：15 个 workspace 成员的依赖方向符合契约
