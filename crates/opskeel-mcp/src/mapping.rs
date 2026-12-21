@@ -49,10 +49,7 @@ pub fn resolve_capability_id(dispatcher: &Dispatcher, tool_name: &str) -> String
 /// - `db.list_connections` 与 `Domain::Meta` 能力无需目标连接；
 /// - 其余连接型能力（`db.schema` / `db.query` / `db.explain` / `redis.*` / `ssh.*` / `sftp.*` / `http.*`）需要目标连接。
 pub fn capability_requires_target(spec: &CapabilitySpec) -> bool {
-    if spec.domain == Domain::Meta || spec.id.as_str() == CAP_DB_LIST_CONNECTIONS {
-        return false;
-    }
-    true
+    spec.domain != Domain::Meta && spec.id.as_str() != CAP_DB_LIST_CONNECTIONS
 }
 
 /// 按契约 §12 由能力静态描述生成 MCP [`ToolAnnotations`]。

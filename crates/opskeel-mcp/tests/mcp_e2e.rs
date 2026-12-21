@@ -306,6 +306,16 @@ fn object_schema(properties: Value, required: &[&str]) -> Schema {
     .expect("构造测试 Schema")
 }
 
+struct SimulatedCapConfig<'a> {
+    id: &'a str,
+    title: &'a str,
+    domain: Domain,
+    effect: Effect,
+    risk_level: RiskLevel,
+    risk_code: RiskCode,
+    schema: Schema,
+}
+
 struct SimulatedCap {
     spec: CapabilitySpec,
     risk_level: RiskLevel,
@@ -314,30 +324,21 @@ struct SimulatedCap {
 }
 
 impl SimulatedCap {
-    fn new(
-        id: &str,
-        title: &str,
-        domain: Domain,
-        effect: Effect,
-        risk_level: RiskLevel,
-        risk_code: RiskCode,
-        schema: Schema,
-        executions: Arc<AtomicUsize>,
-    ) -> Self {
+    fn new(cfg: SimulatedCapConfig<'_>, executions: Arc<AtomicUsize>) -> Self {
         Self {
             spec: CapabilitySpec {
-                id: CapabilityId::new(id).unwrap(),
-                title: title.into(),
-                description: format!("测试能力：{title}"),
-                domain,
-                effect,
-                params_schema: schema,
+                id: CapabilityId::new(cfg.id).unwrap(),
+                title: cfg.title.into(),
+                description: format!("测试能力：{}", cfg.title),
+                domain: cfg.domain,
+                effect: cfg.effect,
+                params_schema: cfg.schema,
                 result_kind: ResultKind::Json,
                 default_timeout: Duration::from_secs(5),
-                supports_preview: effect != Effect::Read,
+                supports_preview: cfg.effect != Effect::Read,
             },
-            risk_level,
-            risk_code,
+            risk_level: cfg.risk_level,
+            risk_code: cfg.risk_code,
             executions,
         }
     }
@@ -384,77 +385,87 @@ impl Capability for SimulatedCap {
 
 fn sftp_write_cap(executions: Arc<AtomicUsize>) -> Arc<dyn Capability> {
     Arc::new(SimulatedCap::new(
-        "sftp.write",
-        "写入远端文件",
-        Domain::Sftp,
-        Effect::Write,
-        RiskLevel::L2,
-        RiskCode::FileWrite,
-        object_schema(
-            json!({
-                "path": { "type": "string" },
-                "content": { "type": "string" }
-            }),
-            &["path", "content"],
-        ),
+        SimulatedCapConfig {
+            id: "sftp.write",
+            title: "写入远端文件",
+            domain: Domain::Sftp,
+            effect: Effect::Write,
+            risk_level: RiskLevel::L2,
+            risk_code: RiskCode::FileWrite,
+            schema: object_schema(
+                json!({
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                }),
+                &["path", "content"],
+            ),
+        },
         executions,
     ))
 }
 
 fn db_admin_drop_cap(executions: Arc<AtomicUsize>) -> Arc<dyn Capability> {
     Arc::new(SimulatedCap::new(
-        "db.admin_drop",
-        "管理级删除对象",
-        Domain::Db,
-        Effect::Admin,
-        RiskLevel::L3,
-        RiskCode::Ddl,
-        object_schema(
-            json!({ "target_object": { "type": "string" } }),
-            &["target_object"],
-        ),
+        SimulatedCapConfig {
+            id: "db.admin_drop",
+            title: "管理级删除对象",
+            domain: Domain::Db,
+            effect: Effect::Admin,
+            risk_level: RiskLevel::L3,
+            risk_code: RiskCode::Ddl,
+            schema: object_schema(
+                json!({ "target_object": { "type": "string" } }),
+                &["target_object"],
+            ),
+        },
         executions,
     ))
 }
 
 fn ssh_exec_cap(executions: Arc<AtomicUsize>) -> Arc<dyn Capability> {
     Arc::new(SimulatedCap::new(
-        "ssh.exec",
-        "执行远端命令",
-        Domain::Ssh,
-        Effect::Exec,
-        RiskLevel::L2,
-        RiskCode::FileWrite,
-        object_schema(json!({ "command": { "type": "string" } }), &["command"]),
+        SimulatedCapConfig {
+            id: "ssh.exec",
+            title: "执行远端命令",
+            domain: Domain::Ssh,
+            effect: Effect::Exec,
+            risk_level: RiskLevel::L2,
+            risk_code: RiskCode::FileWrite,
+            schema: object_schema(json!({ "command": { "type": "string" } }), &["command"]),
+        },
         executions,
     ))
 }
 
 fn forbidden_tunnel_cap(executions: Arc<AtomicUsize>) -> Arc<dyn Capability> {
     Arc::new(SimulatedCap::new(
-        "ssh.tunnel_open",
-        "开启端口转发",
-        Domain::Ssh,
-        Effect::Admin,
-        RiskLevel::L3,
-        RiskCode::ServiceControl,
-        object_schema(
-            json!({ "local_port": { "type": "integer" } }),
-            &["local_port"],
-        ),
+        SimulatedCapConfig {
+            id: "ssh.tunnel_open",
+            title: "开启端口转发",
+            domain: Domain::Ssh,
+            effect: Effect::Admin,
+            risk_level: RiskLevel::L3,
+            risk_code: RiskCode::ServiceControl,
+            schema: object_schema(
+                json!({ "local_port": { "type": "integer" } }),
+                &["local_port"],
+            ),
+        },
         executions,
     ))
 }
 
 fn forbidden_session_cap(executions: Arc<AtomicUsize>) -> Arc<dyn Capability> {
     Arc::new(SimulatedCap::new(
-        "session.open",
-        "开启人工交互终端",
-        Domain::Ssh,
-        Effect::Write,
-        RiskLevel::L3,
-        RiskCode::ServiceControl,
-        object_schema(json!({ "kind": { "type": "string" } }), &["kind"]),
+        SimulatedCapConfig {
+            id: "session.open",
+            title: "开启人工交互终端",
+            domain: Domain::Ssh,
+            effect: Effect::Write,
+            risk_level: RiskLevel::L3,
+            risk_code: RiskCode::ServiceControl,
+            schema: object_schema(json!({ "kind": { "type": "string" } }), &["kind"]),
+        },
         executions,
     ))
 }
@@ -1509,4 +1520,174 @@ async fn scenario_c4_prod_sqlite_sandbox_e2e_redaction_auto_limit_audit_no_secre
     );
 
     let _ = running_500.cancel().await;
+}
+
+/// 回归测试：当会话通过 `.with_bound_connection(conn_a)` 绑定至单一连接时，
+/// 无论 `ClientDynamic`（即使客户端持有全局只读授权与 `conn_b` 写授权）还是 `PinnedGrant`（全局只读授权），
+/// 显式传入 `connection_id = conn_b` 均必须被 `Dispatcher` 拒绝返回 `mcp_unauthorized` 并写入审计。
+#[tokio::test]
+async fn bound_connection_blocks_cross_connection_reads_and_writes_across_grant_modes() {
+    let sandbox = TempSandbox::new();
+    let db_a = sandbox.db_path("bound-a.sqlite");
+    let db_b = sandbox.db_path("bound-b.sqlite");
+    create_prod_orders_sqlite(&db_a, 5).await;
+    create_prod_orders_sqlite(&db_b, 5).await;
+
+    let dispatcher = Arc::new(
+        Dispatcher::open_in_memory(DispatcherConfig::default())
+            .await
+            .unwrap(),
+    );
+    let write_execs = Arc::new(AtomicUsize::new(0));
+    dispatcher
+        .register_capability(sftp_write_cap(Arc::clone(&write_execs)))
+        .unwrap();
+
+    let conn_a = register_sqlite_conn(&dispatcher, "bound-db-a", &db_a, Environment::Dev).await;
+    let conn_b = register_sqlite_conn(&dispatcher, "bound-db-b", &db_b, Environment::Dev).await;
+
+    // 客户端同时持有全局只读授权（connection = None）与 conn_b 的显式写授权
+    let global_ro = dispatcher
+        .grant_mcp_read_only("cursor", None, None, Some("全局只读授权".into()))
+        .unwrap();
+    let _conn_b_write = dispatcher
+        .grant_mcp_capability("cursor", Some(conn_b), "sftp.write", None, None)
+        .unwrap();
+
+    // 1) ClientDynamic + with_bound_connection(conn_a)
+    let dyn_server = OpskeelMcpServer::new(
+        Arc::clone(&dispatcher),
+        McpServerConfig::new(
+            "cursor",
+            McpGrantMode::ClientDynamic {
+                fallback_grant: global_ro.id,
+            },
+        )
+        .with_bound_connection(conn_a),
+    )
+    .unwrap();
+    let (mut dyn_client, dyn_running) = DuplexMcpClient::connect(dyn_server).await;
+
+    // tools/list 仅按 conn_a 过滤，不暴露仅授予 conn_b 的 sftp_write
+    let dyn_tools = dyn_client.list_tools().await;
+    assert!(!dyn_tools.iter().any(|t| t["name"] == "sftp_write"));
+
+    // 省略 connection_id 或显式传 conn_a 均成功
+    let ok_default = dyn_client
+        .call_tool(
+            "db_query",
+            json!({ "sql": "SELECT COUNT(*) FROM orders WHERE id > 0" }),
+        )
+        .await;
+    assert_eq!(ok_default["isError"], json!(false));
+
+    let ok_explicit_a = dyn_client
+        .call_tool(
+            "db_query",
+            json!({
+                "connection_id": conn_a.id.to_string(),
+                "sql": "SELECT COUNT(*) FROM orders WHERE id > 0"
+            }),
+        )
+        .await;
+    assert_eq!(ok_explicit_a["isError"], json!(false));
+
+    // 显式传 conn_b 读查询 → 必须被拒（即使持有全局只读授权！）
+    let denied_read_b = dyn_client
+        .call_tool(
+            "db_query",
+            json!({
+                "connection_id": conn_b.id.to_string(),
+                "sql": "SELECT COUNT(*) FROM orders WHERE id > 0"
+            }),
+        )
+        .await;
+    assert_eq!(denied_read_b["isError"], json!(true));
+    assert_eq!(
+        extract_tool_payload(&denied_read_b)["error_code"],
+        json!("mcp_unauthorized")
+    );
+
+    // 显式传 conn_b 写调用 → 必须被拒（即使客户端在 McpGrantStore 中持有 conn_b 的写授权！）
+    let denied_write_b = dyn_client
+        .call_tool(
+            "sftp_write",
+            json!({
+                "connection_id": conn_b.id.to_string(),
+                "path": "/tmp/escape.conf",
+                "content": "forbidden"
+            }),
+        )
+        .await;
+    assert_eq!(denied_write_b["isError"], json!(true));
+    assert_eq!(
+        extract_tool_payload(&denied_write_b)["error_code"],
+        json!("mcp_unauthorized")
+    );
+    assert_eq!(write_execs.load(Ordering::SeqCst), 0);
+
+    let _ = dyn_running.cancel().await;
+
+    // 2) PinnedGrant(全局只读授权) + with_bound_connection(conn_a) 同样封堵对 conn_b 的越界调用
+    let pinned_server = OpskeelMcpServer::new(
+        Arc::clone(&dispatcher),
+        McpServerConfig::new("cursor", McpGrantMode::PinnedGrant(global_ro.id))
+            .with_bound_connection(conn_a),
+    )
+    .unwrap();
+    let (mut pinned_client, pinned_running) = DuplexMcpClient::connect(pinned_server).await;
+
+    let pinned_ok_a = pinned_client
+        .call_tool(
+            "db_query",
+            json!({
+                "connection_id": conn_a.id.to_string(),
+                "sql": "SELECT COUNT(*) FROM orders WHERE id > 0"
+            }),
+        )
+        .await;
+    assert_eq!(pinned_ok_a["isError"], json!(false));
+
+    let pinned_denied_b = pinned_client
+        .call_tool(
+            "db_query",
+            json!({
+                "connection_id": conn_b.id.to_string(),
+                "sql": "SELECT COUNT(*) FROM orders WHERE id > 0"
+            }),
+        )
+        .await;
+    assert_eq!(pinned_denied_b["isError"], json!(true));
+    assert_eq!(
+        extract_tool_payload(&pinned_denied_b)["error_code"],
+        json!("mcp_unauthorized")
+    );
+
+    let _ = pinned_running.cancel().await;
+
+    // 确认 3 次越界调用（ClientDynamic 读/写 + PinnedGrant 读）全部落审计且标记 Denied、归属 conn_b
+    let denied_audit = dispatcher
+        .search_audit(&AuditFilter {
+            principal_kind: Some("mcp_client".into()),
+            decision: Some(AuditDecision::Denied),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let conn_b_denials: Vec<_> = denied_audit
+        .records
+        .iter()
+        .filter(|r| r.event.connection_id == Some(conn_b.id))
+        .collect();
+    assert_eq!(
+        conn_b_denials.len(),
+        3,
+        "3 次跨连接越界调用均必须写入审计并记录目标连接 conn_b"
+    );
+    assert!(
+        conn_b_denials
+            .iter()
+            .all(|r| r.event.grant_id == Some(Uuid::nil())
+                && r.event.principal_label == "mcp:cursor")
+    );
 }

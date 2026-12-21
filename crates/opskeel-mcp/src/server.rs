@@ -286,13 +286,22 @@ impl OpskeelMcpServer {
 
     /// 为本次 `tools/call` 解析应写入 `Principal::McpClient` 的 `grant_id`。
     ///
-    /// 安全保证：无论当前是否存在有效授权，均返回一个确定性的 `grant_id` 交由 `Dispatcher::invoke`
-    /// 执行权威校验与审计留痕（绝不绕过 `Dispatcher`）。
+    /// 安全保证：
+    /// - 若会话通过 `bound_connection` 绑定了单一连接，且调用方显式传入了不同的目标连接，
+    ///   无论处于 `PinnedGrant` 还是 `ClientDynamic` 模式，均严禁匹配或透传任何有效授权，
+    ///   直接返回 `Uuid::nil()`（绝不命中任何有效 UUID v7 授权）交由 `Dispatcher` 第 3b 步拒绝并落审计；
+    /// - 无论当前是否存在有效授权，均返回一个确定性的 `grant_id` 交由 `Dispatcher::invoke`
+    ///   执行权威校验与审计留痕（绝不绕过 `Dispatcher`）。
     fn resolve_grant_for_call(
         &self,
         spec: Option<&CapabilitySpec>,
         target: Option<ConnectionRef>,
     ) -> Uuid {
+        if let Some(bound) = self.config.bound_connection
+            && target.is_some_and(|requested| requested != bound)
+        {
+            return Uuid::nil();
+        }
         match self.config.grant_mode {
             McpGrantMode::PinnedGrant(grant_id) => grant_id,
             McpGrantMode::ClientDynamic { fallback_grant } => {
