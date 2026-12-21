@@ -1,9 +1,16 @@
-import type { PageId, SettingsSectionId } from "../bridge/types";
+import type {
+  ConnectionKind,
+  ConnectionSummary,
+  EnvironmentTag,
+  PageId,
+  SettingsSectionId,
+} from "../bridge/types";
 
 export type QuickAccessAction =
   | { type: "navigate-page"; page: PageId }
   | { type: "navigate-settings"; section: SettingsSectionId }
   | { type: "open-new-connection" }
+  | { type: "select-connection"; connectionRef: string; kind: ConnectionKind }
   | { type: "toggle-theme" }
   | { type: "toggle-ai-side" }
   | { type: "toggle-rail" }
@@ -13,7 +20,7 @@ export interface QuickAccessItem {
   id: string;
   title: string;
   subtitle?: string;
-  category: "页面" | "设置" | "本地操作";
+  category: "页面" | "连接" | "设置" | "本地操作";
   icon: string;
   shortcut?: string;
   keywords: readonly string[];
@@ -25,11 +32,42 @@ export interface BuildQuickAccessOptions {
   aiOpen: boolean;
   railExpanded: boolean;
   isMac: boolean;
+  connections?: readonly ConnectionSummary[];
+}
+
+function formatEnvTagLocal(env: EnvironmentTag): string {
+  switch (env) {
+    case "unlabeled":
+      return "未标注 · 按生产处理";
+    case "dev":
+      return "开发";
+    case "test":
+      return "测试";
+    case "staging":
+      return "预发";
+    case "prod":
+      return "生产";
+  }
+}
+
+function iconForConnectionKind(kind: ConnectionKind): string {
+  switch (kind) {
+    case "sqlite":
+      return "HardDrive";
+    case "redis":
+      return "Layers3";
+    case "ssh":
+      return "SquareTerminal";
+    case "postgresql":
+    case "mysql":
+      return "Database";
+  }
 }
 
 /**
  * 构建快速访问索引：
- * 首批离线外壳仅包含已有页面、设置分区与本地安全操作，绝不塞入伪造连接或命令历史。
+ * 仅索引已有页面、设置分区、本地安全操作与后端返回的真实连接摘要；
+ * 绝不伪造连接，绝不搜索结果正文、凭据或历史命令。
  */
 export function buildQuickAccessItems(
   options: BuildQuickAccessOptions,
@@ -114,6 +152,33 @@ export function buildQuickAccessItems(
       action: { type: "navigate-page", page: "settings" },
     },
   ];
+
+  const connectionItems: QuickAccessItem[] = (options.connections ?? []).map(
+    (conn) => {
+      const envLabel = formatEnvTagLocal(conn.environment);
+      return {
+        id: `conn:${conn.ref}`,
+        title: conn.name,
+        subtitle: [conn.kind.toUpperCase(), envLabel, conn.defaultTarget]
+          .filter(Boolean)
+          .join(" · "),
+        category: "连接",
+        icon: iconForConnectionKind(conn.kind),
+        keywords: [
+          conn.name,
+          conn.kind,
+          conn.environment,
+          envLabel,
+          conn.defaultTarget ?? "",
+        ].filter(Boolean),
+        action: {
+          type: "select-connection",
+          connectionRef: conn.ref,
+          kind: conn.kind,
+        },
+      };
+    },
+  );
 
   const settingsItems: QuickAccessItem[] = [
     {
@@ -205,7 +270,7 @@ export function buildQuickAccessItems(
     },
   ];
 
-  return [...pages, ...actions, ...settingsItems];
+  return [...pages, ...connectionItems, ...actions, ...settingsItems];
 }
 
 export function filterQuickAccessItems(

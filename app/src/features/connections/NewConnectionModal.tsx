@@ -1,13 +1,21 @@
 import { useRef, useState } from "react";
 import {
   formatEnvironmentLabel,
+  uiKindToBackend,
+  type BridgeCallResult,
+  type ConnectionDetail,
   type ConnectionKind,
-  type EnvironmentTag,
+  type CreateConnectionPayload,
+  type RuntimeKind,
 } from "../../bridge";
 import { FocusTrapDialog, Icon } from "../../shell";
 
 export interface NewConnectionModalProps {
+  runtime: RuntimeKind;
   initialKind?: ConnectionKind;
+  onCreateConnection: (
+    payload: CreateConnectionPayload,
+  ) => Promise<BridgeCallResult<ConnectionDetail>>;
   onClose: () => void;
 }
 
@@ -60,33 +68,30 @@ const CONNECTION_KINDS: readonly KindMeta[] = [
 interface ConnectionFormState {
   kind: ConnectionKind;
   name: string;
-  environment: EnvironmentTag;
   host: string;
   port: string;
   username: string;
   databaseName: string;
   filePath: string;
-  authMode: string;
+  password: string;
 }
 
 function createFormForKind(
   kind: ConnectionKind,
   preservedName: string,
-  preservedEnv: EnvironmentTag,
 ): ConnectionFormState {
   const meta =
     CONNECTION_KINDS.find((item) => item.kind === kind) ?? CONNECTION_KINDS[0];
   return {
     kind,
     name: preservedName,
-    environment: preservedEnv,
-    // 切换连接类型时严格清掉不适用的字段值（frontend-shell.md §4）
+    // 切换连接类型时严格清掉不适用的字段值与明文凭据（frontend-shell.md §4）
     host: "",
     port: meta.defaultPort,
     username: "",
     databaseName: "",
     filePath: "",
-    authMode: kind === "ssh" ? "keychain-ssh-key" : "keychain-password",
+    password: "",
   };
 }
 
@@ -131,79 +136,134 @@ function validateForm(form: ConnectionFormState): ValidationErrors {
 }
 
 export function NewConnectionModal({
-  initialKind = "postgresql",
+  runtime,
+  initialKind = "sqlite",
+  onCreateConnection,
   onClose,
 }: NewConnectionModalProps) {
   const [form, setForm] = useState<ConnectionFormState>(() =>
-    createFormForKind(initialKind, "", "unlabeled"),
+    createFormForKind(initialKind, ""),
   );
   const [errors, setErrors] = useState<ValidationErrors>({});
-  const [validationNotice, setValidationNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{
+    tone: "green" | "red";
+    text: string;
+  } | null>(null);
+  const [saving, setSaving] = useState(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
+  const isDesktop = runtime === "desktop";
+  const isSqlite = form.kind === "sqlite";
+  const isDatabase = form.kind === "postgresql" || form.kind === "mysql";
+
   function handleSwitchKind(nextKind: ConnectionKind) {
-    setForm((prev) => createFormForKind(nextKind, prev.name, prev.environment));
+    setForm((prev) => createFormForKind(nextKind, prev.name));
     setErrors({});
-    setValidationNotice(null);
+    setNotice(null);
   }
 
   function handleValidateLocal() {
     const nextErrors = validateForm(form);
     setErrors(nextErrors);
     if (Object.keys(nextErrors).length === 0) {
-      setValidationNotice(
-        "本地表单字段校验通过。后端保存与系统钥匙串写入契约尚未接入，未执行网络测试或保存。",
-      );
+      setNotice({
+        tone: "green",
+        text: isDesktop
+          ? "表单校验通过，可点击「保存连接」落库并安全写入系统钥匙串。"
+          : "本地表单字段校验通过。当前为浏览器预览模式，未执行真实保存。",
+      });
     } else {
-      setValidationNotice(null);
+      setNotice(null);
     }
   }
 
-  const isSqlite = form.kind === "sqlite";
-  const isDatabase =
-    form.kind === "postgresql" || form.kind === "mysql";
+  async function handleSave() {
+    if (!isDesktop || saving) {
+      return;
+    }
+    const nextErrors = validateForm(form);
+    setErrors(nextErrors);
+    if (Object.keys(nextErrors).length > 0) {
+      setNotice(null);
+      return;
+    }
+
+    setSaving(true);
+    setNotice(null);
+
+    const payload: CreateConnectionPayload = isSqlite
+      ? {
+          name: form.name.trim(),
+          kind: "sqlite",
+          filePath: form.filePath.trim(),
+        }
+      : {
+          name: form.name.trim(),
+          kind: uiKindToBackend(form.kind),
+          host: form.host.trim(),
+          port: Number(form.port.trim()),
+          username: form.username.trim() || null,
+          database: form.databaseName.trim() || null,
+          password: form.password ? form.password : null,
+        };
+
+    const res = await onCreateConnection(payload);
+    // 无论成功或失败立即清空明文密码输入，但保留非敏感字段供用户修正（frontend-shell.md §4）
+    setForm((prev) => ({ ...prev, password: "" }));
+    setSaving(false);
+
+    if (!res.ok) {
+      setNotice({
+        tone: "red",
+        text: res.unavailable ? res.reason : res.error.message,
+      });
+      return;
+    }
+
+    onClose();
+  }
 
   return (
     <FocusTrapDialog
       title="新建连接"
-      subtitle="支持五类数据源配置与本地校验；保存与凭据录入等待后端契约接入"
+      subtitle={
+        isDesktop
+          ? "新建连接默认标为「未标注 · 按生产处理」，密码直写系统钥匙串且永不回传"
+          : "浏览器预览模式 · 仅支持本地表单校验，不会保存数据"
+      }
       onClose={onClose}
       initialFocusRef={nameInputRef}
       footer={
         <div className="ok-between ok-full-width ok-wrap-gap">
-          <div className="ok-tools">
-            <button
-              type="button"
-              className="ok-btn ok-btn--secondary"
-              disabled
-              title="测试连接契约尚未接入，不会伪造连接成功"
-            >
-              <Icon name="Plug" size={14} />
-              <span>测试连接（未接入）</span>
-            </button>
-            <button
-              type="button"
-              className="ok-btn ok-btn--secondary"
-              onClick={handleValidateLocal}
-            >
-              本地校验
-            </button>
-          </div>
+          <button
+            type="button"
+            className="ok-btn ok-btn--secondary"
+            onClick={handleValidateLocal}
+            disabled={saving}
+          >
+            本地校验
+          </button>
           <div className="ok-tools">
             <button
               type="button"
               className="ok-btn ok-btn--secondary"
               onClick={onClose}
+              disabled={saving}
             >
               取消
             </button>
             <button
               type="button"
               className="ok-btn ok-btn--primary"
-              disabled
-              title="连接保存与系统钥匙串契约尚未接入"
+              disabled={!isDesktop || saving}
+              title={
+                isDesktop
+                  ? "保存连接元数据，并将可选密码写入系统钥匙串"
+                  : "浏览器预览模式无法保存连接"
+              }
+              onClick={() => void handleSave()}
             >
-              保存连接（未接入）
+              {saving ? "保存中…" : isDesktop ? "保存连接" : "保存连接（仅桌面端）"}
             </button>
           </div>
         </div>
@@ -244,9 +304,9 @@ export function NewConnectionModal({
               value={form.name}
               onChange={(event) => {
                 setForm((prev) => ({ ...prev, name: event.target.value }));
-                setValidationNotice(null);
+                setNotice(null);
               }}
-              placeholder="例如 local-sandbox-pg"
+              placeholder="例如 local-sandbox-sqlite"
               autoComplete="off"
             />
             {errors.name && (
@@ -254,28 +314,17 @@ export function NewConnectionModal({
             )}
           </label>
 
-          <label className="ok-field">
-            <span>环境分级</span>
-            <select
-              value={form.environment}
-              onChange={(event) =>
-                setForm((prev) => ({
-                  ...prev,
-                  environment: event.target.value as EnvironmentTag,
-                }))
-              }
-            >
-              <option value="unlabeled">
+          <div className="ok-field">
+            <span>初始环境分级（ADR-001 安全默认）</span>
+            <div className="ok-inset ok-small">
+              <span className="ok-tag ok-tag--amber">
                 {formatEnvironmentLabel("unlabeled")}
-              </option>
-              <option value="dev">{formatEnvironmentLabel("dev")}</option>
-              <option value="test">{formatEnvironmentLabel("test")}</option>
-              <option value="staging">
-                {formatEnvironmentLabel("staging")}
-              </option>
-              <option value="prod">{formatEnvironmentLabel("prod")}</option>
-            </select>
-          </label>
+              </span>
+              <span className="ok-muted">
+                创建后可在「连接管理」中人工二次确认调整环境标签。
+              </span>
+            </div>
+          </div>
         </div>
 
         {isSqlite ? (
@@ -286,9 +335,9 @@ export function NewConnectionModal({
               value={form.filePath}
               onChange={(event) => {
                 setForm((prev) => ({ ...prev, filePath: event.target.value }));
-                setValidationNotice(null);
+                setNotice(null);
               }}
-              placeholder="例如 ./dev/sandbox.sqlite3"
+              placeholder="例如 /tmp/opskeel-sandbox.sqlite3"
               autoComplete="off"
             />
             {errors.filePath && (
@@ -305,7 +354,7 @@ export function NewConnectionModal({
                   value={form.host}
                   onChange={(event) => {
                     setForm((prev) => ({ ...prev, host: event.target.value }));
-                    setValidationNotice(null);
+                    setNotice(null);
                   }}
                   placeholder="127.0.0.1"
                   autoComplete="off"
@@ -323,7 +372,7 @@ export function NewConnectionModal({
                   value={form.port}
                   onChange={(event) => {
                     setForm((prev) => ({ ...prev, port: event.target.value }));
-                    setValidationNotice(null);
+                    setNotice(null);
                   }}
                   placeholder="5432"
                   autoComplete="off"
@@ -347,7 +396,7 @@ export function NewConnectionModal({
                       ...prev,
                       username: event.target.value,
                     }));
-                    setValidationNotice(null);
+                    setNotice(null);
                   }}
                   placeholder={form.kind === "redis" ? "default" : "sandbox_user"}
                   autoComplete="off"
@@ -357,7 +406,7 @@ export function NewConnectionModal({
                 )}
               </label>
 
-              {isDatabase ? (
+              {isDatabase || form.kind === "redis" ? (
                 <label className="ok-field">
                   <span>默认数据库（可选）</span>
                   <input
@@ -369,62 +418,61 @@ export function NewConnectionModal({
                         databaseName: event.target.value,
                       }))
                     }
-                    placeholder="sandbox_db"
+                    placeholder={form.kind === "redis" ? "0" : "sandbox_db"}
                     autoComplete="off"
                   />
                 </label>
               ) : (
-                <label className="ok-field">
-                  <span>认证方式</span>
-                  <select
-                    value={form.authMode}
-                    onChange={(event) =>
-                      setForm((prev) => ({
-                        ...prev,
-                        authMode: event.target.value,
-                      }))
-                    }
-                  >
-                    {form.kind === "ssh" ? (
-                      <>
-                        <option value="keychain-ssh-key">系统钥匙串 · SSH 私钥</option>
-                        <option value="keychain-password">系统钥匙串 · 密码</option>
-                      </>
-                    ) : (
-                      <>
-                        <option value="keychain-password">系统钥匙串 · 密码</option>
-                        <option value="no-auth">无认证（仅本地沙箱）</option>
-                      </>
-                    )}
-                  </select>
-                </label>
+                <div className="ok-field">
+                  <span>私钥认证说明</span>
+                  <span className="ok-muted ok-small">
+                    推荐使用「导入 ~/.ssh/config」自动读取主机别名与私钥路径摘要。
+                  </span>
+                </div>
               )}
             </div>
 
             <label className="ok-field">
-              <span>凭据（密码 / 私钥口令）</span>
+              <span>主登录密码（可选，直写系统钥匙串）</span>
               <input
                 type="password"
-                value=""
-                disabled
-                placeholder="系统钥匙串写入通道尚未接入，当前禁止录入明文凭据"
-                aria-label="凭据输入已禁用"
+                value={form.password}
+                disabled={!isDesktop}
+                onChange={(event) =>
+                  setForm((prev) => ({ ...prev, password: event.target.value }))
+                }
+                placeholder={
+                  isDesktop
+                    ? "留空则无密码；填写后仅写入系统钥匙串，绝不回传前端"
+                    : "浏览器预览模式禁止录入明文凭据"
+                }
+                autoComplete="new-password"
               />
             </label>
           </>
         )}
 
-        {validationNotice && (
-          <div className="ok-note ok-note--green" role="status">
-            <Icon name="CircleCheck" size={15} />
-            <span>{validationNotice}</span>
+        {notice && (
+          <div
+            className={
+              notice.tone === "green"
+                ? "ok-note ok-note--green"
+                : "ok-note ok-note--red"
+            }
+            role="status"
+          >
+            <Icon
+              name={notice.tone === "green" ? "CircleCheck" : "TriangleAlert"}
+              size={15}
+            />
+            <span>{notice.text}</span>
           </div>
         )}
 
         <div className="ok-note ok-note--blue">
           <Icon name="LockKeyhole" size={15} />
           <div>
-            开发与测试请仅指向本地容器或沙箱（如 <code>127.0.0.1</code>）。凭据录入等待受限系统钥匙串写入通道，未接入前严禁录入真实密钥。
+            开发与测试请仅指向本地容器或沙箱（如 <code>127.0.0.1</code> 或本地临时 SQLite 文件）。严禁在测试中连接真实生产环境。
           </div>
         </div>
       </div>

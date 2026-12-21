@@ -7,6 +7,7 @@ export interface NavRailProps {
   currentPage: PageId;
   layout: ShellLayout;
   railExpandedPref: boolean;
+  pendingApprovalCount?: number;
   onSelectPage: (page: PageId) => void;
   onOpenAbout: () => void;
   onToggleRailPref: () => void;
@@ -16,6 +17,7 @@ export function NavRail({
   currentPage,
   layout,
   railExpandedPref,
+  pendingApprovalCount = 0,
   onSelectPage,
   onOpenAbout,
   onToggleRailPref,
@@ -29,18 +31,39 @@ export function NavRail({
 
   function renderNavButton(item: NavItemDef) {
     const active = currentPage === item.id;
+    const badgeCount =
+      item.id === "approvals" && pendingApprovalCount > 0
+        ? pendingApprovalCount
+        : 0;
+
     return (
       <button
         key={item.id}
         type="button"
         className={active ? "ok-nav-item ok-nav-item--active" : "ok-nav-item"}
         aria-current={active ? "page" : undefined}
-        aria-label={item.label}
-        title={item.label}
+        aria-label={
+          badgeCount > 0 ? `${item.label}（${badgeCount} 条待处理）` : item.label
+        }
+        title={
+          badgeCount > 0 ? `${item.label}（${badgeCount} 条待处理）` : item.label
+        }
         onClick={() => onSelectPage(item.id)}
       >
         <Icon name={item.icon} size={18} />
         {!collapsed && <span className="ok-nav-item__label">{item.label}</span>}
+        {badgeCount > 0 && (
+          <span
+            className={
+              collapsed
+                ? "ok-nav-badge ok-nav-badge--dot"
+                : "ok-nav-badge"
+            }
+            aria-hidden="true"
+          >
+            {collapsed ? "" : badgeCount > 99 ? "99+" : badgeCount}
+          </span>
+        )}
       </button>
     );
   }

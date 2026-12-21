@@ -1,0 +1,42 @@
+# T025 验收运行记录（桌面端 v0.1-alpha 后端真实联调）
+
+- 日期：2026-12-21
+- 分支：`agent/antigravity/T025`
+- 环境：macOS (Darwin arm64)，Node v26.13.0，Cargo 1.100.1，显式移除 `TAURI_SIGNING_PRIVATE_KEY` 与 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+- 依赖方向与安全红线：
+  - `opskeel-app` 仅直接依赖内部 crate `opskeel-core` 与 `opskeel-dispatch`（零依赖 `opskeel-vault`/`opskeel-conn`/`opskeel-caps`/`opskeel-audit`/`opskeel-policy`/`opskeel-risk`）
+  - 零新增未批准第三方依赖（仅复用工作区已锁定版本）
+  - `app/src-tauri/src/` 中 `0 unsafe`、`0 #[allow]`
+  - 无真实生产连接或真实凭据；端到端集成测试全部运行于临时目录本地 SQLite 沙箱与内存凭据存储
+
+## 门禁实跑结果（严格 `set -euo pipefail` 串联全通过）
+
+1. `npm --prefix app run typecheck` (`tsc -b`)
+   - 结果：通过（0 errors）
+2. `npm --prefix app run test:updater`
+   - 结果：通过（10 passed, 0 failed）
+3. `node --test app/src/shell/__tests__/shell.test.mjs`
+   - 结果：通过（10 passed, 0 failed）
+4. `node --test app/src/bridge/__tests__/bridge.test.mjs`
+   - 结果：通过（7 passed, 0 failed）
+   - 覆盖：浏览器预览安全降级、B2/B3 `RevisionGuard` 目标切换防串数据与单次提交防重、C2 `AUDIT_WRITE_FAILED` 固定全局阻断告警文案归一化、T014 `canRestartForUpdate` 审批/活跃请求阻断重启、`postgres/unknown` DTO 规整零凭据字段、QuickAccess 连接摘要索引
+5. `npm --prefix app run build` (`tsc -b && vite build`)
+   - 结果：通过（63 modules transformed，`dist/assets/index-*.js` 449.28 kB / CSS 37.03 kB）
+6. `cargo fmt --all --check`
+   - 结果：通过
+7. `cargo clippy --workspace --all-targets -- -D warnings`
+   - 结果：通过（0 warnings）
+8. `cargo test --workspace`
+   - 结果：通过（42 套件共 286 passed, 0 failed, 2 ignored）
+   - 其中 `opskeel-app` 共 12 passed, 0 failed：
+     - `tests::depends_only_on_core_and_dispatch`
+     - `tests::invoke_capability_input_forbids_frontend_environment_field`
+     - `tests::e2e_c4_prod_sandbox_readonly_mcp_approval_deny_audit_and_zero_secret_leak`（场景 C4 + B1 完整闭环：本地 SQLite 生产标记沙箱、凭据安全写入与零明文泄露、`db.schema`/`db.query`/`db.explain`、外部 MCP 只读查库脱敏与截断、人工有界写进审批并带只读 EXPLAIN 预览后拒绝数据未变、`meta.audit_search` 按 `invocation_id` 可查、`verify_audit_chain` 完整、退出清理置离线）
+     - `tests::e2e_c1_prod_l3_name_guard_hash_guard_and_l4_hard_deny`（生产 L3 连接名输错拦阻、参数哈希不匹配拦阻、重复审批拦阻、生产 L4 直接硬拒绝）
+     - `tests::e2e_c2_audit_write_failure_hard_blocks_and_tamper_breaks_chain`（SQLite 触发器注入审计写失败硬阻断结果返回且文案固定、恢复后正常执行、篡改审计行后 `verify_audit_chain` 报告 `Broken`）
+     - `tests::e2e_c3_mcp_instant_revoke_ssh_import_and_batch_env_change`（MCP 一键撤权即时生效、`~/.ssh/config` 只读解析导入不读私钥内容、批量环境标签变更清单）
+     - 既有 T014 更新器全部 6 项测试全绿
+9. `cargo run -p xtask -- check-deps`
+   - 结果：通过（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
+10. `env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD npm --prefix app run tauri -- build --debug --no-bundle`
+    - 结果：通过（成功编译 `target/debug/opskeel-app`）

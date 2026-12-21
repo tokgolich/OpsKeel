@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import type { ConnectionSummary } from "../bridge";
 import { FocusTrapDialog } from "./FocusTrapDialog";
 import { Icon } from "./Icons";
 import {
@@ -14,6 +15,7 @@ export interface QuickAccessModalProps {
   aiOpen: boolean;
   railExpanded: boolean;
   isMac: boolean;
+  connections?: readonly ConnectionSummary[];
   onClose: () => void;
   onExecute: (action: QuickAccessAction) => void;
 }
@@ -23,6 +25,7 @@ export function QuickAccessModal({
   aiOpen,
   railExpanded,
   isMac,
+  connections,
   onClose,
   onExecute,
 }: QuickAccessModalProps) {
@@ -37,8 +40,9 @@ export function QuickAccessModal({
         aiOpen,
         railExpanded,
         isMac,
+        connections,
       }),
-    [resolvedTheme, aiOpen, railExpanded, isMac],
+    [resolvedTheme, aiOpen, railExpanded, isMac, connections],
   );
 
   const filtered = useMemo(
@@ -84,7 +88,7 @@ export function QuickAccessModal({
       footer={
         <div className="ok-between ok-full-width">
           <span className="ok-muted ok-small">
-            连接摘要检索将在接入 db.list_connections 后开放；绝不搜索结果正文、凭据或历史命令。
+            仅索引页面、本地操作与当前有权查看的连接摘要；绝不搜索结果正文、凭据或历史命令。
           </span>
           <button
             type="button"
@@ -105,8 +109,8 @@ export function QuickAccessModal({
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onKeyDown={handleInputKeyDown}
-            placeholder="搜索已有页面、设置分区或本地操作…"
-            aria-label="搜索页面或本地操作"
+            placeholder="搜索页面、连接摘要、设置分区或本地操作…"
+            aria-label="搜索页面或连接"
             aria-autocomplete="list"
             autoComplete="off"
           />
@@ -133,9 +137,9 @@ export function QuickAccessModal({
           {filtered.length === 0 ? (
             <div className="ok-empty-compact" role="status">
               <Icon name="Inbox" size={24} className="ok-muted" />
-              <strong>没有匹配的页面或本地操作</strong>
+              <strong>没有匹配的页面、连接或操作</strong>
               <p className="ok-muted">
-                请尝试输入「连接管理」「数据库」「外观」「主题」等关键词。
+                请尝试输入连接名称、或「连接管理」「数据库」「外观」「主题」等关键词。
               </p>
             </div>
           ) : (
