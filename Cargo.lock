@@ -2999,11 +2999,16 @@ version = "0.1.0"
 dependencies = [
  "opskeel-core",
  "opskeel-dispatch",
+ "serde",
  "serde_json",
+ "sqlx",
  "tauri",
  "tauri-build",
  "tauri-plugin-process",
  "tauri-plugin-updater",
+ "time",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

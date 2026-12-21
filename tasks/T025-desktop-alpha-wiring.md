@@ -58,6 +58,8 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜完成 T025 Rust 桌面适配层（`DesktopBackend`/`AppState`、24 个安全 Tauri commands、轻量审批变更推送、端到端 SQLite 生产沙箱集成测试覆盖 C4/B1/C1/C2/C3）、前端桥接层与 `RevisionGuard` 防串数据守卫、首批 5 入口真实联调（工作台/连接管理+SSH 导入+环境标签二次确认、数据库 SQL/表结构/EXPLAIN、操作审批含倒计时/原文/预览/L3 手输连接名、审计日志分页+链校验+固定全局阻断告警横幅、MCP 访问只读授权与一键撤销）及 T014 `canRestart` 联调；无私钥环境下全套前后端门禁与 `tauri build --debug --no-bundle` 均通过，验收摘要已写入 `outputs/T025/acceptance-run.txt`，提交分支 `agent/antigravity/T025` 待 Reviewer 复审。
+- 2026-12-21｜antigravity｜根据初审 #63 意见完成全部 3 项修复与回归单测：① 审批页拆分 `listAnchorMs` / `detailAnchorMs` 独立倒计时锚点，补齐 `createLatestRequestGuard` 与卸载守卫防快速切卡覆写原文，并在审批页与根部 `App` 补齐到期自动刷新以释放过期角标与 T014 `canRestart`；② 为 Rust `UpdateConnectionInput` 的 6 个 `Option<Option<T>>` 字段新增 `deserialize_double_option` 并补齐端到端回归测试；③ 目标连接元数据/环境标签变更时递增 `revision` 清空旧结果并重载结构，`runAuditSearch` 增加乱序请求序号守卫，`runDatabaseSql`/`explainDatabaseSql` 显式处理 `unavailable` 分支，并将 `ResultKind` 对齐 Rust `snake_case`。无私钥环境下全套 10 项门禁重跑全绿（Rust 287 passed + 前端 29 passed），已刷新验收摘要重新提审。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

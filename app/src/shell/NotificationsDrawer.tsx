@@ -1,21 +1,36 @@
+import {
+  backendEnvToTag,
+  formatEnvironmentLabel,
+  type PendingApprovalsSnapshot,
+  type Resource,
+  type RuntimeKind,
+} from "../bridge";
 import type { UpdaterControllerApi } from "../updater";
 import { UpdateBanner } from "../updater";
 import { FocusTrapDialog } from "./FocusTrapDialog";
 import { Icon } from "./Icons";
 
 export interface NotificationsDrawerProps {
+  runtime?: RuntimeKind;
   updater: UpdaterControllerApi;
   preferencesWarning: string | null;
+  auditBlockedBanner?: string | null;
+  pendingApprovals?: Resource<PendingApprovalsSnapshot>;
   onDismissPreferencesWarning: () => void;
+  onDismissAuditBanner?: () => void;
   onOpenAbout: () => void;
   onOpenApprovals: () => void;
   onClose: () => void;
 }
 
 export function NotificationsDrawer({
+  runtime = "browser",
   updater,
   preferencesWarning,
+  auditBlockedBanner,
+  pendingApprovals,
   onDismissPreferencesWarning,
+  onDismissAuditBanner,
   onOpenAbout,
   onOpenApprovals,
   onClose,
@@ -27,10 +42,13 @@ export function NotificationsDrawer({
     updaterState.kind === "ready-to-restart" ||
     updaterState.kind === "error";
 
+  const pendingItems =
+    pendingApprovals?.status === "ready" ? pendingApprovals.data.items : [];
+
   return (
     <FocusTrapDialog
       title="通知与更新"
-      subtitle="应用更新、本地存储告警与审批提醒状态"
+      subtitle="应用更新、审计告警与实时审批待办（通知不携带原文）"
       variant="drawer"
       onClose={onClose}
       footer={
@@ -56,6 +74,27 @@ export function NotificationsDrawer({
       }
     >
       <div className="ok-stack">
+        {auditBlockedBanner && (
+          <section className="ok-note ok-note--red" role="alert">
+            <Icon name="TriangleAlert" size={16} />
+            <div className="ok-stack-sm">
+              <strong>审计写入失败阻断</strong>
+              <p>{auditBlockedBanner}</p>
+              {onDismissAuditBanner && (
+                <div>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--secondary ok-btn--sm"
+                    onClick={onDismissAuditBanner}
+                  >
+                    已核对并关闭
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
         <section className="ok-section-card">
           <div className="ok-between">
             <h3>应用更新</h3>
@@ -112,12 +151,48 @@ export function NotificationsDrawer({
         <section className="ok-section-card">
           <div className="ok-between">
             <h3>审批待办提醒</h3>
-            <span className="ok-tag ok-tag--muted">尚未接入</span>
+            <span
+              className={
+                pendingItems.length > 0
+                  ? "ok-tag ok-tag--amber"
+                  : runtime === "desktop"
+                    ? "ok-tag ok-tag--green"
+                    : "ok-tag ok-tag--muted"
+              }
+            >
+              {runtime === "browser"
+                ? "浏览器预览"
+                : pendingItems.length > 0
+                  ? `${pendingItems.length} 条待处理`
+                  : "队列空闲"}
+            </span>
           </div>
-          <p className="ok-muted">
-            实时审批队列与桌面受限通知通道尚未接入。待接入后，来自内置
-            Agent、CLI 或 MCP 客户端的高风险待办将在此同步提醒（且不抢占当前输入焦点）。
-          </p>
+          {runtime === "browser" ? (
+            <p className="ok-muted">
+              当前为浏览器预览模式，实时审批队列仅在 Tauri 桌面运行时可用。
+            </p>
+          ) : pendingItems.length === 0 ? (
+            <p className="ok-muted">
+              当前无待处理的高风险审批请求。新审批到达时仅更新待办角标，不会抢占输入焦点。
+            </p>
+          ) : (
+            <div className="ok-stack-sm">
+              {pendingItems.slice(0, 5).map((item) => (
+                <div key={item.invocationId} className="ok-inset">
+                  <div className="ok-between">
+                    <strong className="ok-small">
+                      {item.capability} · {item.connectionName || "全局"}
+                    </strong>
+                    <span className="ok-tag ok-tag--red">{item.riskLevel}</span>
+                  </div>
+                  <span className="ok-muted ok-small">
+                    {item.principalLabel} ·{" "}
+                    {formatEnvironmentLabel(backendEnvToTag(item.environment))}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
           <div>
             <button
               type="button"
@@ -127,7 +202,7 @@ export function NotificationsDrawer({
                 onOpenApprovals();
               }}
             >
-              查看操作审批页
+              前往操作审批
             </button>
           </div>
         </section>

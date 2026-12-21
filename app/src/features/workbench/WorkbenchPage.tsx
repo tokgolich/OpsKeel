@@ -1,6 +1,11 @@
 import {
-  OFFLINE_SERVICE_RESOURCES,
+  backendEnvToTag,
+  formatEnvironmentLabel,
+  formatEnvironmentTone,
+  type AuditRecordView,
+  type ConnectionDetail,
   type PageId,
+  type PendingApprovalsSnapshot,
   type Resource,
   type RuntimeKind,
   type SettingsSectionId,
@@ -11,9 +16,15 @@ import { ServiceStatusCard } from "../common/ServiceStatusCard";
 export interface WorkbenchPageProps {
   runtime: RuntimeKind;
   versionResource: Resource<string>;
+  connectionsResource: Resource<ConnectionDetail[]>;
+  recentAuditResource: Resource<AuditRecordView[]>;
+  pendingApprovalsResource: Resource<PendingApprovalsSnapshot>;
   onNavigatePage: (page: PageId) => void;
   onNavigateSettings: (section: SettingsSectionId) => void;
   onOpenNewConnection: () => void;
+  onOpenConnectionTarget: (conn: ConnectionDetail) => void;
+  onJumpToAudit: (invocationId: string) => void;
+  onRefreshWorkbench: () => void;
 }
 
 function HeroArtwork() {
@@ -105,12 +116,26 @@ function HeroArtwork() {
   );
 }
 
+function formatShortTime(ts: string): string {
+  const idx = ts.indexOf("T");
+  if (idx === -1) {
+    return ts;
+  }
+  return ts.slice(idx + 1, idx + 9);
+}
+
 export function WorkbenchPage({
   runtime,
   versionResource,
+  connectionsResource,
+  recentAuditResource,
+  pendingApprovalsResource,
   onNavigatePage,
   onNavigateSettings,
   onOpenNewConnection,
+  onOpenConnectionTarget,
+  onJumpToAudit,
+  onRefreshWorkbench,
 }: WorkbenchPageProps) {
   const versionSummary =
     versionResource.status === "ready"
@@ -121,6 +146,31 @@ export function WorkbenchPage({
           ? "浏览器预览模式 · 仅导航与本地外观可用"
           : "正在检测桌面运行时版本…";
 
+  const connections =
+    connectionsResource.status === "ready" ? connectionsResource.data : [];
+  const auditRecords =
+    recentAuditResource.status === "ready" ? recentAuditResource.data : [];
+  const pendingCount =
+    pendingApprovalsResource.status === "ready"
+      ? pendingApprovalsResource.data.items.length
+      : 0;
+
+  let humanCount = 0;
+  let agentCount = 0;
+  let mcpCliCount = 0;
+  for (const rec of auditRecords) {
+    if (rec.principal_kind === "human") {
+      humanCount += 1;
+    } else if (
+      rec.principal_kind === "builtin_agent" ||
+      rec.principal_kind === "acp_agent"
+    ) {
+      agentCount += 1;
+    } else {
+      mcpCliCount += 1;
+    }
+  }
+
   return (
     <div className="ok-page-scroll">
       <div className="ok-content">
@@ -130,7 +180,7 @@ export function WorkbenchPage({
           <p className="ok-hero__sub">
             {runtime === "browser"
               ? "当前在浏览器中预览离线桌面外壳，未连接后端服务；不展示任何伪造连接、审批或调用统计。"
-              : "欢迎使用 OpsKeel（维卫）。后端连接、审批与审计服务接入后，此处将聚合真实工作区状态。"}
+              : "欢迎使用 OpsKeel（维卫）。已接通连接管理、只读 SQL / EXPLAIN、操作审批、审计检索与 MCP 授权。"}
           </p>
           <div className="ok-hero__actions">
             <button
@@ -157,8 +207,37 @@ export function WorkbenchPage({
               <Icon name="Sun" size={15} />
               <span>外观设置</span>
             </button>
+            {runtime === "desktop" && (
+              <button
+                type="button"
+                className="ok-btn ok-btn--ghost"
+                onClick={onRefreshWorkbench}
+              >
+                <Icon name="RefreshCw" size={14} />
+                <span>刷新状态</span>
+              </button>
+            )}
           </div>
         </section>
+
+        {pendingCount > 0 && (
+          <div className="ok-note ok-note--amber ok-mt-16" role="status">
+            <Icon name="ShieldCheck" size={16} />
+            <div className="ok-between ok-full-width ok-wrap-gap">
+              <div>
+                <strong>当前有 {pendingCount} 条待处理操作审批</strong>
+                <p>请核对目标环境、真实执行原文与影响范围预览后再决定确认或拒绝。</p>
+              </div>
+              <button
+                type="button"
+                className="ok-btn ok-btn--primary ok-btn--sm"
+                onClick={() => onNavigatePage("approvals")}
+              >
+                前往操作审批
+              </button>
+            </div>
+          </div>
+        )}
 
         <section className="ok-section">
           <div className="ok-section__head">
@@ -173,19 +252,80 @@ export function WorkbenchPage({
             </button>
           </div>
 
-          <ServiceStatusCard
-            resource={OFFLINE_SERVICE_RESOURCES.connections}
-            title="最近连接来源：连接管理服务"
-            action={
-              <button
-                type="button"
-                className="ok-btn ok-btn--secondary ok-btn--sm"
-                onClick={() => onNavigatePage("connections")}
-              >
-                前往连接管理
-              </button>
-            }
-          />
+          {connectionsResource.status === "ready" && connections.length > 0 ? (
+            <div className="ok-conn-grid">
+              {connections.slice(0, 6).map((conn) => (
+                <button
+                  key={conn.ref}
+                  type="button"
+                  className="ok-conn-card"
+                  onClick={() => onOpenConnectionTarget(conn)}
+                >
+                  <div className="ok-between">
+                    <div className="ok-row ok-min-w-0">
+                      <span className="ok-tile ok-tile--sm ok-tile--blue">
+                        <Icon
+                          name={
+                            conn.kind === "ssh"
+                              ? "SquareTerminal"
+                              : conn.kind === "redis"
+                                ? "Layers3"
+                                : conn.kind === "sqlite"
+                                  ? "HardDrive"
+                                  : "Database"
+                          }
+                          size={15}
+                        />
+                      </span>
+                      <strong className="ok-clip">{conn.name}</strong>
+                    </div>
+                    <span
+                      className={`ok-tag ok-tag--${formatEnvironmentTone(conn.environment)}`}
+                    >
+                      {formatEnvironmentLabel(conn.environment)}
+                    </span>
+                  </div>
+                  <p className="ok-muted ok-small ok-clip">
+                    {conn.kind.toUpperCase()}
+                    {conn.targetHint ? ` · ${conn.targetHint}` : ""}
+                  </p>
+                  <div className="ok-between">
+                    <span className="ok-tag ok-tag--muted">
+                      {conn.permission === "readonly"
+                        ? "只读可用"
+                        : "通道待接入"}
+                    </span>
+                    <span className="ok-muted ok-small">
+                      {conn.hasSecret ? "凭据已配置" : "无凭据"}
+                    </span>
+                  </div>
+                </button>
+              ))}
+            </div>
+          ) : (
+            <ServiceStatusCard
+              resource={connectionsResource}
+              title="最近连接来源：连接管理服务"
+              action={
+                <div className="ok-tools">
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--secondary ok-btn--sm"
+                    onClick={onOpenNewConnection}
+                  >
+                    新建连接
+                  </button>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--ghost ok-btn--sm"
+                    onClick={() => onNavigatePage("connections")}
+                  >
+                    前往连接管理
+                  </button>
+                </div>
+              }
+            />
+          )}
         </section>
 
         <div className="ok-duo">
@@ -201,38 +341,116 @@ export function WorkbenchPage({
                 <Icon name="ChevronRight" size={14} />
               </button>
             </div>
-            <ServiceStatusCard
-              compact
-              resource={OFFLINE_SERVICE_RESOURCES.auditLogs}
-              title="最近操作来源：审计检索"
-            />
+
+            {recentAuditResource.status === "ready" && auditRecords.length > 0 ? (
+              <div className="ok-stack-sm">
+                {auditRecords.slice(0, 6).map((rec) => (
+                  <button
+                    key={rec.seq}
+                    type="button"
+                    className="ok-recent-row"
+                    onClick={() => onJumpToAudit(rec.invocation_id)}
+                  >
+                    <div className="ok-min-w-0">
+                      <div className="ok-row">
+                        <code className="ok-accent-text">{rec.capability}</code>
+                        <span className="ok-tag ok-tag--muted">
+                          {rec.risk_level}
+                        </span>
+                        <span
+                          className={`ok-tag ok-tag--${
+                            rec.decision === "denied" ||
+                            rec.decision === "expired" ||
+                            rec.decision === "failed"
+                              ? "red"
+                              : rec.decision === "approved"
+                                ? "blue"
+                                : "green"
+                          }`}
+                        >
+                          {rec.decision}
+                        </span>
+                      </div>
+                      <span className="ok-muted ok-small ok-clip">
+                        {rec.principal_label} ·{" "}
+                        {formatEnvironmentLabel(
+                          backendEnvToTag(rec.environment),
+                        )}{" "}
+                        · #{rec.seq}
+                      </span>
+                    </div>
+                    <span className="ok-muted ok-mono ok-small">
+                      {formatShortTime(rec.ts)}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <ServiceStatusCard
+                compact
+                resource={recentAuditResource}
+                title="最近操作来源：审计检索"
+              />
+            )}
           </section>
 
           <section className="ok-card">
             <div className="ok-section__head ok-section__head--tight">
               <h2>调用概览</h2>
-              <span className="ok-tag ok-tag--muted">暂无数据</span>
+              <span className="ok-tag ok-tag--muted">
+                {recentAuditResource.status === "ready" &&
+                auditRecords.length > 0
+                  ? `最近 ${auditRecords.length} 条`
+                  : "暂无数据"}
+              </span>
             </div>
 
-            <div className="ok-stat-empty">
-              <strong className="ok-stat-empty__value">暂无数据</strong>
-              <p className="ok-muted ok-small">
-                统计由真实审计日志派生，审计服务接入前不生成占位曲线或模拟计数。
-              </p>
-            </div>
+            {recentAuditResource.status === "ready" &&
+            auditRecords.length > 0 ? (
+              <div className="ok-stat-empty">
+                <strong className="ok-stat-empty__value">
+                  {auditRecords.length} 次调用
+                </strong>
+                <p className="ok-muted ok-small">
+                  基于 <code>meta.audit_search</code> 返回的真实审计记录统计（含桌面人工、AI 与外部 MCP）。
+                </p>
+              </div>
+            ) : (
+              <div className="ok-stat-empty">
+                <strong className="ok-stat-empty__value">暂无数据</strong>
+                <p className="ok-muted ok-small">
+                  统计由真实审计日志派生，暂无记录或离线预览时不生成模拟计数。
+                </p>
+              </div>
+            )}
 
             <div className="ok-stat-breakdown">
               <div>
                 <span className="ok-muted ok-small">人工</span>
-                <strong>—</strong>
+                <strong>
+                  {recentAuditResource.status === "ready" &&
+                  auditRecords.length > 0
+                    ? humanCount
+                    : "—"}
+                </strong>
               </div>
               <div>
                 <span className="ok-muted ok-small">AI 助手</span>
-                <strong>—</strong>
+                <strong>
+                  {recentAuditResource.status === "ready" &&
+                  auditRecords.length > 0
+                    ? agentCount
+                    : "—"}
+                </strong>
               </div>
               <div>
                 <span className="ok-muted ok-small">MCP / CLI</span>
-                <strong>—</strong>
+                <strong>
+                  {recentAuditResource.status === "ready" &&
+                  auditRecords.length > 0
+                    ? mcpCliCount
+                    : "—"}
+                </strong>
               </div>
             </div>
 

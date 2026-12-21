@@ -2546,3 +2546,247 @@ pre,
 .updater-btn--ghost:hover:not(:disabled) {
   color: var(--text-primary);
 }
+
+/* ==========================================================================
+ * T025 v0.1-alpha 真实业务联调扩展样式（浅/深双主题令牌联动）
+ * ========================================================================== */
+
+.ok-nav-item {
+  position: relative;
+}
+
+.ok-nav-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--red);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.ok-nav-badge--dot {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  min-width: 8px;
+  width: 8px;
+  height: 8px;
+  padding: 0;
+}
+
+.ok-audit-block-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--error-border);
+  background: var(--error-bg);
+  color: var(--error-text);
+  font-size: 12.5px;
+}
+
+.ok-note--red {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.ok-note--red p {
+  color: var(--error-text);
+}
+
+.ok-btn--danger {
+  background: var(--error-bg);
+  border-color: var(--error-border);
+  color: var(--error-text);
+}
+
+.ok-btn--danger:hover:not(:disabled) {
+  background: var(--red);
+  border-color: var(--red);
+  color: #ffffff;
+}
+
+.ok-conn-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.ok-conn-card {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-page);
+  padding: 14px;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.ok-conn-card:hover {
+  border-color: var(--accent-text);
+  background: var(--bg-soft);
+}
+
+.ok-conn-item {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px;
+}
+
+.ok-conn-item--selected {
+  border-color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent-soft) 35%, var(--bg-page));
+}
+
+.ok-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  border-radius: 9px;
+  border: 1px solid var(--accent-text);
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--bg-page));
+}
+
+.ok-recent-row {
+  width: 100%;
+  border: 1px solid var(--border-faint);
+  border-radius: 8px;
+  background: var(--bg-soft);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ok-recent-row:hover {
+  border-color: var(--accent-text);
+  background: var(--bg-hover);
+}
+
+.ok-env-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  margin-left: auto;
+  flex: none;
+}
+
+.ok-env-dot--red {
+  background: var(--red);
+}
+
+.ok-env-dot--amber {
+  background: var(--amber);
+}
+
+.ok-env-dot--green {
+  background: var(--green);
+}
+
+.ok-env-dot--blue {
+  background: var(--accent-solid);
+}
+
+.ok-env-dot--muted {
+  background: var(--text-muted);
+}
+
+.ok-inline-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.ok-inline-banner--amber {
+  background: var(--amber-bg);
+  border-bottom-color: var(--amber-border);
+}
+
+.ok-inline-banner--blue {
+  background: color-mix(in srgb, var(--accent-soft) 65%, var(--bg-page));
+}
+
+.ok-approval-card {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+}
+
+.ok-approval-card:hover {
+  border-color: var(--accent-text);
+}
+
+.ok-approval-card--active {
+  border-color: var(--accent-text);
+  background: color-mix(in srgb, var(--accent-soft) 42%, var(--bg-page));
+}
+
+.ok-text-input {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-page);
+  color: var(--text-primary);
+}
+
+.ok-table-row-clickable {
+  cursor: pointer;
+}
+
+.ok-table-row-clickable:hover td {
+  background: var(--bg-hover);
+}
+
+.ok-table-row-highlight td {
+  background: var(--bg-selected);
+}
+
+.ok-max-h-220 {
+  max-height: 220px;
+  overflow: auto;
+}
+
+.ok-max-h-260 {
+  max-height: 260px;
+  overflow: auto;
+}
+
+.ok-break-all {
+  word-break: break-all;
+}
+
+.ok-align-end {
+  align-self: flex-end;
+}
