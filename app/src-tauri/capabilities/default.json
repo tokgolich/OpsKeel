@@ -1,7 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "主窗口默认权限：仅 Tauri 核心默认集（骨架阶段不开放文件系统、Shell 等插件）。",
+  "description": "主窗口默认权限：保留 Tauri 核心默认集，并仅追加更新器与重启所需最小权限（不开放文件系统、Shell、任意 HTTP 或直接退出权限）。",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "updater:allow-check",
+    "updater:allow-download",
+    "updater:allow-install",
+    "updater:allow-download-and-install",
+    "process:allow-restart"
+  ]
 }

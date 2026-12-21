@@ -46,6 +46,11 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T014` 完成桌面端更新器与交互升级组件开发及自测（未勾选验收复选框，待独立审查）：
+  - 依赖与配置：`app/src-tauri/Cargo.toml` 接入已批准的 `tauri-plugin-updater 2.14.1`、`tauri-plugin-process 2.4.0`（并复用工作区既有 `serde_json 1.0.157` 以支持 `tauri::generate_context!()` 展开 `plugins` 配置，测试依赖启用零新增 crate 的 `tauri` `test` 特性）；`app/package.json` 通过官方源 `registry.npmjs.org` 接入 `@tauri-apps/plugin-updater 2.14.1` 与 `@tauri-apps/plugin-process 2.4.0`（未引入未批测试框架）；`tauri.conf.json` 保持 `bundle.createUpdaterArtifacts: false`、配置 HTTPS 更新端点与明确标注 `DEV-PLACEHOLDER-REPLACE-BEFORE-RELEASE` 的合法格式开发占位公钥（无对应私钥，正式发版前替换）；新增 `tauri.release.conf.json` 开启 `createUpdaterArtifacts: true`；`capabilities/default.json` 仅授予主窗口 `core:default` + 更新器与重启最小权限。
+  - Rust 端与防线：`app/src-tauri/src/updater.rs` 实现 HTTPS 端点/下载地址强校验、公钥格式识别与启动配置校验并在 `lib.rs` 注册插件与启动检查；在 `tmp/` 生成一次性临时密钥对实测签名与篡改拒绝后立即彻底销毁私钥，并在 `updater.rs` 单测中以真实 `tauri-plugin-updater` 验证合法验签、1 字节篡改拒绝、公钥不匹配拒绝、缺失签名拒绝与版本替换拒绝（均保持本地目标文件不被改动）。
+  - 前端独立模块：`app/src/updater/` 实现完整纯逻辑状态机（`controller.ts`）、Tauri 适配器（`tauriAdapter.ts`）、兼容 React 19 StrictMode 的 `useUpdater` Hook 及复用组件 `<UpdateBanner />` / `<UpdateCheckControl />`，挂载至 `App.tsx` 与 `styles.css`，并附 `node --test` 状态机单测（10 项全通过）。
+  - AC-1～AC-5 验证结果：AC-1（发现更新仅展示不自动下载）、AC-2（人工确认下载进度/`canRestart` 拦截/重启/稍后提醒）、AC-3（无更新/浏览器预览/离线超时/非法 JSON 降级/静默检查不打扰/防并发重入）、AC-4（非 HTTPS/缺失签名/公钥不匹配/篡改包安装前硬拒绝）、AC-5（无 `TAURI_SIGNING_PRIVATE_KEY` 环境下全量前后端检查、108 项 Rust workspace 测试、`xtask check-deps` 与无私钥桌面调试构建全通过），详细记录见 `outputs/T014/acceptance-run.txt`。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
