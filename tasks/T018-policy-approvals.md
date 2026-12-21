@@ -46,6 +46,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-21｜antigravity｜初始化建卡，待认领。
+- 2026-12-21｜antigravity｜在分支 `agent/antigravity/T018` 完成 `opskeel-policy` 全部实现与验证：① 实现 §5.1 默认判定矩阵（`matrix.rs`，覆盖 5 风险 × 5 环境 × 5 主体类别、`Unknown→Prod`、`Cli→Automated`、生产/未标注 L4 硬拒绝与自动生产默认只读）；② 实现 §5.2 `policy.toml` 解析、先收紧后放宽优先级与加载期静态越界校验（`config.rs`、`engine.rs`，引入已批准的 `toml` 锁定至 `1.2.3+spec-1.1.0`，覆盖契约用例 #12）；③ 实现 ADR-001 §2.2 非生产显式无人值守模式（`unattended.rs`，限 `Dev`/`Test` 及策略允许 `Staging`、限 L0–L3、返回 `PolicyOutcome::AllowUnattended`、不跨连接继承、支持原子一键中止与全局急停）；④ 实现 §8 内存 `ApprovalQueue`（`approval.rs`，桌面在线 RAII 检测、默认 5 分钟超时落 `Expired`、`params_hash` 批准期与执行前双阶段原子校验、生产/未标注 L3 与允许确认的 L4 手输连接名复核及一次性消费回执）；⑤ 编写 24 个测试（含 150 组全矩阵表驱动测试、14 类越界拒载与 16 并发审批竞争测试），全仓 `fmt`/`clippy -D warnings`/`cargo test --workspace`（125 passed）/ `xtask check-deps` 全绿，摘要已写入 `outputs/T018/acceptance-run.txt`，待 Reviewer 独立审查。建议合并后由 Lead 同步 `HANDOFF.md` 看板状态。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
