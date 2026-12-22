@@ -22,13 +22,28 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing"] }
-tokio = { version = "1.54.2", features = ["sync", "time"] }
+tokio = { version = "1.54.2", features = ["sync", "time", "rt", "macros"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 
 [dev-dependencies]
-# 复用 workspace 已锁定的 sqlx（仅 sqlite + runtime-tokio）在本地沙箱集成测试中构建临时 .sqlite 夹具。
+# 复用 workspace 已锁定的 russh / russh-sftp / sqlx（零新增第三方依赖），
+# 用于本机 127.0.0.1 嵌入式 SSH/SFTP/PTY/隧道、微型 RESP2 Redis 与本地 SQLite 沙箱端到端测试。
+russh = { version = "0.66.2", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
-tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt-multi-thread"] }
+tokio = { version = "1.54.2", features = ["sync", "time", "macros", "rt-multi-thread", "net", "io-util"] }
 
 [lints]
 workspace = true

@@ -7,8 +7,8 @@ use std::pin::Pin;
 use opskeel_core::{ConnectionRef, Environment, Principal};
 use opskeel_vault::{
     ConnectionRecord, ConnectionSummary, EnvironmentChangeItem, EnvironmentChangePlan,
-    NewConnection, SecretKind, SecretStore, SecretString, SshConfigEntry, UpdateConnection, Vault,
-    VaultError,
+    LegacyImportReport, LegacyImportSelection, NewConnection, SecretKind, SecretStore,
+    SecretString, SshConfigEntry, UpdateConnection, Vault, VaultError,
 };
 
 pub(crate) type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -100,6 +100,12 @@ pub(crate) trait VaultFacade: Send + Sync {
         &self,
         entries: Vec<SshConfigEntry>,
     ) -> BoxFuture<'_, Result<Vec<ConnectionRecord>, VaultError>>;
+
+    fn import_legacy_connections(
+        &self,
+        principal: Principal,
+        selections: Vec<LegacyImportSelection>,
+    ) -> BoxFuture<'_, Result<LegacyImportReport, VaultError>>;
 
     fn close(&self) -> BoxFuture<'_, ()>;
 }
@@ -222,6 +228,16 @@ impl<S: SecretStore + 'static> VaultFacade for Vault<S> {
         entries: Vec<SshConfigEntry>,
     ) -> BoxFuture<'_, Result<Vec<ConnectionRecord>, VaultError>> {
         Box::pin(async move { Vault::import_ssh_entries(self, &entries).await })
+    }
+
+    fn import_legacy_connections(
+        &self,
+        principal: Principal,
+        selections: Vec<LegacyImportSelection>,
+    ) -> BoxFuture<'_, Result<LegacyImportReport, VaultError>> {
+        Box::pin(
+            async move { Vault::import_legacy_connections(self, &principal, &selections).await },
+        )
     }
 
     fn close(&self) -> BoxFuture<'_, ()> {

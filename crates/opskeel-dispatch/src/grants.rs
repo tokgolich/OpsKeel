@@ -13,14 +13,19 @@ use std::sync::RwLock;
 use opskeel_core::{CapabilityId, CapabilitySpec, ConnectionRef, Effect, Uuid};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
+use tokio::sync::watch;
 
 use crate::error::McpGrantError;
-use crate::meta::CAP_META_AUDIT_SEARCH;
+use crate::meta::{CAP_META_AUDIT_SEARCH, CAP_META_IMPORT_LEGACY, CAP_META_SET_ENVIRONMENT};
 
-/// 判断某项能力是否明令禁止向外部 MCP 客户端暴露或授权（契约 §12、§14、T023）。
+/// 判断某项能力是否明令禁止向外部 MCP 客户端暴露或授权（契约 §12、§14、T023、T032）。
 pub fn is_mcp_forbidden_capability(id: &CapabilityId) -> bool {
     let s = id.as_str();
-    s == CAP_META_AUDIT_SEARCH || s.starts_with("ssh.tunnel_") || s.starts_with("session.")
+    s == CAP_META_AUDIT_SEARCH
+        || s == CAP_META_SET_ENVIRONMENT
+        || s == CAP_META_IMPORT_LEGACY
+        || s.starts_with("ssh.tunnel_")
+        || s.starts_with("session.")
 }
 
 /// 一条 MCP 授权允许的能力范围。
@@ -194,15 +199,35 @@ impl McpGrantDenial {
 }
 
 /// 线程安全的 MCP 授权管理器（支持按「客户端 × 连接 × 能力」创建、查询、校验与即时撤销）。
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct McpGrantStore {
     grants: RwLock<HashMap<Uuid, McpGrant>>,
+    revocation_tx: watch::Sender<u64>,
+}
+
+impl Default for McpGrantStore {
+    fn default() -> Self {
+        let (revocation_tx, _) = watch::channel(0u64);
+        Self {
+            grants: RwLock::new(HashMap::new()),
+            revocation_tx,
+        }
+    }
 }
 
 impl McpGrantStore {
     /// 创建空的 MCP 授权存储（默认零写授权）。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 订阅 MCP 授权撤销版本号通知（用于长连接/日志流在授权撤销瞬间零延迟感知并立即中止）。
+    pub fn subscribe_revocations(&self) -> watch::Receiver<u64> {
+        self.revocation_tx.subscribe()
+    }
+
+    fn notify_revocation(&self) {
+        self.revocation_tx.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     /// 创建只读 MCP 授权（覆盖全部允许暴露的 `Effect::Read` 能力，可选限定单一连接）。
@@ -333,26 +358,39 @@ impl McpGrantStore {
 
     /// 即时撤销指定授权 ID；若原本有效并被撤销返回 `true`，已撤销或不存在返回 `false`。
     pub fn revoke(&self, grant_id: Uuid) -> bool {
-        let mut guard = self.write_lock();
-        if let Some(grant) = guard.get_mut(&grant_id)
-            && grant.revoked_at.is_none()
-        {
-            grant.revoked_at = Some(OffsetDateTime::now_utc());
-            return true;
+        let revoked = {
+            let mut guard = self.write_lock();
+            if let Some(grant) = guard.get_mut(&grant_id)
+                && grant.revoked_at.is_none()
+            {
+                grant.revoked_at = Some(OffsetDateTime::now_utc());
+                true
+            } else {
+                false
+            }
+        };
+        if revoked {
+            self.notify_revocation();
         }
-        false
+        revoked
     }
 
     /// 即时撤销指定 MCP 客户端的全部有效授权，返回被撤销的数量。
     pub fn revoke_client(&self, client: &str) -> usize {
         let now = OffsetDateTime::now_utc();
-        let mut guard = self.write_lock();
-        let mut count = 0;
-        for grant in guard.values_mut() {
-            if grant.client == client && grant.revoked_at.is_none() {
-                grant.revoked_at = Some(now);
-                count += 1;
+        let count = {
+            let mut guard = self.write_lock();
+            let mut count = 0;
+            for grant in guard.values_mut() {
+                if grant.client == client && grant.revoked_at.is_none() {
+                    grant.revoked_at = Some(now);
+                    count += 1;
+                }
             }
+            count
+        };
+        if count > 0 {
+            self.notify_revocation();
         }
         count
     }
@@ -360,13 +398,19 @@ impl McpGrantStore {
     /// 即时撤销绑定到指定目标连接的全部有效 MCP 授权（如删除连接时调用），返回被撤销的数量。
     pub fn revoke_connection(&self, connection: ConnectionRef) -> usize {
         let now = OffsetDateTime::now_utc();
-        let mut guard = self.write_lock();
-        let mut count = 0;
-        for grant in guard.values_mut() {
-            if grant.connection == Some(connection) && grant.revoked_at.is_none() {
-                grant.revoked_at = Some(now);
-                count += 1;
+        let count = {
+            let mut guard = self.write_lock();
+            let mut count = 0;
+            for grant in guard.values_mut() {
+                if grant.connection == Some(connection) && grant.revoked_at.is_none() {
+                    grant.revoked_at = Some(now);
+                    count += 1;
+                }
             }
+            count
+        };
+        if count > 0 {
+            self.notify_revocation();
         }
         count
     }

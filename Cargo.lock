@@ -3528,6 +3528,8 @@ dependencies = [
  "opskeel-redact",
  "opskeel-risk",
  "opskeel-vault",
+ "russh",
+ "russh-sftp",
  "schemars 1.2.3",
  "serde",
  "serde_json",

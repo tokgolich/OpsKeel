@@ -691,7 +691,7 @@ async fn contract_03_agent_prod_select_without_limit_auto_limits_and_marks_trunc
                 ..Default::default()
             },
         },
-        ..Default::default()
+        ..DispatcherConfig::alpha_readonly()
     };
     let dispatcher_500 = Arc::new(Dispatcher::open_in_memory(config).await.unwrap());
     let prod_conn_2 = register_sqlite_conn(
@@ -778,7 +778,7 @@ async fn contract_04_unparseable_sql_is_at_least_l3() {
 /// 契约 §17 用例 #5：`bash -c "$CMD"` → 至少 L3。
 #[tokio::test]
 async fn contract_05_dynamic_bash_command_is_at_least_l3() {
-    let dispatcher = Dispatcher::open_in_memory(DispatcherConfig::default())
+    let dispatcher = Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
         .await
         .unwrap();
     let executions = Arc::new(AtomicUsize::new(0));
@@ -1012,7 +1012,7 @@ async fn contract_08_audit_write_failure_blocks_returning_execution_result() {
         Arc::clone(&audit),
         policy,
         approvals,
-        DispatcherConfig::default(),
+        DispatcherConfig::alpha_readonly(),
     )
     .unwrap();
 
@@ -1059,7 +1059,7 @@ async fn contract_08_audit_write_failure_blocks_returning_execution_result() {
 #[tokio::test]
 async fn contract_09_mcp_unauthorized_write_hidden_and_denied_plus_instant_revoke() {
     let dispatcher = Arc::new(
-        Dispatcher::open_in_memory(DispatcherConfig::default())
+        Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
             .await
             .unwrap(),
     );
@@ -1811,7 +1811,7 @@ decision = "require_approval"
 
     // 7) 审批等待期间撤销 MCP 授权（TOCTOU 防护）：即使桌面端批准了旧卡片，执行前复核仍阻断执行并落审计 Denied
     let d_toctou = Arc::new(
-        Dispatcher::open_in_memory(DispatcherConfig::default())
+        Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
             .await
             .unwrap(),
     );
@@ -1891,7 +1891,7 @@ async fn real_local_sqlite_prod_sandbox_full_loop_and_env_change_audit() {
     create_sample_sqlite(&db_path, 12).await;
 
     let dispatcher = Arc::new(
-        Dispatcher::open_in_memory(DispatcherConfig::default())
+        Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
             .await
             .unwrap(),
     );
@@ -2112,7 +2112,7 @@ async fn mcp_readonly_grant_blocks_dynamic_l2_write_across_envs_and_allows_reads
     create_sample_sqlite(&db_path, 10).await;
 
     let dispatcher = Arc::new(
-        Dispatcher::open_in_memory(DispatcherConfig::default())
+        Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
             .await
             .unwrap(),
     );
