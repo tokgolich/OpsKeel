@@ -1,8 +1,8 @@
 ---
 id: T031
 title: "opskeel-caps 完整开源能力集（写库与回滚SQL/导入导出/Redis/SSH/SFTP）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-caps/
   - outputs/T031/
@@ -11,7 +11,7 @@ depends_on: [T028]
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-2
 ---
 
 ## 背景与目标
@@ -53,3 +53,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-2｜独立审查通过（分支 `agent/antigravity/T031`，Commit `dc9714932d3c34a8759a9eccf7fe633be387c7c1`，见看板 #97）。首轮发现的 7 项安全/回滚缺陷及 3 项建议已逐条闭环并补齐回归测试，全仓 `fmt`/`clippy --locked`/`cargo test --locked --workspace`（428 passed, 0 failed，含 `opskeel-caps` 46 passed）/`xtask check-deps` 均独立实跑通过；已合入本地 `main`，待本里程碑 DoD 同步后翻为 `done`。
