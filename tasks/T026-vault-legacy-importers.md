@@ -2,7 +2,7 @@
 id: T026
 title: "opskeel-vault 老工具连接配置导入器（Navicat/DBeaver/Xshell/SecureCRT/Termius）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-vault/src/importers.rs
   - crates/opskeel-vault/src/lib.rs
@@ -13,7 +13,7 @@ depends_on: []
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-1
 ---
 
 ## 背景与目标
@@ -36,7 +36,7 @@ reviewer:
 - [x] Navicat / DBeaver / Xshell / SecureCRT / Termius 五类脱敏样本解析与边界异常测试全部通过
 - [x] 安全断言：样本中即使含密码字段也绝不出现在 `ConnectionRecord`/`ConnectionSummary`/`Debug`/错误文本或 SQLite 字节中；非 `Human` 禁止批量赋予非 `Unknown` 环境
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T026/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

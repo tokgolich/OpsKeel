@@ -1,8 +1,8 @@
 ---
 id: T032
 title: "opskeel-dispatch 双通道受控会话管辖（Db/Pty/Tunnel/Stream）与全量能力合龙"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - crates/opskeel-dispatch/
   - outputs/T032/
@@ -11,7 +11,7 @@ depends_on: [T026, T027, T028, T031]
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-1
 ---
 
 ## 背景与目标
@@ -32,12 +32,12 @@ reviewer:
 **架构约束**：严守 `xtask check-deps`（不直接依赖 `opskeel-conn`，通过 `opskeel-caps` 非凭据再导出消费），0 `unsafe` / 0 `#[allow]`。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] `DbSession`/`PtySession`/`TunnelSession` 主体隔离测试覆盖全部非 `Human` 主体硬拒绝；PTY 预发/生产准入、录像故障冻结终止、只追加 `session_started`/`session_closed` 与终端截屏脱敏审计测试全通过
-- [ ] SQL 事务会话 `SAVEPOINT` 预览与关闭自动回滚、端口转发仅绑 `127.0.0.1` 与确定性清理测试通过
-- [ ] 既有契约 §17 全 12 条验收用例及新增 Redis/SSH/SFTP/写库回滚草稿端到端集成测试全绿
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T032/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] `DbSession`/`PtySession`/`TunnelSession` 主体隔离测试覆盖全部非 `Human` 主体硬拒绝；PTY 预发/生产准入、录像故障冻结终止、只追加 `session_started`/`session_closed` 与终端截屏脱敏审计测试全通过
+- [x] SQL 事务会话 `SAVEPOINT` 预览与关闭自动回滚、端口转发仅绑 `127.0.0.1` 与确定性清理测试通过
+- [x] 既有契约 §17 全 12 条验收用例及新增 Redis/SSH/SFTP/写库回滚草稿端到端集成测试全绿
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T032/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
@@ -47,3 +47,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-1（首轮退回 #103 → 复审通过 #107）｜首轮拦截 `StreamSession` MCP 授权 TOCTOU 与运行中撤销缺失、多行/跨轮询 PEM 私钥正文泄露、`DbSession::query` 只读边界与裸 TCL 遗漏 3 项阻塞安全问题；Author 于 `91c7102175d4a9454607ffb044bfad68af2c6934` 全部修复并补齐 3 组端到端回归测试。复审独立核验 `write_scope`、0 新增第三方依赖、0 `unsafe`/0 `#[allow]`、跨平台条件编译与全仓 `--locked` 门禁（445 passed / 0 failed / 3 ignored，`check-deps` 15 成员全绿），已合入 `main` 并完成 DoD 收口。

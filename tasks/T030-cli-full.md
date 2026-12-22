@@ -2,7 +2,7 @@
 id: T030
 title: "opskeel-cli 命令行入口完整实现（db/redis/ssh/sftp/audit 及 --json）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - cli/
   - outputs/T030/
@@ -11,7 +11,7 @@ depends_on: []
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-2
 ---
 
 ## 背景与目标
@@ -38,7 +38,7 @@ reviewer:
 - [x] 完整子命令树 `clap` 校验通过，所有命令固定以 `Principal::Cli { tty }` 经 `Dispatcher` 执行（无论 tty 与否均按自动主体判定）
 - [x] 端到端集成测试覆盖本地 SQLite 生产标记沙箱：`db list`/`schema`/`query` 只读脱敏限行、生产写拒执行退出码 3 且写审计、`--json` 输出与 `audit verify` 通过
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T030/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

@@ -5,6 +5,9 @@ owner:
 status: todo
 write_scope:
   - crates/opskeel-mcp/
+  - crates/opskeel-dispatch/src/dispatcher.rs
+  - crates/opskeel-dispatch/tests/mvp_sessions_e2e.rs
+  - cli/tests/cli_e2e.rs
   - outputs/T033/
 workspace: agent/<agent>/T033
 depends_on: [T032]
@@ -24,6 +27,7 @@ reviewer:
    - `sftp.write`、`ssh.exec`、`redis.command`、`db.edit_rows`、`db.import` 等非只读能力默认隐藏，仅按单连接显式 `grant` 可见，未授权强调用经 `Dispatcher` 拒审并落审计；
    - `meta.audit_search`、`session.*`、`ssh.tunnel_*` 及任何 PTY/隧道操作永久禁止暴露且强调用硬拒并审计；
 3. 补齐基于本机嵌入式 SSH/SFTP 与本地 SQLite 沙箱的双工 JSON-RPC 2.0 端到端协议测试，覆盖多领域只读工具、显式单连接写授权（含撤权即刻失效）、未授权写与隐藏会话能力拦截。
+4. **全仓默认能力集切换为 `MvpFull`**：将 `crates/opskeel-dispatch/src/dispatcher.rs` 中 `CapabilityBundle` 的 `#[default]` 由 `AlphaReadOnly` 正式切换为 `MvpFull`（使 GUI / Agent / MCP / CLI 四入口开箱默认装配全部 15 项 MVP 能力 + `meta.audit_search`），并同步更新 `cli/tests/cli_e2e.rs` 中原 Wave A 占位断言为真实已注册 MVP 能力端到端校验。
 
 **架构约束**：严守 `xtask check-deps`（`opskeel-mcp` 只依赖 `opskeel-core` 与 `opskeel-dispatch`），不新增外部依赖。
 

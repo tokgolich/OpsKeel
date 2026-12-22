@@ -2,7 +2,7 @@
 id: T027
 title: "opskeel-audit 会话生命周期只追加迁移、缺口检测与 asciicast 录像器"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-audit/migrations/20261222000001_session_recordings.sql
   - crates/opskeel-audit/src/session.rs
@@ -15,7 +15,7 @@ depends_on: []
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-1
 ---
 
 ## 背景与目标
@@ -40,7 +40,7 @@ reviewer:
 - [x] 新迁移幂等且 `UPDATE`/`DELETE` 触发器生效，未改动已有 `20261212000001_audit_events.sql`
 - [x] 集成测试覆盖 `session_started`/`session_closed` 只追加配对、缺少 `session_closed` 标缺口、篡改录像检出哈希不符、跨分块滑动窗口脱敏、Unix `0o600` 权限与写入故障冻结
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T027/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

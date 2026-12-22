@@ -2,7 +2,7 @@
 id: T031
 title: "opskeel-caps 完整开源能力集（写库与回滚SQL/导入导出/Redis/SSH/SFTP）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-caps/
   - outputs/T031/
@@ -38,12 +38,12 @@ reviewer: reviewer-2
 4. 更新便捷注册辅助（`mvp_capabilities(...)`）及向 `opskeel-dispatch` 再导出必要的非凭据连接管理类型，补齐本地 SQLite + 嵌入式 `127.0.0.1` SSH/SFTP 测试服务器 + Redis 桩/解码全量集成测试。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 全部 15+ 项 MVP 能力（`db.list_connections`/`schema`/`explain`/`query`/`edit_rows`/`export`/`import`、`redis.scan`/`get`/`command`、`ssh.exec`/`tail_log`、`sftp.list`/`read`/`write`）均带合法 `JsonSchema`、风险评估与预览测试
-- [ ] 覆盖回滚 SQL 草稿生成与并发值校验条件、多表/无主键明确标注不可自动生成、非生产 DML 事务试跑零副作用、`KEYS *` 改写提示与 `sftp.write` 统一 diff 预览
-- [ ] 严格遵守 `xtask check-deps`（`opskeel-caps` 仅依赖 `opskeel-core` 与 `opskeel-conn`）
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T031/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 全部 15+ 项 MVP 能力（`db.list_connections`/`schema`/`explain`/`query`/`edit_rows`/`export`/`import`、`redis.scan`/`get`/`command`、`ssh.exec`/`tail_log`、`sftp.list`/`read`/`write`）均带合法 `JsonSchema`、风险评估与预览测试
+- [x] 覆盖回滚 SQL 草稿生成与并发值校验条件、多表/无主键明确标注不可自动生成、非生产 DML 事务试跑零副作用、`KEYS *` 改写提示与 `sftp.write` 统一 diff 预览
+- [x] 严格遵守 `xtask check-deps`（`opskeel-caps` 仅依赖 `opskeel-core` 与 `opskeel-conn`）
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T031/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

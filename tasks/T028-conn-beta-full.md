@@ -2,7 +2,7 @@
 id: T028
 title: "opskeel-conn 连接层全量补齐（DB写与事务会话/Redis/SSH跳板MFA/SFTP/PTY/端口转发）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-conn/
   - outputs/T028/
@@ -11,7 +11,7 @@ depends_on: []
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-1
 ---
 
 ## 背景与目标
@@ -53,7 +53,7 @@ reviewer:
 - [x] Redis 连接层、`decode_value`（JSON/Gzip/Base64）与错误零凭据泄露单测通过（另附 `127.0.0.1` 沙箱集成测试）
 - [x] 本机 `127.0.0.1` 嵌入式 `russh` 服务器端到端实测通过：`known_hosts` 拒绝未知/篡改密钥、`ssh_exec`、PTY 交互、SFTP 列表/读写、本地端口转发仅绑 `127.0.0.1` 与断线确定性清理
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T028/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

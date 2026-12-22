@@ -2,7 +2,7 @@
 id: T029
 title: "opskeel-agent 内置 Agent 运行时（BYOK/本地模型/多步工具循环/安全上限）"
 owner: antigravity
-status: review
+status: done
 write_scope:
   - crates/opskeel-agent/
   - outputs/T029/
@@ -11,7 +11,7 @@ depends_on: []
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-2
 ---
 
 ## 背景与目标
@@ -43,7 +43,7 @@ reviewer:
 - [x] 契约 §13 四项运行上限（30 步、同工具连错 3 次、总时长、token 预算）与人工一键停止均有确定性测试验证
 - [x] 端到端集成测试验证所有工具调用固定为 `Principal::BuiltinAgent` 经 `Dispatcher` 走策略/脱敏/审计，且 API Key 绝不泄露到错误/Debug/审计日志
 - [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T029/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。

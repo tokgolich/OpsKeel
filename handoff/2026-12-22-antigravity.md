@@ -1,0 +1,16 @@
+# 2026-12-22 交接日志（antigravity）
+
+> 本文件遵循只追加原则，记录 2026-12-22 `v0.1-beta` 与 `v0.1.x` 完整开源版连续推进、独立复审加固及合并发布进展。
+
+## 1. Wave A～C 全部 7 项（T026～T032）审查通过并合入本地 main
+- **T026**（`opskeel-vault` 5 类老工具非敏感导入器，reviewer-1 首轮拦截 4 项凭据泄露/切片缺陷并复审通过）：覆盖 Navicat `.ncx`、DBeaver `data-sources.json`、Xshell `.xsh`、SecureCRT `.ini`、Termius JSON，零凭据落盘元数据、强制 `Principal::Human` 标注非 `Unknown` 环境。
+- **T027**（`opskeel-audit` 只追加会话迁移、缺口检测与 `asciicast` v2 录像器，reviewer-1 复审通过）：新增 `20261222000001_session_recordings.sql`（未修改历史迁移）、`SessionAuditStore`、默认禁录 stdin / `0600` 权限 / 跨分块滑窗脱敏 / 写入故障硬冻结的 `AsciicastRecorder`。
+- **T028**（`opskeel-conn` 三大连接与传输通道全量补齐，reviewer-1 首轮拦截 3 项阻塞问题并复审通过）：补齐 DB 写与独占事务会话 `DbSessionHandle`（`SAVEPOINT`、关闭/Drop 销毁物理连接）、Redis (`redis 1.8.5` + JSON/Gzip/Base64 解码 + 慢查/大 Key)、SSH (`russh 0.66.2` `ring` 后端无 `cmake` 依赖 + `russh-sftp 4.0.0`、单遍限额 `known_hosts` 含 HMAC-SHA1 与 `@revoked` 优先、跳板/MFA/DB-over-SSH/PTY/SFTP/仅绑 `127.0.0.1` 隧道与断线自动回收)。
+- **T029**（`opskeel-agent` 内置 Agent 运行时，reviewer-2 首轮拦截 3 项安全缺陷并复审通过）：OpenAI 兼容 / Anthropic / Ollama 三协议适配器（禁用 3xx 重定向防泄露 Key、8 MiB 流式响应上限）、契约 §13 四项硬上限与人工接管、零付费外部调用（14 项 `127.0.0.1` Mock HTTP E2E）。
+- **T030**（`opskeel-cli` 完整 CLI 入口，reviewer-2 首轮拦截 3 项边界缺陷并复审通过）：6 域 19 子命令、`--json`、0/2/3/4 退出码、`IsTerminal` 一律自动主体、fail-closed `policy.toml` 与单句柄限长读入。
+- **T031**（`opskeel-caps` 全量 15 项 MVP 能力，reviewer-2 首轮拦截 7 项安全/回滚缺陷并复审通过）：DB 7 项（含受控写库、非生产事务试跑、并发值校验回滚 SQL 草稿、导入导出递归脱敏）、Redis 3 项（含 `KEYS *` 改写受限 `SCAN`）、SSH/SFTP 5 项（含 POSIX 命令分组、`workdir` 风险抬升、`path_risk.rs` 对齐与统一 Diff 预览），全量再导出非凭据句柄类型。
+- **T032**（`opskeel-dispatch` 双通道受控会话枢纽，reviewer-1 首轮拦截 3 项流式撤销/跨行 PEM 脱敏/`DbSession::query` 只读边界缺陷并复审通过）：落地 `DbSession`/`PtySession`/`TunnelSession`/`StreamSession` 全部 ADR-002 红线、`MvpFull` 15 项能力 + 三域风险适配器、老工具导入与审计锚点/缺口门面；全仓 `--locked` 测试 445 passed / 0 failed、`xtask check-deps` 15 成员全绿。
+
+## 2. 下一阶段（Wave D → Wave E）
+- 已将 `T033` 写入范围扩展为含 `crates/opskeel-dispatch/src/dispatcher.rs`（将 `CapabilityBundle::default()` 正式切换为 `MvpFull`）与 `cli/tests/cli_e2e.rs`（升级真实 MVP 能力 CLI 校验），避免跨卡范围重叠；
+- 依次推进 `T033`（MCP 全量适配）→ `T034`（桌面端 9 入口完整联调）→ `T035`（开源合规扫查、推送 `origin/main` 验收 GitHub Actions 四平台打包全绿后更新根目录 `README.md`）。
