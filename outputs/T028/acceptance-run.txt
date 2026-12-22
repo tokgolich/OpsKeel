@@ -1,0 +1,65 @@
+# T028 验收实跑记录（opskeel-conn 连接层全量补齐）
+
+- 日期：2026-12-22
+- 分支：`agent/antigravity/T028`
+- 工具链：`rustc 1.100.1 (20ddd0171 2026-11-25)` / `cargo 1.100.1 (3acc79c0c 2026-11-05)`
+- 环境：macOS 本地隔离 worktree（仅连接本地临时 SQLite 文件与本机 `127.0.0.1` 临时端口，零外部/生产环境访问）
+
+## 1. 架构与红线核验
+
+- 内部依赖：`opskeel-core`、`opskeel-vault`（经 `xtask check-deps` 验证 15 个 workspace 成员全部符合契约依赖方向）；
+- 第三方依赖：严格限定在已批准范围 `redis = "1.8.5"`（精简特性 `tokio-comp`）、`russh = "0.66.2"`（`default-features = false` + `ring` 纯 Rust 密码套件，零 `aws-lc-sys`/`cmake` 依赖，兼容 macOS / Linux / Windows 三端）、`russh-sftp = "4.0.0"`，以及复用 `Cargo.lock` 既有 `flate2`、`base64`；
+- 代码红线扫描：`crates/opskeel-conn/src/` 与 `crates/opskeel-conn/tests/` 合计 **0 `unsafe`**、**0 `#[allow]`**；
+- 类型擦除：通过 `vault_bridge::VaultBridge` 对 `Vault<S>` 做类型擦除，`DbConnectionManager`、`RedisConnectionManager`、`SshConnectionManager` 均不向 `opskeel-caps` 暴露 `Vault<S>` 泛型或明文凭据；
+- 既有只读回归：原 `DbConnectionManager` 公开只读 API 与 29 项既有基线测试 100% 零回归。
+
+## 2. 验收命令实跑结果
+
+### (1) 代码格式检查
+```bash
+cargo fmt --all --check
+```
+- 结果：exit 0（通过）
+
+### (2) 全工作区 Clippy 静态检查
+```bash
+cargo clippy --workspace --all-targets -- -D warnings
+```
+- 结果：exit 0（0 告警，通过）
+
+### (3) 全工作区单元/集成/文档测试
+```bash
+cargo test --workspace
+```
+- 结果：exit 0（全仓 46 个测试套件，共 **326 passed / 0 failed / 3 ignored**）
+- 其中 `opskeel-conn` 详情（**56 passed / 0 failed / 3 ignored**）：
+  - `src/lib.rs` 单元测试：30 passed / 0 failed / 0 ignored
+    - 覆盖 `sanitize_message`（含无 `secrets` 时含 `@/?#&` 复杂密码 DSN 脱敏与多字节 UTF-8 引号转义）、`db_write::synthesize_dml_sample_select`（含中文表名/注释零切片 panic）、`preview` 拒 `Prod`/`Unknown` 与非 DML、`db_session` SAVEPOINT 注入拦阻、`redis::decode_value`（JSON/Gzip/Base64/嵌套/Gzip 炸弹上限）、`ssh::known_hosts`（Unknown / Trusted / Changed / `@revoked` 最高优先级 + 16 MiB 文件上限）、`ssh::auth::parse_proxy_jump_specs`、`ssh::exec::build_tail_log_command`（POSIX 单引号防注入）、`ssh::tunnel::resolve_tunnel_bind_addr`（默认强制 `127.0.0.1`、拒 `0.0.0.0`/`::`/非环回）与全管理器 `Send + Sync` 校验。
+  - `tests/sqlite_e2e.rs`：7 passed / 0 failed（既有只读 E2E 零回归）
+  - `tests/secret_leak.rs`：4 passed / 0 failed（既有 DB 凭据零泄露零回归）
+  - `tests/sandbox_mysql_pg.rs`：0 passed / 0 failed / 2 ignored（需本地 MySQL/PG Docker 容器）
+  - `tests/db_write_session_e2e.rs`：4 passed / 0 failed
+    - `execute_write` 可写池执行与只读池严格隔离；
+    - `preview_dml_in_tx` 零副作用与拒 `Prod`/`Unknown`；
+    - `DbSessionHandle` 独占连接手动事务、`SAVEPOINT`/`ROLLBACK TO SAVEPOINT`、已开事务内 `preview_dml` 仅用 SAVEPOINT、Drop 自动回滚未提交事务、`cancel`、只读会话拒写；
+    - `snapshot_rows_by_pk`（单主键/复合主键/拒无主键表）与 `export_query_stream`（分批/上限截断/提前 Drop）。
+  - `tests/redis_unit_and_sandbox.rs`：3 passed / 0 failed / 1 ignored（`sandbox_local_redis_e2e` 需本地 `127.0.0.1` Redis 容器）
+    - `decode_value` 全矩阵（JSON 美化 / Gzip / Base64 / 嵌套组合 / 4 MiB Gzip 炸弹拦截 / 二进制回退）；
+    - 本机 `127.0.0.1` 恶意回显密码 RESP 服务端认证失败与命令失败均零凭据泄露；
+    - 本机 `127.0.0.1` 嵌入式 RESP 服务端端到端实测 `redis_scan`、`redis_get`（string/hash/list/set/zset/stream + Gzip+JSON 解码）、`redis_command`、`redis_diagnostics`（SLOWLOG + 有界 SCAN 大 Key）。
+  - `tests/ssh_e2e.rs`：8 passed / 0 failed
+    - 基于本机 `127.0.0.1:0` 真实嵌入式 `russh::server` + `russh_sftp::server`（运行时种子生成密钥，仓库零私钥字面量）：
+    - `known_hosts` 拒绝未知与篡改密钥并返回算法与 SHA-256 指纹、人工信任后放行；
+    - 密码认证、运行时加密 Ed25519 私钥文件（Vault `SshPassphrase`）与 `publickey + keyboard-interactive` MFA 双因素（`partial_success`）及错密码/错口令/错 OTP 零凭据泄露；
+    - 多级 `ProxyJump`（跳板机 → 目标机）且每一跳独立强制 `known_hosts` 校验；
+    - `ssh_exec`（stdout/stderr/退出码/字节截断）与 `ssh_tail_log`（尾部 N 行、`grep -F` 匹配与空匹配、缺文件报错）；
+    - `PtyChannel`（`open_pty` 尺寸与 TERM 协商、双向 I/O、`resize` 服务端校验、`close` 确定性清理与关闭后拒写）；
+    - SFTP（`sftp_list` 排序与 `FileKind`/`into_file_entry`、`sftp_write` + `sftp_read` 往返、`sftp_read` 有界截断）；
+    - `TunnelHandle` 与 `DbTunnelHandle`（默认仅绑 `127.0.0.1`、拒绝 `0.0.0.0`、经隧道实测 TCP 双向转发、`stop()` 与 `Drop` 后立即重绑同一端口验证确定性回收）。
+
+### (4) 工作区依赖方向检查
+```bash
+cargo run -p xtask -- check-deps
+```
+- 结果：exit 0
+- 输出：`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`

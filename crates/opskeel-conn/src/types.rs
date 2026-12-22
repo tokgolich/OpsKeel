@@ -3,7 +3,7 @@
 use std::fmt;
 use std::time::Duration;
 
-use opskeel_core::{OutputBody, Value};
+use opskeel_core::{OutputBody, Preview, PreviewDetail, Value};
 use opskeel_vault::ConnectionKind;
 use serde::{Deserialize, Serialize};
 
@@ -263,4 +263,232 @@ pub struct IndexSchema {
     pub unique: bool,
     /// 是否为主键索引。
     pub is_primary: bool,
+}
+
+/// 事务试跑 DML 预览的硬超时上限（5 秒，依据 ADR-001 §2.3）。
+pub const MAX_PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// DML 事务试跑预览的默认抽样行数上限。
+pub const DEFAULT_PREVIEW_SAMPLE_LIMIT: usize = 20;
+
+/// DML 事务试跑预览的抽样行数硬上限。
+pub const HARD_MAX_PREVIEW_SAMPLE_LIMIT: usize = 100;
+
+/// 单表主键行快照读取默认行数上限（供上层生成回滚 SQL 草稿）。
+pub const DEFAULT_PK_SNAPSHOT_MAX_ROWS: usize = 200;
+
+/// 单表主键行快照读取硬行数上限。
+pub const HARD_MAX_PK_SNAPSHOT_ROWS: usize = 1_000;
+
+/// 流式分批导出默认单批行数。
+pub const DEFAULT_EXPORT_BATCH_SIZE: usize = 500;
+
+/// 流式分批导出单批行数硬上限。
+pub const HARD_MAX_EXPORT_BATCH_SIZE: usize = 5_000;
+
+/// 流式分批导出默认总行数硬上限。
+pub const DEFAULT_EXPORT_MAX_ROWS: usize = 100_000;
+
+/// 数据库/Redis 连接目标端点覆写（专用于 DB-over-SSH / Redis-over-SSH 本地环回转发隧道）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbEndpointOverride {
+    /// 覆写后的连接主机（通常为 `"127.0.0.1"`）。
+    pub host: String,
+    /// 覆写后的连接端口（本地隧道监听端口）。
+    pub port: u16,
+}
+
+impl DbEndpointOverride {
+    /// 构造指向本机 `127.0.0.1:<port>` 转发隧道的端点覆写。
+    pub fn loopback(port: u16) -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port,
+        }
+    }
+}
+
+/// 受控数据库写执行结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WriteResult {
+    /// 目标数据库引擎。
+    pub engine: DbEngine,
+    /// 受影响行数。
+    pub rows_affected: u64,
+    /// 端到端执行耗时（毫秒）。
+    pub duration_ms: u64,
+}
+
+/// 非生产 DML 事务试跑抽样预览请求（ADR-001 §2.3、ADR-002 §2.1）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DmlPreviewRequest {
+    /// 待试跑的单条 DML SQL（仅允许 `INSERT` / `UPDATE` / `DELETE` / `REPLACE` / `MERGE`）。
+    pub sql: String,
+    /// 可选的前后差异抽样 `SELECT` 语句；未提供时对单表 `UPDATE` / `DELETE` 自动构造有界抽样查询。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_select_sql: Option<String>,
+    /// 抽样行数上限（默认 20，硬上限 100）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_limit: Option<usize>,
+    /// 试跑超时（默认 5 秒，强制不超过 5 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+}
+
+impl DmlPreviewRequest {
+    /// 以默认抽样上限与 5 秒超时构造预览请求。
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            sample_select_sql: None,
+            sample_limit: None,
+            timeout: None,
+        }
+    }
+}
+
+/// 非生产 DML 事务试跑抽样预览结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DmlPreviewResult {
+    /// 目标数据库引擎。
+    pub engine: DbEngine,
+    /// 试跑得到的受影响行数。
+    pub rows_affected: u64,
+    /// 抽样列元数据。
+    pub columns: Vec<QueryColumn>,
+    /// 修改前抽样行。
+    pub before: Vec<Vec<Value>>,
+    /// 修改后抽样行。
+    pub after: Vec<Vec<Value>>,
+    /// 抽样是否因 `sample_limit` 截断。
+    pub sample_truncated: bool,
+    /// 是否已确认回滚（始终为 `true`；回滚失败时会直接报错并销毁连接）。
+    pub rolled_back: bool,
+    /// 是否通过已开事务内的 `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` 完成（绝不整事务回滚）。
+    pub used_savepoint: bool,
+    /// 执行耗时（毫秒）。
+    pub duration_ms: u64,
+}
+
+impl DmlPreviewResult {
+    /// 转换为 `opskeel-core` 审批预览对象 [`Preview`]（[`PreviewDetail::RowSample`]）。
+    pub fn into_preview(self) -> Preview {
+        let mode_note = if self.used_savepoint {
+            "（事务会话内 SAVEPOINT 试跑并已回滚至保存点）"
+        } else {
+            "（独立事务内试跑并已强制回滚）"
+        };
+        Preview {
+            summary: format!("预计影响 {} 行{mode_note}", self.rows_affected),
+            affected: Some(self.rows_affected),
+            detail: PreviewDetail::RowSample {
+                columns: self.columns.into_iter().map(|c| c.name).collect(),
+                before: self.before,
+                after: self.after,
+            },
+        }
+    }
+}
+
+/// 有状态 SQL 会话（`DbSessionHandle`）打开模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DbSessionMode {
+    /// 只读会话（使用只读连接池，禁止写操作）。
+    ReadOnly,
+    /// 受控读写会话（仅限经上层策略放行后由人工打开）。
+    ReadWrite,
+}
+
+/// 单表主键有界行快照读取请求（供上层生成带并发值校验的回滚 SQL 草稿，ADR-001 §2.3）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PkSnapshotRequest {
+    /// 可选库/Schema 名（SQLite 默认 `main`，MySQL/PG 默认当前库/Schema）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// 目标单表名称。
+    pub table: String,
+    /// 主键列名（支持单列或复合主键；须与表实际主键一致，无主键表一律拒绝）。
+    pub primary_key_columns: Vec<String>,
+    /// 待快照的主键值元组列表（每项长度须与 `primary_key_columns` 一致）。
+    pub key_values: Vec<Vec<Value>>,
+    /// 可选限定返回列；为空则读取表全部列。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub columns: Option<Vec<String>>,
+    /// 最大允许快照行数（默认 200，硬上限 1000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    /// 查询超时（默认 5 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+}
+
+/// 单表主键有界行快照结果。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PkRowSnapshot {
+    /// 目标数据库引擎。
+    pub engine: DbEngine,
+    /// 实际解析的库/Schema 名。
+    pub schema: String,
+    /// 目标表名。
+    pub table: String,
+    /// 已校验的主键列名列表。
+    pub primary_key_columns: Vec<String>,
+    /// 返回的列元数据。
+    pub columns: Vec<QueryColumn>,
+    /// 命中的行旧值快照。
+    pub rows: Vec<Vec<Value>>,
+    /// 请求的主键元组数量。
+    pub requested_keys: usize,
+    /// 实际命中的行数。
+    pub matched_rows: usize,
+    /// 执行耗时（毫秒）。
+    pub duration_ms: u64,
+}
+
+/// 数据库只读流式分批导出请求（供上层 `db.export` 消费与逐批脱敏）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DbExportRequest {
+    /// 只读单条查询 SQL。
+    pub sql: String,
+    /// 每批行数（默认 500，硬上限 5000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<usize>,
+    /// 总导出行数上限（默认 100_000）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rows: Option<usize>,
+    /// 整次导出超时（默认 60 秒）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout: Option<Duration>,
+}
+
+impl DbExportRequest {
+    /// 以默认批次与行数上限构造只读流式导出请求。
+    pub fn new(sql: impl Into<String>) -> Self {
+        Self {
+            sql: sql.into(),
+            batch_size: None,
+            max_rows: None,
+            timeout: None,
+        }
+    }
+}
+
+/// 流式分批导出产生的单个数据批次。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DbExportBatch {
+    /// 数据库引擎。
+    pub engine: DbEngine,
+    /// 从 0 递增的批次序号。
+    pub batch_index: usize,
+    /// 列元数据。
+    pub columns: Vec<QueryColumn>,
+    /// 本批次行数据。
+    pub rows: Vec<Vec<Value>>,
+    /// 截至本批次累计导出的总行数。
+    pub total_rows_so_far: usize,
+    /// 是否为最后一个批次。
+    pub is_final: bool,
+    /// 是否因命中 `max_rows` 截断上限而提前终止。
+    pub truncated: bool,
 }
