@@ -233,6 +233,8 @@ function DatabasePaneView({
 
   // SQL 受控事务会话状态
   const [dbSession, setDbSession] = useState<DbSessionInfo | null>(null);
+  const dbSessionRef = useRef<DbSessionInfo | null>(null);
+  dbSessionRef.current = dbSession;
   const [sessionBusy, setSessionBusy] = useState(false);
   const [sessionBanner, setSessionBanner] = useState<string | null>(null);
   const [dmlPreview, setDmlPreview] =
@@ -329,7 +331,7 @@ function DatabasePaneView({
     [isDesktop, onTrackRequestStart, onTrackRequestEnd, onAuditBlocked],
   );
 
-  // 标签目标连接或 revision 变更时，自动清空旧面板数据并重载 schema（杜绝跨连接串数据）
+  // 标签目标连接或 revision 变更时，自动关闭旧 DbSession、清空旧面板数据并重载 schema（杜绝跨连接串数据与孤儿事务）
   const lastLoadedKeyRef = useRef<string>("");
   useEffect(() => {
     const key = `${tab.connectionId ?? "none"}#${tab.revision}`;
@@ -337,6 +339,14 @@ function DatabasePaneView({
       return;
     }
     lastLoadedKeyRef.current = key;
+    if (
+      dbSessionRef.current &&
+      dbSessionRef.current.session_id !== tab.dbSessionId
+    ) {
+      const oldSid = dbSessionRef.current.session_id;
+      dbSessionRef.current = null;
+      void desktopClient.closeDbSession(oldSid).then(() => onRefreshWorkload());
+    }
     revisionGuardRef.current.switchTarget(tab.connectionId);
     setQueryState(IDLE_QUERY);
     setExplainState(IDLE_EXPLAIN);
@@ -355,7 +365,15 @@ function DatabasePaneView({
     } else {
       setSchemaResource({ status: "idle" });
     }
-  }, [tab.connectionId, tab.revision, isDesktop, selectedConnection, loadSchema]);
+  }, [
+    tab.connectionId,
+    tab.revision,
+    tab.dbSessionId,
+    isDesktop,
+    selectedConnection,
+    loadSchema,
+    onRefreshWorkload,
+  ]);
 
   const flattenedTables = useMemo(() => {
     if (schemaResource.status !== "ready") {

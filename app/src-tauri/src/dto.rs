@@ -997,6 +997,37 @@ pub struct CaptureTerminalForAiInput {
     pub raw_snippet: String,
 }
 
+/// 通用文本摘录强脱敏并写主审计入参（服务日志 / 非活跃 PTY 缓冲送 AI 专用，严禁前端直传未脱敏原文）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SanitizeExcerptForAiInput {
+    /// 可选关联的目标连接 UUID（用于审计环境标注与连接级脱敏上下文）。
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    /// 来源类别（如 `service_log` / `terminal_buffer`）。
+    pub source_kind: String,
+    /// 原始文本片段（仅在 Rust 后端经 `opskeel-redact` 强脱敏裁剪，明文绝不写入审计或回传模型）。
+    pub raw_excerpt: String,
+}
+
+/// 强脱敏且已写入主审计的 AI 上下文摘录返回体。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SanitizedExcerptForAiDto {
+    /// 经 `opskeel-redact` 脱敏与行数/字节上限裁剪后的安全文本。
+    pub redacted_text: String,
+    /// 是否触发了行数或字节截断。
+    pub truncated: bool,
+    /// 截断明细（若有）。
+    pub truncation_summary: Option<TruncationSummary>,
+    /// 脱敏命中统计。
+    pub redaction_stats: RedactionStats,
+    /// 对应的主审计链序号（先审计后返回）。
+    pub audit_seq: i64,
+    /// 本次审计调用编号。
+    pub invocation_id: String,
+}
+
 /// PTY 实时推送事件载荷（经 Tauri Event `opskeel://pty-event` 下发）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

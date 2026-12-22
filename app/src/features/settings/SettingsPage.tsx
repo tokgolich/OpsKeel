@@ -722,7 +722,7 @@ export function SettingsPage({
                         无 LIMIT 的只读查询将由后端自动施加上限。
                       </small>
                     </div>
-                    <span className="ok-tag ok-tag--muted">待 db.query 接入</span>
+                    <span className="ok-tag ok-tag--green">已生效 · 后端自动限行</span>
                   </div>
                   <div className="ok-setrow">
                     <div>
@@ -743,10 +743,10 @@ export function SettingsPage({
                     <div>
                       <strong>多行粘贴确认与录像审计</strong>
                       <small className="ok-muted">
-                        交互终端准入与粘贴预览规则遵循 ADR-002，待会话契约接入后启用。
+                        交互终端准入确认、无换行草稿粘贴与 asciicast v2 录像审计（遵循 ADR-002）已全面启用。
                       </small>
                     </div>
-                    <span className="ok-tag ok-tag--muted">待终端会话接入</span>
+                    <span className="ok-tag ok-tag--green">已生效 · ADR-002</span>
                   </div>
                 </div>
               </section>
@@ -771,9 +771,9 @@ export function SettingsPage({
                     ["切换浅色 / 深色主题", `${mod} ${shift}L`, "已生效"],
                     ["逐层关闭浮层 / 收起 AI 侧栏", "Esc", "已生效"],
                     [
-                      "执行 SQL 查询（须编辑区聚焦且接入查询服务）",
+                      "执行 SQL 查询（须 SQL 编辑区聚焦且已选连接）",
                       `${mod} Enter`,
-                      "待接入查询服务",
+                      "已生效",
                     ],
                   ] as const
                 ).map(([label, keys, stateLabel]) => (

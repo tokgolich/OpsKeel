@@ -7,11 +7,12 @@ import {
   type StreamSessionInfo,
 } from "../../bridge";
 import { Icon } from "../../shell";
+import { consumeSequencedEvents, type SequencedEvent } from "./asciicast";
 
 export interface ServiceLogsPanelProps {
   runtime: RuntimeKind;
   connection: ConnectionDetail | null;
-  streamEvents: StreamEventPayload[];
+  streamEvents: SequencedEvent<StreamEventPayload>[];
   onRefreshWorkload: () => void;
   onJumpToAudit: (invocationId: string) => void;
   onSendLogsToAi: (excerpt: string) => void;
@@ -38,27 +39,65 @@ export function ServiceLogsPanel({
   const [lines, setLines] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [sendAiBusy, setSendAiBusy] = useState(false);
+  const [sendAiFeedback, setSendAiFeedback] = useState<string | null>(null);
   const [lastInvocationId, setLastInvocationId] = useState<string | null>(null);
   const [activeStream, setActiveStream] = useState<StreamSessionInfo | null>(
     null,
   );
-  const processedCountRef = useRef(0);
+  const activeStreamRef = useRef<StreamSessionInfo | null>(null);
+  activeStreamRef.current = activeStream;
+  const lastSeqRef = useRef(0);
+  const streamEventsRef = useRef(streamEvents);
+  streamEventsRef.current = streamEvents;
+  const lastConnRef = useRef<string | null>(connection?.ref ?? null);
 
   const isDesktop = runtime === "desktop";
 
-  // 消费来自后端的实时 StreamSession 推送行
+  // 切换主机或卸载面板时自动关闭实时日志流，防止残留 StreamSession 阻塞更新重启
+  useEffect(() => {
+    const currentRef = connection?.ref ?? null;
+    if (lastConnRef.current !== currentRef) {
+      lastConnRef.current = currentRef;
+      if (activeStreamRef.current) {
+        const sid = activeStreamRef.current.session_id;
+        activeStreamRef.current = null;
+        setActiveStream(null);
+        void desktopClient.closeStreamSession(sid).then(() => onRefreshWorkload());
+      }
+      setLines([]);
+      setError(null);
+      setSendAiFeedback(null);
+    }
+  }, [connection?.ref, onRefreshWorkload]);
+
+  useEffect(() => {
+    return () => {
+      if (activeStreamRef.current) {
+        const sid = activeStreamRef.current.session_id;
+        activeStreamRef.current = null;
+        void desktopClient.closeStreamSession(sid).then(() => onRefreshWorkload());
+      }
+    };
+  }, [onRefreshWorkload]);
+
+  // 基于严格单调全局序号消费来自后端的实时 StreamSession 推送行（滑动窗口裁剪后永不卡死）
   useEffect(() => {
     if (!activeStream) {
       return;
     }
-    const relevant = streamEvents.filter(
+    const { fresh, nextSeq } = consumeSequencedEvents(
+      streamEvents,
+      lastSeqRef.current,
       (ev) => ev.sessionId === activeStream.session_id,
     );
-    if (relevant.length <= processedCountRef.current) {
+    if (nextSeq === lastSeqRef.current) {
       return;
     }
-    const fresh = relevant.slice(processedCountRef.current);
-    processedCountRef.current = relevant.length;
+    lastSeqRef.current = nextSeq;
+    if (fresh.length === 0) {
+      return;
+    }
 
     const appended: string[] = [];
     let closed = false;
@@ -78,6 +117,7 @@ export function ServiceLogsPanel({
       setLines((prev) => [...prev, ...appended].slice(-3000));
     }
     if (closed) {
+      activeStreamRef.current = null;
       setActiveStream(null);
       onRefreshWorkload();
     }
@@ -116,6 +156,9 @@ export function ServiceLogsPanel({
       return;
     }
     setError(null);
+    const currentEvents = streamEventsRef.current;
+    const baselineSeq =
+      currentEvents.length > 0 ? currentEvents[currentEvents.length - 1].seq : 0;
     const res = await desktopClient.openStreamSession({
       connectionId: connection.ref,
       path: logPath.trim(),
@@ -127,7 +170,8 @@ export function ServiceLogsPanel({
       setError(res.unavailable ? res.reason : res.error.message);
       return;
     }
-    processedCountRef.current = 0;
+    lastSeqRef.current = baselineSeq;
+    activeStreamRef.current = res.data;
     setActiveStream(res.data);
     onRefreshWorkload();
   }
@@ -137,9 +181,39 @@ export function ServiceLogsPanel({
       return;
     }
     const sid = activeStream.session_id;
+    activeStreamRef.current = null;
     setActiveStream(null);
     await desktopClient.closeStreamSession(sid);
     onRefreshWorkload();
+  }
+
+  async function handleSendLogsToAi() {
+    if (!isDesktop || !connection || filteredLines.length === 0 || sendAiBusy) {
+      return;
+    }
+    setSendAiBusy(true);
+    setError(null);
+    setSendAiFeedback(null);
+    const rawExcerpt = filteredLines.slice(-80).join("\n");
+    const res = await desktopClient.sanitizeExcerptForAi({
+      connectionId: connection.ref,
+      sourceKind: "service_log",
+      rawExcerpt,
+    });
+    setSendAiBusy(false);
+    if (!res.ok) {
+      if (!res.unavailable && res.error.auditBlocked) onAuditBlocked?.();
+      setError(
+        `送 AI 前脱敏/审计校验未通过，已阻断发送：${
+          res.unavailable ? res.reason : res.error.message
+        }`,
+      );
+      return;
+    }
+    onSendLogsToAi(res.data.redactedText);
+    setSendAiFeedback(
+      `已强脱敏（隐藏 ${res.data.redactionStats.redacted_patterns} 处敏感片段）并写入审计 #${res.data.auditSeq}，已送入 AI 上下文。`,
+    );
   }
 
   const filteredLines = useMemo(() => {
@@ -287,16 +361,21 @@ export function ServiceLogsPanel({
           <button
             type="button"
             className="ok-btn ok-btn--secondary ok-btn--sm ok-accent-text"
-            disabled={filteredLines.length === 0}
-            onClick={() =>
-              onSendLogsToAi(filteredLines.slice(-80).join("\n"))
-            }
+            disabled={!isDesktop || filteredLines.length === 0 || sendAiBusy}
+            onClick={() => void handleSendLogsToAi()}
           >
             <Icon name="Sparkles" size={13} />
-            <span>送 AI 排查</span>
+            <span>{sendAiBusy ? "脱敏校验中…" : "脱敏送 AI 排查"}</span>
           </button>
         </div>
       </div>
+
+      {sendAiFeedback && (
+        <div className="ok-note ok-note--blue ok-m-12" role="status">
+          <Icon name="ShieldCheck" size={15} />
+          <span>{sendAiFeedback}</span>
+        </div>
+      )}
 
       {error && (
         <div className="ok-note ok-note--red ok-m-12" role="alert">

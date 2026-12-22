@@ -45,6 +45,7 @@ import type {
   ResolvedApprovalRecord,
   RiskLevel,
   RuntimeStatus,
+  SanitizedExcerptForAi,
   SaveModelProviderPayload,
   SecretKind,
   SessionAlert,
@@ -493,6 +494,11 @@ export interface DesktopClient {
     sessionId: string;
     rawSnippet: string;
   }): Promise<BridgeCallResult<TerminalCaptureForAi>>;
+  sanitizeExcerptForAi(input: {
+    connectionId?: string | null;
+    sourceKind: "service_log" | "terminal_buffer";
+    rawExcerpt: string;
+  }): Promise<BridgeCallResult<SanitizedExcerptForAi>>;
   readPtyRecording(
     sessionId: string,
   ): Promise<BridgeCallResult<PtyRecordingContent>>;
@@ -1001,6 +1007,20 @@ export function createDesktopClient(adapter: DesktopIpcAdapter): DesktopClient {
         "capture_terminal_for_ai",
         { input },
         "终端单向脱敏截屏送 AI",
+      );
+    },
+
+    sanitizeExcerptForAi(input) {
+      return call<SanitizedExcerptForAi>(
+        "sanitize_excerpt_for_ai",
+        {
+          input: {
+            connectionId: input.connectionId ?? null,
+            sourceKind: input.sourceKind,
+            rawExcerpt: input.rawExcerpt,
+          },
+        },
+        "后端强脱敏与主审计摘录服务",
       );
     },
 

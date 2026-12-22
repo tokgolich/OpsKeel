@@ -362,3 +362,45 @@ export function encodeUtf8ToBase64(text: string): string {
   }
   return btoa(binary);
 }
+
+/** 带单调递增全局序号的流式事件包装，避免滑动窗口裁剪后消费游标永久卡死。 */
+export interface SequencedEvent<T> {
+  seq: number;
+  payload: T;
+}
+
+/** 向定长滑动窗口追加带单调序号的新事件。 */
+export function appendSequencedEvent<T>(
+  list: readonly SequencedEvent<T>[],
+  seq: number,
+  payload: T,
+  maxWindowSize: number,
+): SequencedEvent<T>[] {
+  const cap = Math.max(1, maxWindowSize);
+  const next = list.length >= cap ? list.slice(list.length - cap + 1) : list.slice();
+  next.push({ seq, payload });
+  return next;
+}
+
+/** 按严格单调 `seq > lastConsumedSeq` 增量消费匹配条件的事件，绝不因滑动窗口裁剪而停更或吞掉终态事件。 */
+export function consumeSequencedEvents<T>(
+  items: readonly SequencedEvent<T>[],
+  lastConsumedSeq: number,
+  predicate: (payload: T) => boolean,
+): { fresh: T[]; nextSeq: number } {
+  const fresh: T[] = [];
+  let nextSeq = lastConsumedSeq;
+  for (let i = 0; i < items.length; i += 1) {
+    const entry = items[i];
+    if (entry.seq <= lastConsumedSeq) {
+      continue;
+    }
+    if (entry.seq > nextSeq) {
+      nextSeq = entry.seq;
+    }
+    if (predicate(entry.payload)) {
+      fresh.push(entry.payload);
+    }
+  }
+  return { fresh, nextSeq };
+}

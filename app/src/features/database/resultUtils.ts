@@ -117,6 +117,12 @@ const SENSITIVE_COL_REGEX =
   /(pass(word|wd|phrase)?|secret|token|api[_-]?key|private[_-]?key|access[_-]?key|auth|credential|phone|mobile|tel|email|mail|id[_-]?card|ssn|bank|card[_-]?no)/i;
 
 const SENSITIVE_VALUE_PATTERNS: readonly [RegExp, string][] = [
+  [
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[已脱敏:private_key]",
+  ],
+  [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[已脱敏:jwt]"],
+  [/\b(?:AKIA|ASIA|LTAI)[A-Za-z0-9]{12,}\b/g, "[已脱敏:cloud_ak]"],
   [/\b(sk-[A-Za-z0-9_-]{12,})\b/g, "[已脱敏:api_key]"],
   [/\b(gh[pousr]_[A-Za-z0-9]{16,})\b/g, "[已脱敏:token]"],
   [/\b(Bearer\s+[A-Za-z0-9._~+/=-]{8,})/gi, "Bearer [已脱敏:token]"],

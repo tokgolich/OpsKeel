@@ -363,7 +363,46 @@ export function patchTab(
   };
 }
 
-/** 当连接列表刷新（改名、改环境或删除）时同步所有受影响标签，环境变化时递增对应标签 revision。 */
+/** 收集指定标签页挂接的活跃后端会话句柄（用于关标签时立即关闭后端会话，防止孤儿事务/PTY 锁死更新重启）。 */
+export function collectTabSessions(
+  state: SplitWorkspaceState,
+  tabId: string,
+): { dbSessionId: string | null; ptySessionId: string | null } {
+  const tab = state.tabs.find((t) => t.id === tabId);
+  return {
+    dbSessionId: tab?.dbSessionId ?? null,
+    ptySessionId: tab?.ptySessionId ?? null,
+  };
+}
+
+/** 在连接被删除或环境标签变更前，找出所有将被失效/重置的活跃后端会话 ID，确保同步关闭避免残留。 */
+export function collectOrphanedSessionsOnSync(
+  state: SplitWorkspaceState,
+  connections: readonly ConnectionDetail[],
+): { dbSessionIds: string[]; ptySessionIds: string[] } {
+  const byRef = new Map(connections.map((c) => [c.ref, c]));
+  const dbSessionIds: string[] = [];
+  const ptySessionIds: string[] = [];
+  for (const tab of state.tabs) {
+    if (!tab.connectionId) {
+      continue;
+    }
+    const conn = byRef.get(tab.connectionId);
+    const invalidated = !conn || conn.environment !== tab.environment;
+    if (!invalidated) {
+      continue;
+    }
+    if (tab.dbSessionId) {
+      dbSessionIds.push(tab.dbSessionId);
+    }
+    if (tab.ptySessionId) {
+      ptySessionIds.push(tab.ptySessionId);
+    }
+  }
+  return { dbSessionIds, ptySessionIds };
+}
+
+/** 当连接列表刷新（改名、改环境或删除）时同步所有受影响标签，环境变化时递增对应标签 revision 并清零旧会话句柄。 */
 export function syncTabsWithConnections(
   state: SplitWorkspaceState,
   connections: readonly ConnectionDetail[],
@@ -396,6 +435,8 @@ export function syncTabsWithConnections(
         title: conn.name,
         environment: conn.environment,
         revision: envChanged ? tab.revision + 1 : tab.revision,
+        dbSessionId: envChanged ? null : tab.dbSessionId,
+        ptySessionId: envChanged ? null : tab.ptySessionId,
       };
     }
     return tab;

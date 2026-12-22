@@ -137,6 +137,7 @@ export type {
   RollbackSqlDraft,
   RuntimeKind,
   RuntimeStatus,
+  SanitizedExcerptForAi,
   SaveModelProviderPayload,
   SchemaSnapshot,
   SecretKind,

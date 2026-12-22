@@ -163,6 +163,7 @@ pub fn run() {
             commands::close_pty_session,
             commands::list_pty_sessions,
             commands::capture_terminal_for_ai,
+            commands::sanitize_excerpt_for_ai,
             commands::read_pty_recording,
             commands::open_tunnel_session,
             commands::list_tunnel_sessions,

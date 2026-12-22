@@ -22,6 +22,11 @@ export type {
 } from "./database/DatabasePage";
 export { McpGrantModal, McpPage } from "./mcp/McpPage";
 export type { McpGrantModalProps, McpPageProps } from "./mcp/McpPage";
+export {
+  appendSequencedEvent,
+  consumeSequencedEvents,
+  type SequencedEvent,
+} from "./server/asciicast";
 export { AsciicastPlayerModal } from "./server/AsciicastPlayerModal";
 export type { AsciicastPlayerModalProps } from "./server/AsciicastPlayerModal";
 export { PortForwardModal, ServerPage } from "./server/ServerPage";
@@ -40,6 +45,8 @@ export type { WorkbenchPageProps } from "./workbench/WorkbenchPage";
 export {
   addNewTab,
   closeTab,
+  collectOrphanedSessionsOnSync,
+  collectTabSessions,
   createInitialSplitState,
   getFocusedTab,
   openConnectionTab,

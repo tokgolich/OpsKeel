@@ -656,6 +656,15 @@ export interface TerminalCaptureForAi {
   audit_seq: number;
 }
 
+export interface SanitizedExcerptForAi {
+  redactedText: string;
+  truncated: boolean;
+  truncationSummary: TruncationSummary | null;
+  redactionStats: RedactionStats;
+  auditSeq: number;
+  invocationId: string;
+}
+
 export type SessionType = "db" | "pty" | "tunnel" | "stream";
 
 export type SessionIntegrity =

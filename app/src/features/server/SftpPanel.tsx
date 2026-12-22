@@ -54,6 +54,7 @@ export function SftpPanel({
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [originalContent, setOriginalContent] = useState("");
   const [editedContent, setEditedContent] = useState("");
+  const [fileTruncated, setFileTruncated] = useState(false);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
   const [showDiffPreview, setShowDiffPreview] = useState(false);
@@ -62,7 +63,8 @@ export function SftpPanel({
   const [lastInvocationId, setLastInvocationId] = useState<string | null>(null);
 
   const isDesktop = runtime === "desktop";
-  const hasChanges = selectedFile !== null && editedContent !== originalContent;
+  const hasChanges =
+    selectedFile !== null && !fileTruncated && editedContent !== originalContent;
 
   const diffPreview = useMemo(() => {
     if (!selectedFile || !showDiffPreview) {
@@ -102,6 +104,7 @@ export function SftpPanel({
       return;
     }
     setSelectedFile(filePath);
+    setFileTruncated(false);
     setFileLoading(true);
     setFileError(null);
     setSaveFeedback(null);
@@ -119,14 +122,17 @@ export function SftpPanel({
       return;
     }
     setLastInvocationId(res.data.invocationId);
-    const text =
-      res.data.output.body.type === "text" ? res.data.output.body.text : "";
+    const body = res.data.output.body;
+    const text = body.type === "text" ? body.text : "";
+    const isTruncated =
+      res.data.truncated || (body.type === "text" && body.truncated);
+    setFileTruncated(isTruncated);
     setOriginalContent(text);
     setEditedContent(text);
   }
 
   async function commitWriteFile() {
-    if (!isDesktop || !connection || !selectedFile || saving) {
+    if (!isDesktop || !connection || !selectedFile || saving || fileTruncated) {
       return;
     }
     setSaving(true);
@@ -279,10 +285,15 @@ export function SftpPanel({
             <div className="ok-tools">
               {selectedFile && (
                 <>
+                  {fileTruncated && (
+                    <span className="ok-tag ok-tag--red">
+                      已截断 · 禁止编辑与覆写
+                    </span>
+                  )}
                   <button
                     type="button"
                     className="ok-btn ok-btn--secondary ok-btn--sm"
-                    disabled={!hasChanges}
+                    disabled={!hasChanges || fileTruncated}
                     onClick={() => setShowDiffPreview((v) => !v)}
                   >
                     <Icon name="FileCode" size={13} />
@@ -293,7 +304,12 @@ export function SftpPanel({
                   <button
                     type="button"
                     className="ok-btn ok-btn--primary ok-btn--sm"
-                    disabled={!hasChanges || saving || !isDesktop}
+                    disabled={!hasChanges || saving || !isDesktop || fileTruncated}
+                    title={
+                      fileTruncated
+                        ? "远端文件超过 256 KiB 已被截断，为防覆写破坏原文件已强制禁用保存"
+                        : undefined
+                    }
                     onClick={() => {
                       if (!showDiffPreview) {
                         setShowDiffPreview(true);
@@ -315,6 +331,15 @@ export function SftpPanel({
             </div>
           </div>
 
+          {fileTruncated && (
+            <div className="ok-note ok-note--red ok-m-12" role="alert">
+              <Icon name="TriangleAlert" size={15} />
+              <span>
+                该远端文件超过 256 KiB 读取上限，当前仅展示截断后的头部片段。为防止误保存覆写破坏远端完整文件，已强制切换为只读预览并禁用{" "}
+                <code>sftp.write</code>。
+              </span>
+            </div>
+          )}
           {fileError && (
             <div className="ok-note ok-note--red ok-m-12" role="alert">
               <Icon name="TriangleAlert" size={15} />
@@ -367,7 +392,12 @@ export function SftpPanel({
               <textarea
                 className="ok-sql-editor ok-flex-1"
                 value={editedContent}
-                onChange={(e) => setEditedContent(e.target.value)}
+                readOnly={fileTruncated}
+                onChange={(e) => {
+                  if (!fileTruncated) {
+                    setEditedContent(e.target.value);
+                  }
+                }}
                 spellCheck={false}
                 aria-label="远程文件内容编辑器"
               />

@@ -8,22 +8,37 @@
 //! - 写操作预览与回滚 SQL 草稿明确标注「仅作草稿，绝不自动执行」；
 //! - MCP 写授权必须绑定单一连接且由 `Dispatcher` / `opskeel-mcp` 严拒永久禁止项。
 
+use std::collections::BTreeMap;
 use std::fs::File;
+use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
-use opskeel_core::{ConnectionRef, Effect, Preview, PreviewDetail, Value};
+use opskeel_core::{
+    CapError, Capability, CapabilityId, CapabilitySpec, ConnectionRef, Domain, Effect, InvokeCtx,
+    InvokeRequest, Output, OutputBody, ParseOutcome, Preview, PreviewDetail, Principal, ResultKind,
+    RiskAssessment, RiskCode, RiskLevel, RiskReason, Schema, Value,
+};
 use opskeel_dispatch::{
-    AnchorError, AnchorVerification, DbSessionInfo, DbSessionMode, DbSessionOpenOptions,
-    DispatchError, LegacyImportPreview, LocalForwardSpec, McpGrantSummary, OffsetDateTime,
-    PtyAdmissionConfirmation, PtySessionEvent, PtySessionInfo, PtySessionOpenOptions,
-    RecordingSummary, RollbackSqlDraft, SessionFilter, SessionSummary, StdinRecordingPolicy,
+    AnchorError, AnchorVerification, CAP_DB_SCHEMA, DEFAULT_TERMINAL_CAPTURE_MAX_BYTES,
+    DEFAULT_TERMINAL_CAPTURE_MAX_LINES, DbEngine, DbSessionInfo, DbSessionMode,
+    DbSessionOpenOptions, DispatchError, Dispatcher, LegacyImportPreview, LocalForwardSpec,
+    McpGrantSummary, OffsetDateTime, OutputContext, OutputLimits, PtyAdmissionConfirmation,
+    PtySessionEvent, PtySessionInfo, PtySessionOpenOptions, RecordingSummary, Redactor,
+    RollbackSqlDraft, SessionFilter, SessionSummary, StdinRecordingPolicy,
     StdinRiskAcknowledgement, StreamSessionInfo, StreamSessionOpenOptions, TerminalCaptureForAi,
     TunnelSessionInfo, read_anchor_file, write_anchor_file,
 };
+use serde_json::json;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
 
-use crate::backend::{DesktopBackend, parse_connection_ref, parse_uuid, trim_non_empty};
+use crate::backend::{
+    DesktopBackend, PtyEventSink, parse_connection_ref, parse_uuid, trim_non_empty,
+};
 use crate::base64_util::{decode_base64, encode_base64};
 use crate::dto::{
     ActiveWorkloadDto, AuditAnchorExportDto, AuditAnchorVerifyDto, AuditChainStatusDto,
@@ -33,10 +48,169 @@ use crate::dto::{
     ExportAuditAnchorInput, GrantMcpCapabilityInput, ImportLegacyConnectionsInput,
     LegacyImportResponseDto, McpCapabilityCatalogItemDto, OpenDbSessionInput, OpenPtySessionInput,
     OpenStreamSessionInput, OpenTunnelSessionInput, PreviewLegacyImportInput, PtyEventPayloadDto,
-    PtyRecordingContentDto, ResizePtySessionInput, SessionAuditSearchInput,
-    SessionIntegrityReportDto, StreamEventPayloadDto, VerifyAuditAnchorInput, WritePtySessionInput,
+    PtyRecordingContentDto, ResizePtySessionInput, SanitizeExcerptForAiInput,
+    SanitizedExcerptForAiDto, SessionAuditSearchInput, SessionIntegrityReportDto,
+    StreamEventPayloadDto, VerifyAuditAnchorInput, WritePtySessionInput,
 };
 use crate::error::AppError;
+
+/// 桌面端人工专用脱敏摘录审计能力 ID（`session.*` 前缀，对 MCP 与内置 Agent 均永久不可见且严禁授权）。
+pub(crate) const CAP_SESSION_SANITIZE_EXCERPT_AI: &str = "session.sanitize_excerpt_for_ai";
+
+/// 回滚 SQL 草稿自动生成的最大行数上限（超过即要求分批或备份恢复，ADR-001 §2.3）。
+const MAX_SESSION_ROLLBACK_ROWS: usize = 200;
+
+/// 幂等向 [`Dispatcher`] 注册桌面端人工专用脱敏摘录审计能力。
+pub(crate) fn register_desktop_sanitize_capability(dispatcher: &Dispatcher) {
+    if dispatcher
+        .get_capability_spec(CAP_SESSION_SANITIZE_EXCERPT_AI)
+        .is_some()
+    {
+        return;
+    }
+    let _ = dispatcher.register_capability(Arc::new(DesktopExcerptSanitizeCap::new()));
+}
+
+struct DesktopExcerptSanitizeCap {
+    spec: CapabilitySpec,
+}
+
+impl DesktopExcerptSanitizeCap {
+    fn new() -> Self {
+        let params_schema: Schema = serde_json::from_value(json!({
+            "type": "object",
+            "properties": {
+                "source_kind": { "type": "string" },
+                "raw_bytes": { "type": "integer", "minimum": 0 },
+                "redacted_bytes": { "type": "integer", "minimum": 0 },
+                "truncated": { "type": "boolean" },
+                "value_redactions": { "type": "integer", "minimum": 0 },
+                "snippet_preview": { "type": "string" }
+            },
+            "required": ["source_kind", "raw_bytes", "redacted_bytes", "truncated", "value_redactions"]
+        }))
+        .expect("static JSON schema for desktop sanitize audit capability must be valid");
+        Self {
+            spec: CapabilitySpec {
+                id: CapabilityId::new(CAP_SESSION_SANITIZE_EXCERPT_AI)
+                    .expect("static capability id is valid"),
+                title: "桌面摘录脱敏送 AI 审计".into(),
+                description:
+                    "仅限桌面端人工触发：记录已脱敏并裁剪的服务日志/缓冲摘录送 AI 行为，不含原始明文。"
+                        .into(),
+                domain: Domain::Meta,
+                effect: Effect::Read,
+                params_schema,
+                result_kind: ResultKind::Json,
+                default_timeout: Duration::from_secs(5),
+                supports_preview: false,
+            },
+        }
+    }
+}
+
+impl Capability for DesktopExcerptSanitizeCap {
+    fn spec(&self) -> &CapabilitySpec {
+        &self.spec
+    }
+
+    fn assess<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 InvokeCtx,
+        _params: &'life2 Value,
+    ) -> Pin<Box<dyn Future<Output = RiskAssessment> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        let is_human = matches!(ctx.principal(), Principal::Human { .. });
+        Box::pin(async move {
+            if !is_human {
+                return RiskAssessment::new(
+                    RiskLevel::L4,
+                    vec![RiskReason::new(
+                        RiskCode::PrivilegeEscalation,
+                        "仅桌面端人工可发起摘录脱敏送 AI 审计记录",
+                    )],
+                    ParseOutcome::Parsed,
+                    None,
+                );
+            }
+            RiskAssessment::new(RiskLevel::L0, Vec::new(), ParseOutcome::Parsed, None)
+        })
+    }
+
+    fn preview<'life0, 'life1, 'life2, 'async_trait>(
+        &'life0 self,
+        _ctx: &'life1 InvokeCtx,
+        _params: &'life2 Value,
+    ) -> Pin<Box<dyn Future<Output = Option<Preview>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        'life2: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { None })
+    }
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        ctx: &'life1 InvokeCtx,
+        params: Value,
+    ) -> Pin<Box<dyn Future<Output = Result<Output, CapError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        let is_human = matches!(ctx.principal(), Principal::Human { .. });
+        Box::pin(async move {
+            if !is_human {
+                return Err(CapError::Unsupported(
+                    "仅桌面端人工可触发摘录脱敏送 AI 审计记录".into(),
+                ));
+            }
+            Ok(Output {
+                body: OutputBody::Json {
+                    value: json!({
+                        "recorded": true,
+                        "source_kind": params.get("source_kind").cloned().unwrap_or(Value::Null),
+                    }),
+                },
+                rows_affected: None,
+            })
+        })
+    }
+}
+
+/// 独立可测的 PTY 实时事件转发循环：
+/// 收到 `RecordingFrozen` 时绝不提前退出，确保紧随其后的 `Closed { reason, recording_summary }` 完整到达前端。
+pub(crate) fn spawn_pty_event_forwarder(
+    session_id: String,
+    mut rx: tokio::sync::broadcast::Receiver<PtySessionEvent>,
+    sink: Option<PtyEventSink>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let is_closed = matches!(ev, PtySessionEvent::Closed { .. });
+                    if let Some(ref emit) = sink {
+                        emit(pty_event_to_dto(&session_id, ev));
+                    }
+                    if is_closed {
+                        break;
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    })
+}
 
 /// 读取 PTY 录像文本的最大安全字节上限（16 MiB，防止畸形大文件造成 WebView OOM）。
 const MAX_RECORDING_READ_BYTES: u64 = 16 * 1024 * 1024;
@@ -255,7 +429,7 @@ impl DesktopBackend {
             .await?)
     }
 
-    /// 无副作用写前预览（非生产 `SAVEPOINT` 试跑，生产只读 `EXPLAIN`）并生成回滚 SQL 草稿。
+    /// 无副作用写前预览（非生产 `SAVEPOINT` 试跑，生产只读 `EXPLAIN`）并生成 ADR-001 合规回滚 SQL 草稿。
     pub async fn db_session_preview_dml(
         &self,
         input: DbSessionPreviewInput,
@@ -266,16 +440,22 @@ impl DesktopBackend {
             return Err(AppError::invalid_input("SQL 不能为空"));
         }
         let principal = self.human_principal();
+        let session_info = self.find_db_session_info(&principal, id).await;
         let preview = self
             .dispatcher
             .sessions()
             .preview_db_session_dml(&principal, id, sql)
             .await?;
-        let rollback_draft = build_session_rollback_draft(
-            sql,
-            preview.preview.as_ref(),
-            preview.readonly_explain_only,
-        );
+        let rollback_draft = self
+            .build_verified_session_rollback_draft(
+                &principal,
+                session_info.as_ref(),
+                sql,
+                preview.preview.as_ref(),
+                preview.readonly_explain_only,
+                None,
+            )
+            .await;
         Ok(DbSessionPreviewResponseDto {
             session_id: preview.session_id.to_string(),
             risk_level: preview.assessment.level(),
@@ -328,6 +508,7 @@ impl DesktopBackend {
         }
         let timeout = parse_optional_timeout(input.timeout_ms)?;
         let principal = self.human_principal();
+        let session_info = self.find_db_session_info(&principal, id).await;
 
         // 先执行无副作用写前预览以采集变更前抽样与回滚草稿（非生产仅 SAVEPOINT、生产仅只读 EXPLAIN）
         let captured_preview = self
@@ -349,8 +530,16 @@ impl DesktopBackend {
             Some(p) => (p.preview, p.used_savepoint, p.readonly_explain_only),
             None => (None, false, false),
         };
-        let rollback_draft =
-            build_session_rollback_draft(sql, preview.as_ref(), readonly_explain_only);
+        let rollback_draft = self
+            .build_verified_session_rollback_draft(
+                &principal,
+                session_info.as_ref(),
+                sql,
+                preview.as_ref(),
+                readonly_explain_only,
+                Some(out.result.rows_affected),
+            )
+            .await;
 
         Ok(DbSessionExecuteResponseDto {
             invocation_id: out.invocation_id.to_string(),
@@ -453,30 +642,8 @@ impl DesktopBackend {
 
         let info = opened.info.clone();
         let session_id_str = info.session_id.to_string();
-        let mut rx = opened.events;
-        let sink = self.sinks.pty_event.clone();
-
-        let forward_task = tokio::spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(ev) => {
-                        let is_terminal = matches!(
-                            ev,
-                            PtySessionEvent::Closed { .. }
-                                | PtySessionEvent::RecordingFrozen { .. }
-                        );
-                        if let Some(ref emit) = sink {
-                            emit(pty_event_to_dto(&session_id_str, ev));
-                        }
-                        if is_terminal {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
+        let forward_task =
+            spawn_pty_event_forwarder(session_id_str, opened.events, self.sinks.pty_event.clone());
         self.register_background_task(forward_task);
 
         Ok(info)
@@ -555,6 +722,92 @@ impl DesktopBackend {
             .sessions()
             .capture_terminal_for_ai(&principal, id, &input.raw_snippet)
             .await?)
+    }
+
+    /// 通用服务日志/非活跃终端摘录强脱敏并写主审计送 AI（绝不允许前端把未脱敏原文直传模型）。
+    pub async fn sanitize_excerpt_for_ai(
+        &self,
+        input: SanitizeExcerptForAiInput,
+    ) -> Result<SanitizedExcerptForAiDto, AppError> {
+        if input.raw_excerpt.trim().is_empty() {
+            return Err(AppError::invalid_input("待脱敏摘录内容不能为空"));
+        }
+        let source_kind = input.source_kind.trim();
+        if source_kind.is_empty() {
+            return Err(AppError::invalid_input("sourceKind 不能为空"));
+        }
+        let target: Option<ConnectionRef> = match trim_non_empty(input.connection_id) {
+            Some(raw) => {
+                let conn_ref = parse_connection_ref(&raw)?;
+                let _ = self.dispatcher.get_connection(conn_ref).await?;
+                Some(conn_ref)
+            }
+            None => None,
+        };
+
+        // 1. 强制经 `opskeel-redact` 按最严格自动主体标准脱敏与行数/字节上限裁剪
+        let limits = OutputLimits::new(
+            DEFAULT_TERMINAL_CAPTURE_MAX_LINES,
+            DEFAULT_TERMINAL_CAPTURE_MAX_BYTES,
+        )
+        .unwrap_or_default();
+        let redactor = Redactor::new(limits, Vec::new());
+        let payload_redacted = redactor.redact_payload(&input.raw_excerpt);
+        let payload_changed = payload_redacted != input.raw_excerpt;
+
+        let sentinel_ai = Principal::BuiltinAgent {
+            session: Uuid::nil(),
+            model: "opskeel-redact-sentinel".into(),
+        };
+        let out_ctx = target.map_or_else(OutputContext::none, OutputContext::for_ref);
+        let raw_output = Output {
+            body: OutputBody::Text {
+                text: payload_redacted,
+                truncated: false,
+            },
+            rows_affected: None,
+        };
+        let mut redacted = redactor.redact_output(&raw_output, &sentinel_ai, &out_ctx);
+        let redacted_text = match redacted.output.body {
+            OutputBody::Text { text, .. } => text,
+            _ => String::new(),
+        };
+        if payload_changed {
+            let marker_hits = redacted_text.matches("[已脱敏:").count();
+            redacted.stats.value_redactions =
+                redacted.stats.value_redactions.max(marker_hits.max(1));
+        }
+
+        // 2. 经由 `Dispatcher::invoke` 写主审计哈希链（参数仅含脱敏后摘要与统计，严禁原文明文入审计）
+        let preview_end = floor_utf8_boundary(&redacted_text, 256);
+        let audit_params = json!({
+            "source_kind": source_kind,
+            "raw_bytes": input.raw_excerpt.len(),
+            "redacted_bytes": redacted_text.len(),
+            "truncated": redacted.truncated,
+            "value_redactions": redacted.stats.value_redactions,
+            "snippet_preview": &redacted_text[..preview_end],
+        });
+        let req = InvokeRequest {
+            principal: self.human_principal(),
+            target,
+            parent: None,
+            timeout: Duration::from_secs(5),
+        };
+        // 若主审计写入失败，`Dispatcher::invoke` 直接返回 AuditFailure，绝不返回摘录文本。
+        let inv = self
+            .dispatcher
+            .invoke(CAP_SESSION_SANITIZE_EXCERPT_AI, audit_params, req)
+            .await?;
+
+        Ok(SanitizedExcerptForAiDto {
+            redacted_text,
+            truncated: redacted.truncated,
+            truncation_summary: redacted.truncation_summary,
+            redaction_stats: redacted.stats,
+            audit_seq: inv.audit_seq,
+            invocation_id: inv.invocation_id.to_string(),
+        })
     }
 
     /// 安全读取指定会话已登记的 `asciicast` v2 录像文件：
@@ -1028,6 +1281,7 @@ impl DesktopBackend {
             .dispatcher
             .list_capabilities()
             .into_iter()
+            .filter(|spec| spec.id.as_str() != CAP_SESSION_SANITIZE_EXCERPT_AI)
             .map(|spec| {
                 let id_str = spec.id.as_str().to_owned();
                 let forbidden = opskeel_mcp::is_mcp_permanently_forbidden(&id_str);
@@ -1135,32 +1389,174 @@ fn pty_event_to_dto(session_id: &str, event: PtySessionEvent) -> PtyEventPayload
     }
 }
 
-/// 基于无副作用写前预览生成 `DbSession` 回滚 SQL 草稿（或诚实说明不可自动生成原因）。
-///
-/// 严守 ADR-001：只输出草稿供人工核对，绝不自动执行；未获取完整前后行快照时诚实标为不可用。
+impl DesktopBackend {
+    /// 查找当前活跃 `DbSession` 元信息（提供权威 `DbEngine` 与 `ConnectionRef`）。
+    async fn find_db_session_info(
+        &self,
+        principal: &Principal,
+        session_id: Uuid,
+    ) -> Option<DbSessionInfo> {
+        self.dispatcher
+            .sessions()
+            .list_db_sessions(principal)
+            .await
+            .ok()?
+            .into_iter()
+            .find(|s| s.session_id == session_id)
+    }
+
+    /// 结合权威引擎方言、真实表主键元数据与执行前后影响行数校验生成 ADR-001 合规回滚 SQL 草稿。
+    async fn build_verified_session_rollback_draft(
+        &self,
+        principal: &Principal,
+        session_info: Option<&DbSessionInfo>,
+        sql: &str,
+        preview: Option<&Preview>,
+        readonly_explain_only: bool,
+        actual_rows_affected: Option<u64>,
+    ) -> RollbackSqlDraft {
+        let Some(info) = session_info else {
+            return RollbackSqlDraft::unavailable("未找到对应 SQL 会话元数据，无法确认方言与主键");
+        };
+
+        let parsed_target = match parse_simple_dml_target(info.engine, sql) {
+            Ok(target) => target,
+            Err(reason) => return RollbackSqlDraft::unavailable(reason),
+        };
+
+        let table_pk = self
+            .resolve_table_primary_key(
+                principal,
+                info.connection_ref,
+                parsed_target.schema.as_deref(),
+                &parsed_target.table,
+            )
+            .await;
+
+        let pk_cols = match table_pk {
+            Ok(cols) => cols,
+            Err(reason) => return RollbackSqlDraft::unavailable(reason),
+        };
+
+        build_session_rollback_draft(
+            info.engine,
+            sql,
+            &pk_cols,
+            preview,
+            readonly_explain_only,
+            actual_rows_affected,
+        )
+    }
+
+    /// 通过受控只读能力 `db.schema` 查询目标表的权威主键列表（非普通表或无主键表一律返回 Err）。
+    async fn resolve_table_primary_key(
+        &self,
+        principal: &Principal,
+        conn_ref: ConnectionRef,
+        schema_name: Option<&str>,
+        table_name: &str,
+    ) -> Result<Vec<String>, String> {
+        let req = InvokeRequest {
+            principal: principal.clone(),
+            target: Some(conn_ref),
+            parent: None,
+            timeout: Duration::from_secs(5),
+        };
+        let inv = self
+            .dispatcher
+            .invoke(CAP_DB_SCHEMA, json!({}), req)
+            .await
+            .map_err(|e| format!("查询目标表主键结构失败：{e}"))?;
+
+        let OutputBody::Json { value } = inv.output.body else {
+            return Err("表结构返回非 JSON 载荷，无法验证主键".into());
+        };
+        let databases = value
+            .get("databases")
+            .and_then(Value::as_array)
+            .ok_or_else(|| "表结构缺少 databases 字段".to_owned())?;
+
+        for db in databases {
+            let db_name = db.get("name").and_then(Value::as_str).unwrap_or("");
+            if let Some(target_schema) = schema_name
+                && !db_name.eq_ignore_ascii_case(target_schema)
+            {
+                continue;
+            }
+            let Some(tables) = db.get("tables").and_then(Value::as_array) else {
+                continue;
+            };
+            for tbl in tables {
+                let name = tbl.get("name").and_then(Value::as_str).unwrap_or("");
+                if !name.eq_ignore_ascii_case(table_name) {
+                    continue;
+                }
+                let kind = tbl.get("kind").and_then(Value::as_str).unwrap_or("table");
+                if kind != "table" {
+                    return Err(format!("目标对象 '{table_name}' 为视图而非普通表"));
+                }
+                let pks: Vec<String> = tbl
+                    .get("primary_key")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if pks.is_empty() {
+                    return Err(format!(
+                        "目标表 '{table_name}' 无主键，无法唯一定位受影响行"
+                    ));
+                }
+                return Ok(pks);
+            }
+        }
+        Err(format!("表结构中未找到目标表 '{table_name}'，无法验证主键"))
+    }
+}
+
+fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+
+/// 基于事务预览快照与真实主键/方言/影响行数校验推导 ADR-001 合规回滚 SQL 草稿（绝不自动执行）。
 pub(crate) fn build_session_rollback_draft(
+    engine: DbEngine,
     sql: &str,
+    pk_cols: &[String],
     preview: Option<&Preview>,
     readonly_explain_only: bool,
+    actual_rows_affected: Option<u64>,
 ) -> RollbackSqlDraft {
+    if pk_cols.is_empty() {
+        return RollbackSqlDraft::unavailable("目标表无主键，无法唯一定位受影响行");
+    }
+
+    if let Some(actual) = actual_rows_affected
+        && actual == 0
+    {
+        return RollbackSqlDraft::unavailable("本次执行实际影响 0 行，无需生成回滚 SQL 草稿");
+    }
+
     if readonly_explain_only {
-        return RollbackSqlDraft {
-            available: false,
-            message: "无法自动生成回滚 SQL 草稿：生产/未标注环境严格仅走只读 EXPLAIN 估算，未抓取写前原行快照；请核对 WHERE 条件并手动编写补偿 SQL。".to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+        return RollbackSqlDraft::unavailable(
+            "生产/未标注环境仅执行只读 EXPLAIN 预览，未采集写前完整行快照，请基于备份或人工编写补偿语句",
+        );
     }
 
     let Some(prev) = preview else {
-        return RollbackSqlDraft {
-            available: false,
-            message:
-                "无法自动生成回滚 SQL 草稿：该语句未产出写前行抽样预览（可能为 DDL 或受限语句）。"
-                    .to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+        return RollbackSqlDraft::unavailable(
+            "未采集到写前影响行快照（如 DDL / 复杂多表写 / 引擎不支持），请人工核对并编写补偿 SQL",
+        );
     };
 
     let PreviewDetail::RowSample {
@@ -1169,105 +1565,138 @@ pub(crate) fn build_session_rollback_draft(
         after,
     } = &prev.detail
     else {
-        return RollbackSqlDraft {
-            available: false,
-            message: "无法自动生成回滚 SQL 草稿：当前预览仅为执行计划文本，不含变更前后行快照。"
-                .to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+        return RollbackSqlDraft::unavailable(
+            "当前预览未包含行级前后快照（如 DDL / 无行变更语句），无法自动生成补偿 SQL",
+        );
     };
 
-    if columns.is_empty() || before.is_empty() {
-        return RollbackSqlDraft {
-            available: false,
-            message: "无法自动生成回滚 SQL 草稿：写前抽样中未命中待还原的既有行（例如 INSERT 或影响 0 行）。"
-                .to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+    if let Some(actual) = actual_rows_affected
+        && (prev.affected != Some(actual) || before.len() as u64 != actual)
+    {
+        return RollbackSqlDraft::unavailable(format!(
+            "执行前预览影响行数（{:?}，快照 {} 行）与实际影响行数（{actual} 行）不一致，可能存在并发修改，为防误覆盖已禁止自动生成回滚 SQL 草稿",
+            prev.affected,
+            before.len()
+        ));
+    }
+
+    if before.is_empty() {
+        return RollbackSqlDraft::unavailable("预计影响 0 行，无需生成回滚 SQL 草稿");
+    }
+
+    if before.len() > MAX_SESSION_ROLLBACK_ROWS {
+        return RollbackSqlDraft::unavailable(format!(
+            "受影响行数（{} 行）超过自动回滚 SQL 草稿上限（{MAX_SESSION_ROLLBACK_ROWS} 行）",
+            before.len()
+        ));
     }
 
     if let Some(affected) = prev.affected
         && affected as usize > before.len()
     {
-        return RollbackSqlDraft {
-            available: false,
-            message: format!(
-                "无法自动生成完整回滚 SQL 草稿：本次预计影响 {affected} 行，超过写前完整快照上限（仅采集 {} 行），请分批或使用快照备份回滚。",
-                before.len()
-            ),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+        return RollbackSqlDraft::unavailable(format!(
+            "本次预计影响 {affected} 行，超过写前完整快照上限（仅采集 {} 行），请分批或使用快照备份回滚",
+            before.len()
+        ));
     }
 
-    let Some((dml_kind, table_name)) = parse_simple_dml_target(sql) else {
-        return RollbackSqlDraft {
-            available: false,
-            message: "无法自动生成回滚 SQL 草稿：仅支持单表 UPDATE / DELETE 补偿草稿推导（复杂多表/CTE/DDL 请人工编写）。"
-                .to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+    let target = match parse_simple_dml_target(engine, sql) {
+        Ok(t) => t,
+        Err(reason) => return RollbackSqlDraft::unavailable(reason),
     };
 
+    let pk_indices = match resolve_pk_indices(columns, pk_cols) {
+        Ok(idx) => idx,
+        Err(reason) => return RollbackSqlDraft::unavailable(reason),
+    };
+
+    let table_sql = quote_table_name(engine, target.schema.as_deref(), &target.table);
     let mut statements = Vec::with_capacity(before.len());
-    match dml_kind {
+
+    match target.kind {
         SimpleDmlKind::Delete => {
             let col_list = columns
                 .iter()
-                .map(|c| quote_ident(c))
+                .map(|c| quote_ident(engine, c))
                 .collect::<Vec<_>>()
                 .join(", ");
+            let select_from = match engine {
+                DbEngine::Mysql => " FROM DUAL",
+                DbEngine::Sqlite | DbEngine::Postgres => "",
+            };
             for row in before {
                 if row.len() != columns.len() {
-                    continue;
+                    return RollbackSqlDraft::unavailable("快照列数与行数据长度不一致");
                 }
                 let vals = row
                     .iter()
-                    .map(format_sql_literal)
+                    .map(|v| format_sql_literal(engine, v))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let pk_preds: Vec<String> = pk_indices
+                    .iter()
+                    .map(|&pk_idx| format_eq_predicate(engine, &columns[pk_idx], &row[pk_idx]))
+                    .collect();
+                // ADR-001 §2.3 #2：DELETE 补偿附带主键 WHERE NOT EXISTS 并发防覆盖护栏（MySQL 带 FROM DUAL）
                 statements.push(format!(
-                    "INSERT INTO {} ({col_list}) VALUES ({vals});",
-                    quote_ident(&table_name)
+                    "INSERT INTO {table_sql} ({col_list}) SELECT {vals}{select_from} WHERE NOT EXISTS (SELECT 1 FROM {table_sql} WHERE {});",
+                    pk_preds.join(" AND ")
                 ));
             }
         }
         SimpleDmlKind::Update => {
             if before.len() != after.len() {
-                return RollbackSqlDraft {
-                    available: false,
-                    message: "无法自动生成回滚 SQL 草稿：变更前后行快照数量不一致，无法安全构造并发校验条件。"
-                        .to_owned(),
-                    statements: Vec::new(),
-                    notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-                };
+                return RollbackSqlDraft::unavailable(
+                    "变更前后行快照数量不一致，无法安全构造并发校验条件",
+                );
             }
-            for (b_row, a_row) in before.iter().zip(after.iter()) {
-                if b_row.len() != columns.len() || a_row.len() != columns.len() {
-                    continue;
+            let mut after_by_pk: BTreeMap<String, &Vec<Value>> = BTreeMap::new();
+            for row in after {
+                if row.len() != columns.len() {
+                    return RollbackSqlDraft::unavailable("快照列数与行数据长度不一致");
                 }
+                let key = pk_tuple_key(row, &pk_indices);
+                if after_by_pk.insert(key, row).is_some() {
+                    return RollbackSqlDraft::unavailable("检测到重复主键值，无法可靠生成回滚 SQL");
+                }
+            }
+
+            for b_row in before {
+                if b_row.len() != columns.len() {
+                    return RollbackSqlDraft::unavailable("快照列数与行数据长度不一致");
+                }
+                let key = pk_tuple_key(b_row, &pk_indices);
+                let Some(a_row) = after_by_pk.get(&key) else {
+                    return RollbackSqlDraft::unavailable(
+                        "修改前后行无法按主键值一一对齐（可能修改了主键列或存在并发删除）",
+                    );
+                };
+
                 let mut sets = Vec::new();
                 let mut wheres = Vec::new();
-                for ((col, b_val), a_val) in columns.iter().zip(b_row.iter()).zip(a_row.iter()) {
-                    let qcol = quote_ident(col);
-                    if b_val != a_val {
-                        sets.push(format!("{qcol} = {}", format_sql_literal(b_val)));
+                for &pk_idx in &pk_indices {
+                    wheres.push(format_eq_predicate(
+                        engine,
+                        &columns[pk_idx],
+                        &a_row[pk_idx],
+                    ));
+                }
+                for (col_idx, col_name) in columns.iter().enumerate() {
+                    if pk_indices.contains(&col_idx) || b_row[col_idx] == a_row[col_idx] {
+                        continue;
                     }
-                    if a_val.is_null() {
-                        wheres.push(format!("{qcol} IS NULL"));
-                    } else {
-                        wheres.push(format!("{qcol} = {}", format_sql_literal(a_val)));
-                    }
+                    sets.push(format!(
+                        "{} = {}",
+                        quote_ident(engine, col_name),
+                        format_sql_literal(engine, &b_row[col_idx])
+                    ));
+                    wheres.push(format_eq_predicate(engine, col_name, &a_row[col_idx]));
                 }
                 if sets.is_empty() {
                     continue;
                 }
                 statements.push(format!(
-                    "UPDATE {} SET {} WHERE {};",
-                    quote_ident(&table_name),
+                    "UPDATE {table_sql} SET {} WHERE {};",
                     sets.join(", "),
                     wheres.join(" AND ")
                 ));
@@ -1276,75 +1705,420 @@ pub(crate) fn build_session_rollback_draft(
     }
 
     if statements.is_empty() {
-        return RollbackSqlDraft {
-            available: false,
-            message: "无法自动生成回滚 SQL 草稿：未检测到需要补偿的列值差异。".to_owned(),
-            statements: Vec::new(),
-            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
-        };
+        return RollbackSqlDraft::unavailable("未检测到需要补偿的列值差异");
     }
 
     RollbackSqlDraft {
         available: true,
         message: format!(
-            "已基于事务试跑写前快照生成 {} 条带并发值校验的回滚 SQL 草稿（单表 {}）",
+            "已基于事务写前快照生成 {} 条带主键并发防覆盖校验的回滚 SQL 草稿（单表 {}）",
             statements.len(),
-            table_name
+            target.table
         ),
         statements,
         notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
     }
 }
 
-#[derive(Clone, Copy)]
-enum SimpleDmlKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SimpleDmlKind {
     Update,
     Delete,
 }
 
-fn parse_simple_dml_target(sql: &str) -> Option<(SimpleDmlKind, String)> {
-    let stripped = sql
-        .lines()
-        .map(|line| line.split("--").next().unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let tokens: Vec<&str> = stripped.split_whitespace().collect();
-    if tokens.len() < 2 {
-        return None;
-    }
-    let first = tokens[0].to_ascii_uppercase();
-    let (kind, raw_table) = if first == "UPDATE" {
-        (SimpleDmlKind::Update, tokens[1])
-    } else if first == "DELETE" {
-        if tokens.len() >= 3 && tokens[1].eq_ignore_ascii_case("FROM") {
-            (SimpleDmlKind::Delete, tokens[2])
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SimpleDmlTarget {
+    pub kind: SimpleDmlKind,
+    pub schema: Option<String>,
+    pub table: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SqlLexKind {
+    Word(String),
+    QuotedIdent(String),
+    Dot,
+    Comma,
+    Semicolon,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct SqlLexTok {
+    kind: SqlLexKind,
+    depth: usize,
+}
+
+/// 严格按方言校验单表有界 `UPDATE` / `DELETE` 并解析可选 `schema.table`：
+/// 拒绝多语句、多表 `JOIN`、逗号多表、`UPDATE ... FROM`、`DELETE ... USING`、顶层 `LIMIT`/`OFFSET`/`FETCH`、`RETURNING` 与无 `WHERE` 全表写。
+pub(crate) fn parse_simple_dml_target(
+    engine: DbEngine,
+    sql: &str,
+) -> Result<SimpleDmlTarget, String> {
+    let tokens = lex_top_level_sql(engine, sql)?;
+    // 剥离尾部分号，若中间出现顶层分号则属于多语句，直接拒绝
+    let mut trimmed = tokens.as_slice();
+    while let Some(last) = trimmed.last() {
+        if last.depth == 0 && last.kind == SqlLexKind::Semicolon {
+            trimmed = &trimmed[..trimmed.len() - 1];
         } else {
-            return None;
+            break;
         }
-    } else {
-        return None;
+    }
+    if trimmed.is_empty() {
+        return Err("SQL 为空或仅包含注释".into());
+    }
+    if trimmed
+        .iter()
+        .any(|t| t.depth == 0 && t.kind == SqlLexKind::Semicolon)
+    {
+        return Err("多语句 SQL 不支持自动生成回滚草稿".into());
+    }
+
+    let first_word = match &trimmed[0].kind {
+        SqlLexKind::Word(w) => w.as_str(),
+        _ => return Err("仅支持单表有界 UPDATE / DELETE 回滚草稿推导".into()),
     };
 
-    let cleaned = raw_table
-        .trim_end_matches(';')
-        .trim_matches(|c| c == '"' || c == '`' || c == '[' || c == ']');
-    if cleaned.is_empty() || cleaned.contains(',') || cleaned.contains('(') || cleaned.contains(')')
-    {
+    let (kind, target_start) = if first_word == "UPDATE" {
+        (SimpleDmlKind::Update, 1usize)
+    } else if first_word == "DELETE" {
+        if matches!(trimmed.get(1).map(|t| &t.kind), Some(SqlLexKind::Word(w)) if w == "FROM") {
+            (SimpleDmlKind::Delete, 2usize)
+        } else {
+            return Err("仅支持标准单表 DELETE FROM 语句（不支持多表 DELETE）".into());
+        }
+    } else {
+        return Err(
+            "仅支持单表有界 UPDATE / DELETE 回滚草稿推导（DDL/INSERT/CTE 请人工编写）".into(),
+        );
+    };
+
+    let (schema, table, mut cursor) = parse_qualified_table_name(trimmed, target_start)?;
+
+    // 检查 UPDATE 中是否紧跟逗号多表（如 `UPDATE a, b SET ...`）
+    if kind == SimpleDmlKind::Update {
+        while cursor < trimmed.len() {
+            let tok = &trimmed[cursor];
+            if tok.depth == 0 {
+                match &tok.kind {
+                    SqlLexKind::Word(w) if w == "SET" => break,
+                    SqlLexKind::Comma => {
+                        return Err("不支持多表逗号 UPDATE 回滚草稿推导".into());
+                    }
+                    SqlLexKind::Word(w)
+                        if matches!(
+                            w.as_str(),
+                            "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS"
+                        ) =>
+                    {
+                        return Err("不支持多表 JOIN 写操作自动生成回滚草稿".into());
+                    }
+                    _ => {}
+                }
+            }
+            cursor += 1;
+        }
+    }
+
+    let mut has_top_where = false;
+    for tok in trimmed.iter().skip(target_start) {
+        if tok.depth != 0 {
+            continue;
+        }
+        if let SqlLexKind::Word(w) = &tok.kind {
+            match w.as_str() {
+                "WHERE" => has_top_where = true,
+                "JOIN" | "INNER" | "LEFT" | "RIGHT" | "FULL" | "CROSS" => {
+                    return Err("多表 JOIN 写操作不支持自动生成回滚草稿".into());
+                }
+                "FROM" if kind == SimpleDmlKind::Update => {
+                    return Err("多表 UPDATE ... FROM 不支持自动生成回滚草稿".into());
+                }
+                "USING" if kind == SimpleDmlKind::Delete => {
+                    return Err("多表 DELETE ... USING 不支持自动生成回滚草稿".into());
+                }
+                "LIMIT" | "OFFSET" | "FETCH" => {
+                    return Err(
+                        "带顶层 LIMIT/OFFSET/FETCH 的写操作顺序不确定，不支持自动生成回滚草稿"
+                            .into(),
+                    );
+                }
+                "RETURNING" => {
+                    return Err("带 RETURNING 子句的写操作不支持自动生成回滚草稿".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !has_top_where {
+        return Err("缺少顶层 WHERE 条件的无界写操作不支持自动生成回滚草稿".into());
+    }
+
+    Ok(SimpleDmlTarget {
+        kind,
+        schema,
+        table,
+    })
+}
+
+fn parse_qualified_table_name(
+    tokens: &[SqlLexTok],
+    start: usize,
+) -> Result<(Option<String>, String, usize), String> {
+    let first = extract_ident(tokens.get(start)).ok_or_else(|| "无法解析目标表名".to_owned())?;
+    if matches!(
+        tokens.get(start + 1).map(|t| &t.kind),
+        Some(SqlLexKind::Dot)
+    ) {
+        let second = extract_ident(tokens.get(start + 2))
+            .ok_or_else(|| "schema.table 目标表名不完整".to_owned())?;
+        // 拒绝三段式跨库名（如 catalog.schema.table）
+        if matches!(
+            tokens.get(start + 3).map(|t| &t.kind),
+            Some(SqlLexKind::Dot)
+        ) {
+            return Err("暂不支持三段式跨库限定表名自动生成回滚草稿".into());
+        }
+        Ok((Some(first), second, start + 3))
+    } else {
+        Ok((None, first, start + 1))
+    }
+}
+
+fn extract_ident(tok: Option<&SqlLexTok>) -> Option<String> {
+    let tok = tok?;
+    if tok.depth != 0 {
         return None;
     }
-    Some((kind, cleaned.to_owned()))
+    match &tok.kind {
+        SqlLexKind::Word(w) => Some(w.to_ascii_lowercase()),
+        SqlLexKind::QuotedIdent(q) if !q.is_empty() => Some(q.clone()),
+        _ => None,
+    }
 }
 
-fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+fn lex_top_level_sql(engine: DbEngine, sql: &str) -> Result<Vec<SqlLexTok>, String> {
+    let bytes = sql.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let allow_nested_block_comment = matches!(engine, DbEngine::Postgres);
+    let allow_hash_comment = matches!(engine, DbEngine::Mysql);
+    let allow_backslash_escape = matches!(engine, DbEngine::Mysql);
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // 单行注释 --
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // MySQL # 单行注释
+        if allow_hash_comment && b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // 块注释 /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut nest = 1usize;
+            while i < bytes.len() && nest > 0 {
+                if allow_nested_block_comment && bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*')
+                {
+                    nest += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    nest -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if nest > 0 {
+                return Err("SQL 存在未闭合的块注释".into());
+            }
+            continue;
+        }
+        // 单引号字符串字面量
+        if b == b'\'' {
+            i += 1;
+            let mut closed = false;
+            while i < bytes.len() {
+                if allow_backslash_escape && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("SQL 存在未闭合的字符串引号".into());
+            }
+            out.push(SqlLexTok {
+                kind: SqlLexKind::Other,
+                depth,
+            });
+            continue;
+        }
+        // 双引号或反引号标识符
+        if b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            let mut ident = String::new();
+            let mut closed = false;
+            while i < bytes.len() {
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        ident.push(quote as char);
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                let ch = sql[i..].chars().next().unwrap_or(' ');
+                ident.push(ch);
+                i += ch.len_utf8();
+            }
+            if !closed {
+                return Err("SQL 存在未闭合的标识符引号".into());
+            }
+            out.push(SqlLexTok {
+                kind: SqlLexKind::QuotedIdent(ident),
+                depth,
+            });
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b == b'.' {
+            out.push(SqlLexTok {
+                kind: SqlLexKind::Dot,
+                depth,
+            });
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            out.push(SqlLexTok {
+                kind: SqlLexKind::Comma,
+                depth,
+            });
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            out.push(SqlLexTok {
+                kind: SqlLexKind::Semicolon,
+                depth,
+            });
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+            {
+                i += 1;
+            }
+            let word = sql[start..i].to_ascii_uppercase();
+            out.push(SqlLexTok {
+                kind: SqlLexKind::Word(word),
+                depth,
+            });
+            continue;
+        }
+        out.push(SqlLexTok {
+            kind: SqlLexKind::Other,
+            depth,
+        });
+        let ch = sql[i..].chars().next().unwrap_or(' ');
+        i += ch.len_utf8();
+    }
+    Ok(out)
 }
 
-fn format_sql_literal(val: &Value) -> String {
+fn resolve_pk_indices(columns: &[String], pk_cols: &[String]) -> Result<Vec<usize>, String> {
+    let mut indices = Vec::with_capacity(pk_cols.len());
+    for pk in pk_cols {
+        let Some(pos) = columns.iter().position(|c| c.eq_ignore_ascii_case(pk)) else {
+            return Err(format!("写前快照缺少主键列 '{pk}'"));
+        };
+        indices.push(pos);
+    }
+    Ok(indices)
+}
+
+fn pk_tuple_key(row: &[Value], pk_indices: &[usize]) -> String {
+    let vals: Vec<&Value> = pk_indices.iter().map(|&idx| &row[idx]).collect();
+    serde_json::to_string(&vals).unwrap_or_default()
+}
+
+pub(crate) fn quote_ident(engine: DbEngine, name: &str) -> String {
+    match engine {
+        DbEngine::Mysql => format!("`{}`", name.replace('`', "``")),
+        DbEngine::Sqlite | DbEngine::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+    }
+}
+
+pub(crate) fn quote_table_name(engine: DbEngine, schema: Option<&str>, table: &str) -> String {
+    match schema.filter(|s| !s.is_empty()) {
+        Some(s) => format!("{}.{}", quote_ident(engine, s), quote_ident(engine, table)),
+        None => quote_ident(engine, table),
+    }
+}
+
+fn format_eq_predicate(engine: DbEngine, col: &str, val: &Value) -> String {
+    let qcol = quote_ident(engine, col);
+    if val.is_null() {
+        format!("{qcol} IS NULL")
+    } else {
+        format!("{qcol} = {}", format_sql_literal(engine, val))
+    }
+}
+
+fn format_sql_literal(engine: DbEngine, val: &Value) -> String {
     match val {
         Value::Null => "NULL".to_owned(),
-        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        Value::Bool(b) => match engine {
+            DbEngine::Sqlite => if *b { "1" } else { "0" }.to_owned(),
+            DbEngine::Mysql | DbEngine::Postgres => if *b { "TRUE" } else { "FALSE" }.to_owned(),
+        },
         Value::Number(n) => n.to_string(),
-        Value::String(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::String(s) => match engine {
+            DbEngine::Mysql => format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''")),
+            DbEngine::Sqlite | DbEngine::Postgres => format!("'{}'", s.replace('\'', "''")),
+        },
         other => format!("'{}'", other.to_string().replace('\'', "''")),
     }
 }

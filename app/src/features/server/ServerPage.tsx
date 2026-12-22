@@ -20,7 +20,11 @@ import type {
   SplitWorkspaceState,
   WorkspaceTab,
 } from "../workspace/workspaceTabs";
-import { sanitizeCommandDraftForPaste } from "./asciicast";
+import {
+  consumeSequencedEvents,
+  sanitizeCommandDraftForPaste,
+  type SequencedEvent,
+} from "./asciicast";
 import { ServiceLogsPanel } from "./ServiceLogsPanel";
 import { SftpPanel } from "./SftpPanel";
 import { XtermTerminal, type XtermTerminalHandle } from "./XtermTerminal";
@@ -31,8 +35,8 @@ export interface ServerPageProps {
   resolvedTheme: ResolvedTheme;
   codeFontSize: number;
   connectionsResource: Resource<ConnectionDetail[]>;
-  ptyEvents: PtyEventPayload[];
-  streamEvents: StreamEventPayload[];
+  ptyEvents: SequencedEvent<PtyEventPayload>[];
+  streamEvents: SequencedEvent<StreamEventPayload>[];
   tunnels: TunnelSessionInfo[];
   pendingSuggestion: TerminalCommandSuggestion | null;
   onSelectTab: (tabId: string) => void;
@@ -65,8 +69,8 @@ interface ServerPaneViewProps {
   resolvedTheme: ResolvedTheme;
   codeFontSize: number;
   connectionsResource: Resource<ConnectionDetail[]>;
-  ptyEvents: PtyEventPayload[];
-  streamEvents: StreamEventPayload[];
+  ptyEvents: SequencedEvent<PtyEventPayload>[];
+  streamEvents: SequencedEvent<StreamEventPayload>[];
   tunnels: TunnelSessionInfo[];
   pendingSuggestion: TerminalCommandSuggestion | null;
   onFocus: () => void;
@@ -117,10 +121,14 @@ function ServerPaneView({
 }: ServerPaneViewProps) {
   const isDesktop = runtime === "desktop";
   const termRef = useRef<XtermTerminalHandle | null>(null);
-  const processedPtyCountRef = useRef(0);
+  const lastPtySeqRef = useRef(0);
+  const ptyEventsRef = useRef(ptyEvents);
+  ptyEventsRef.current = ptyEvents;
 
   const [hostFilter, setHostFilter] = useState("");
   const [ptySession, setPtySession] = useState<PtySessionInfo | null>(null);
+  const ptySessionRef = useRef<PtySessionInfo | null>(null);
+  ptySessionRef.current = ptySession;
   const [ptyFrozenReason, setPtyFrozenReason] = useState<string | null>(null);
   const [ptyError, setPtyError] = useState<string | null>(null);
   const [ptyBusy, setPtyBusy] = useState(false);
@@ -185,19 +193,50 @@ function ServerPaneView({
     (selectedConnection.environment === "prod" ||
       selectedConnection.environment === "unlabeled");
 
-  // 消费来自 Tauri Event 的 PTY 输出、故障冻结告警与会话关闭事件
+  // 标签目标连接或 revision 变更（切主机/改环境/删连接）时关闭本地遗留 PTY 并重置状态，避免孤儿会话阻塞更新重启
+  const lastServerTabKeyRef = useRef<string>(
+    `${tab.connectionId ?? "none"}#${tab.revision}`,
+  );
+  useEffect(() => {
+    const key = `${tab.connectionId ?? "none"}#${tab.revision}`;
+    if (lastServerTabKeyRef.current === key) {
+      return;
+    }
+    lastServerTabKeyRef.current = key;
+    if (
+      ptySessionRef.current &&
+      ptySessionRef.current.session_id !== tab.ptySessionId
+    ) {
+      const oldSid = ptySessionRef.current.session_id;
+      ptySessionRef.current = null;
+      void desktopClient.closePtySession(oldSid).then(() => onRefreshWorkload());
+    }
+    setPtySession(null);
+    setPtyFrozenReason(null);
+    setPtyError(null);
+    setLastClosedSessionId(null);
+    setExecResult(null);
+    setExecError(null);
+    setCaptureFeedback(null);
+  }, [tab.connectionId, tab.revision, tab.ptySessionId, onRefreshWorkload]);
+
+  // 基于严格单调全局序号消费来自 Tauri Event 的 PTY 输出、故障冻结告警与会话关闭事件（滑动窗口裁剪后永不卡死）
   useEffect(() => {
     if (!ptySession) {
       return;
     }
-    const mine = ptyEvents.filter(
+    const { fresh, nextSeq } = consumeSequencedEvents(
+      ptyEvents,
+      lastPtySeqRef.current,
       (ev) => ev.sessionId === ptySession.session_id,
     );
-    if (mine.length <= processedPtyCountRef.current) {
+    if (nextSeq === lastPtySeqRef.current) {
       return;
     }
-    const fresh = mine.slice(processedPtyCountRef.current);
-    processedPtyCountRef.current = mine.length;
+    lastPtySeqRef.current = nextSeq;
+    if (fresh.length === 0) {
+      return;
+    }
 
     for (const ev of fresh) {
       if (ev.kind === "output" && ev.dataBase64) {
@@ -212,6 +251,7 @@ function ServerPaneView({
         const reason = ev.reason ?? "远端已关闭会话";
         termRef.current?.writeNoticeLine(`\r\n[会话结束] ${reason}\r\n`);
         setLastClosedSessionId(ptySession.session_id);
+        ptySessionRef.current = null;
         setPtySession(null);
         onPatchTab({ ptySessionId: null });
         onRefreshWorkload();
@@ -231,6 +271,9 @@ function ServerPaneView({
       setPtyBusy(true);
       setPtyError(null);
       setPtyFrozenReason(null);
+      const currentEvents = ptyEventsRef.current;
+      const baselineSeq =
+        currentEvents.length > 0 ? currentEvents[currentEvents.length - 1].seq : 0;
       const res = await desktopClient.openPtySession({
         connectionId: selectedConnection.ref,
         cols: 100,
@@ -246,7 +289,8 @@ function ServerPaneView({
         setPtyError(res.unavailable ? res.reason : res.error.message);
         return;
       }
-      processedPtyCountRef.current = 0;
+      lastPtySeqRef.current = baselineSeq;
+      ptySessionRef.current = res.data;
       setPtySession(res.data);
       setLastClosedSessionId(res.data.session_id);
       setShowAdmissionDialog(false);
@@ -310,7 +354,11 @@ function ServerPaneView({
       });
       if (!res.ok) {
         if (!res.unavailable && res.error.auditBlocked) onAuditBlocked();
-        setCaptureFeedback(res.unavailable ? res.reason : res.error.message);
+        setCaptureFeedback(
+          `终端截屏脱敏/审计校验未通过，已阻断发送：${
+            res.unavailable ? res.reason : res.error.message
+          }`,
+        );
         return;
       }
       onSendTerminalExcerptToAi(res.data.redacted_text, selectedConnection.name);
@@ -320,7 +368,27 @@ function ServerPaneView({
       onOpenAiSide();
       return;
     }
-    onSendTerminalExcerptToAi(rawExcerpt.slice(-4000), selectedConnection.name);
+    const sanitized = await desktopClient.sanitizeExcerptForAi({
+      connectionId: selectedConnection.ref,
+      sourceKind: "terminal_buffer",
+      rawExcerpt,
+    });
+    if (!sanitized.ok) {
+      if (!sanitized.unavailable && sanitized.error.auditBlocked) onAuditBlocked();
+      setCaptureFeedback(
+        `终端缓冲区脱敏/审计校验未通过，已阻断发送：${
+          sanitized.unavailable ? sanitized.reason : sanitized.error.message
+        }`,
+      );
+      return;
+    }
+    onSendTerminalExcerptToAi(
+      sanitized.data.redactedText,
+      selectedConnection.name,
+    );
+    setCaptureFeedback(
+      `已强脱敏（隐藏 ${sanitized.data.redactionStats.redacted_patterns} 处敏感片段）并写入审计 #${sanitized.data.auditSeq}，已附加到 AI 助手上下文。`,
+    );
     onOpenAiSide();
   }
 
@@ -854,12 +922,13 @@ function ServerPaneView({
             streamEvents={streamEvents}
             onRefreshWorkload={onRefreshWorkload}
             onJumpToAudit={onJumpToAudit}
-            onSendLogsToAi={(excerpt) =>
+            onSendLogsToAi={(excerpt) => {
               onSendTerminalExcerptToAi(
                 excerpt,
                 selectedConnection?.name ?? "SSH 日志",
-              )
-            }
+              );
+              onOpenAiSide();
+            }}
             onAuditBlocked={onAuditBlocked}
           />
         )}

@@ -31,7 +31,8 @@ use crate::dto::{
     ModelProviderViewDto, OpenDbSessionInput, OpenPtySessionInput, OpenStreamSessionInput,
     OpenTunnelSessionInput, PendingApprovalsSnapshotDto, PreviewEnvironmentChangesInput,
     PreviewLegacyImportInput, PtyRecordingContentDto, ResizePtySessionInput, ResolveApprovalInput,
-    ResolvedApprovalRecordDto, RuntimeStatusDto, SaveModelProviderInput, SessionAuditSearchInput,
+    ResolvedApprovalRecordDto, RuntimeStatusDto, SanitizeExcerptForAiInput,
+    SanitizedExcerptForAiDto, SaveModelProviderInput, SessionAuditSearchInput,
     SessionIntegrityReportDto, SetConnectionEnvironmentInput, SetConnectionSecretInput,
     SshConfigPreviewInput, SshConfigPreviewResponse, StartAgentRunInput, StopAgentRunInput,
     UpdateConnectionInput, VerifyAuditAnchorInput, WritePtySessionInput,
@@ -361,6 +362,14 @@ pub async fn capture_terminal_for_ai(
     input: CaptureTerminalForAiInput,
 ) -> Result<TerminalCaptureForAi, AppError> {
     state.backend().capture_terminal_for_ai(input).await
+}
+
+#[tauri::command]
+pub async fn sanitize_excerpt_for_ai(
+    state: State<'_, AppState>,
+    input: SanitizeExcerptForAiInput,
+) -> Result<SanitizedExcerptForAiDto, AppError> {
+    state.backend().sanitize_excerpt_for_ai(input).await
 }
 
 #[tauri::command]

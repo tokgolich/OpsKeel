@@ -44,6 +44,10 @@ export function DatabaseExportModal({
     if (runtime !== "desktop" || !sql.trim()) {
       return;
     }
+    if (format === "sql" && !tableName.trim()) {
+      setError("SQL INSERT 格式导出必须填写目标表名（table_name）。");
+      return;
+    }
     setBusy(true);
     setError(null);
     const res = await desktopClient.invokeCapability({
@@ -189,11 +193,14 @@ export function DatabaseExportModal({
 
         {format === "sql" && (
           <label className="ok-field">
-            <span>SQL 目标表名（可选）</span>
+            <span>SQL 目标表名（必填）*</span>
             <input
               type="text"
               value={tableName}
-              onChange={(e) => setTableName(e.target.value)}
+              onChange={(e) => {
+                setTableName(e.target.value);
+                setError(null);
+              }}
               placeholder="例如 orders"
             />
           </label>

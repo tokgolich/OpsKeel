@@ -1980,3 +1980,375 @@ async fn e2e_t034_legacy_importers_audit_anchor_and_mcp_write_grants() {
 
     backend.shutdown().await;
 }
+
+/// T034 回归测试 1（对应审查 #2）：通用摘录脱敏送 AI 强制经 `opskeel-redact` 脱敏裁剪并写入主审计哈希链，
+/// 明文凭据绝不进入返回值或审计库，且内部能力 `session.sanitize_excerpt_for_ai` 永不暴露给 MCP 与内置 Agent。
+#[tokio::test]
+async fn regression_t034_sanitize_excerpt_for_ai_redacts_secrets_and_audits() {
+    let sandbox = TempSandbox::new();
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-sanitize",
+            DispatcherConfig::default(),
+            None,
+        )
+        .await
+        .expect("初始化 DesktopBackend 失败"),
+    );
+
+    let ssh_conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "sandbox-log-host".to_owned(),
+            kind: ConnectionKind::Ssh,
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(22),
+            database: None,
+            username: Some("ops".to_owned()),
+            file_path: None,
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .expect("创建测试 SSH 连接失败");
+
+    let secret_bearer = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0In0.sigSECRET999";
+    let secret_key = "sk-proj-TestSecretKeyValue998877665544332211";
+    let raw_log = format!(
+        "2026-12-22 ERROR auth failed Authorization: Bearer {secret_bearer}\n\
+         config dump api_key={secret_key} password=SuperSecretDbPass!2026\n"
+    );
+
+    let out = backend
+        .sanitize_excerpt_for_ai(crate::dto::SanitizeExcerptForAiInput {
+            connection_id: Some(ssh_conn.connection_ref.clone()),
+            source_kind: "service_log".to_owned(),
+            raw_excerpt: raw_log,
+        })
+        .await
+        .expect("sanitize_excerpt_for_ai 应成功脱敏并写主审计");
+
+    assert!(out.audit_seq > 0, "必须成功写入主审计并返回序号");
+    assert!(
+        !out.redacted_text.contains(secret_bearer),
+        "脱敏输出绝不能泄露 Bearer JWT 原文：{}",
+        out.redacted_text
+    );
+    assert!(
+        !out.redacted_text.contains(secret_key),
+        "脱敏输出绝不能泄露 API Key 原文：{}",
+        out.redacted_text
+    );
+    assert!(
+        !out.redacted_text.contains("SuperSecretDbPass!2026"),
+        "脱敏输出绝不能泄露明文密码：{}",
+        out.redacted_text
+    );
+    assert!(out.redaction_stats.value_redactions >= 1);
+
+    // 验证主审计库可按 invocation_id 查到该记录，且审计载荷及磁盘文件均不含任何明文凭据
+    let audit_page = backend
+        .search_audit(AuditSearchInput {
+            capability: Some(crate::backend_sessions::CAP_SESSION_SANITIZE_EXCERPT_AI.to_owned()),
+            limit: Some(10),
+            ..AuditSearchInput::default()
+        })
+        .await
+        .expect("检索主审计失败");
+    assert!(
+        audit_page
+            .records
+            .iter()
+            .any(|r| r.invocation_id.to_string() == out.invocation_id),
+        "主审计应记录 sanitize_excerpt_for_ai 调用"
+    );
+    let audit_bytes = std::fs::read(sandbox.path("audit.sqlite")).expect("读取审计库文件失败");
+    assert!(
+        !audit_bytes
+            .windows(secret_key.len())
+            .any(|w| w == secret_key.as_bytes()),
+        "主审计 SQLite 文件中绝不能出现任何明文 API Key"
+    );
+
+    // 验证 MCP 与内置 Agent 均不可见也不可授权该内部能力
+    let mcp_overview = backend.list_mcp_grants(ListMcpGrantsInput::default());
+    assert!(
+        !mcp_overview
+            .visible_capabilities
+            .iter()
+            .any(|c| c.id == crate::backend_sessions::CAP_SESSION_SANITIZE_EXCERPT_AI)
+    );
+    let agent_tools = opskeel_agent::build_agent_tools(backend.dispatcher(), None);
+    assert!(
+        !agent_tools.iter().any(|t| t.capability_id.as_str()
+            == crate::backend_sessions::CAP_SESSION_SANITIZE_EXCERPT_AI)
+    );
+
+    backend.shutdown().await;
+}
+
+/// T034 回归测试 2（对应审查 #6）：ADR-001 合规 `DbSession` 回滚 SQL 草稿（MySQL 反引号与 `schema.table`、
+/// `DELETE` 带 `WHERE NOT EXISTS` 含 MySQL `FROM DUAL`、拒绝复杂多表/无 `WHERE`/`LIMIT`/无主键表、
+/// 校验实际 `rows_affected == 0` 与预览行数失配）。
+#[tokio::test]
+async fn regression_t034_db_session_rollback_draft_adr001_mysql_dialect_and_rows_check() {
+    use crate::backend_sessions::{build_session_rollback_draft, parse_simple_dml_target};
+    use opskeel_core::{Preview, PreviewDetail, Value};
+    use opskeel_dispatch::DbEngine;
+
+    // 1. 严格拒绝复杂多表 JOIN / UPDATE ... FROM / DELETE ... USING / 顶层 LIMIT / 无 WHERE / 多语句
+    for bad_sql in [
+        "UPDATE orders SET status = 'done'",
+        "DELETE FROM orders",
+        "UPDATE orders o JOIN users u ON o.uid = u.id SET o.status = 'x' WHERE u.id = 1",
+        "UPDATE orders SET status = 'x' FROM users WHERE orders.uid = users.id",
+        "DELETE FROM orders USING users WHERE orders.uid = users.id",
+        "DELETE FROM orders WHERE id > 0 LIMIT 5",
+        "UPDATE orders SET status = 'x' WHERE id = 1; DROP TABLE orders;",
+    ] {
+        assert!(
+            parse_simple_dml_target(DbEngine::Mysql, bad_sql).is_err(),
+            "应拒绝不安全/复杂 DML：{bad_sql}"
+        );
+    }
+
+    // 2. MySQL DELETE：反引号 + schema.table 拆段 + FROM DUAL + WHERE NOT EXISTS 主键并发防覆盖
+    let delete_preview = Preview {
+        summary: "预计删除 1 行".into(),
+        affected: Some(1),
+        detail: PreviewDetail::RowSample {
+            columns: vec!["id".into(), "name".into(), "note".into()],
+            before: vec![vec![json!(7), json!("alice"), Value::Null]],
+            after: vec![],
+        },
+    };
+    let mysql_del = build_session_rollback_draft(
+        DbEngine::Mysql,
+        "DELETE FROM `shop`.`orders` WHERE `id` = 7;",
+        &["id".to_owned()],
+        Some(&delete_preview),
+        false,
+        Some(1),
+    );
+    assert!(mysql_del.available, "MySQL 单表主键 DELETE 应生成回滚草稿");
+    assert_eq!(
+        mysql_del.statements[0],
+        "INSERT INTO `shop`.`orders` (`id`, `name`, `note`) SELECT 7, 'alice', NULL FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `shop`.`orders` WHERE `id` = 7);"
+    );
+
+    // 3. Postgres DELETE：双引号 + schema.table 拆段 + 无 FROM DUAL + WHERE NOT EXISTS
+    let pg_del = build_session_rollback_draft(
+        DbEngine::Postgres,
+        "DELETE FROM public.orders WHERE id = 7",
+        &["id".to_owned()],
+        Some(&delete_preview),
+        false,
+        Some(1),
+    );
+    assert!(pg_del.available);
+    assert_eq!(
+        pg_del.statements[0],
+        "INSERT INTO \"public\".\"orders\" (\"id\", \"name\", \"note\") SELECT 7, 'alice', NULL WHERE NOT EXISTS (SELECT 1 FROM \"public\".\"orders\" WHERE \"id\" = 7);"
+    );
+
+    // 4. 真实影响 0 行 或 与预览行数失配 或 无主键表：一律返回 available = false
+    let zero_rows = build_session_rollback_draft(
+        DbEngine::Sqlite,
+        "DELETE FROM orders WHERE id = 7",
+        &["id".to_owned()],
+        Some(&delete_preview),
+        false,
+        Some(0),
+    );
+    assert!(!zero_rows.available);
+    assert!(zero_rows.statements.is_empty());
+
+    let mismatch_rows = build_session_rollback_draft(
+        DbEngine::Sqlite,
+        "DELETE FROM orders WHERE id = 7",
+        &["id".to_owned()],
+        Some(&delete_preview),
+        false,
+        Some(2),
+    );
+    assert!(!mismatch_rows.available);
+    assert!(mismatch_rows.statements.is_empty());
+
+    let no_pk = build_session_rollback_draft(
+        DbEngine::Sqlite,
+        "DELETE FROM orders WHERE id = 7",
+        &[],
+        Some(&delete_preview),
+        false,
+        Some(1),
+    );
+    assert!(!no_pk.available);
+
+    // 5. 端到端真实 SQLite DbSession：无主键表更新 & 影响 0 行更新 均严拒生成误导草稿
+    let sandbox = TempSandbox::new();
+    let sqlite_path = sandbox.path("rollback_guard.sqlite");
+    let pool = sqlx::SqlitePool::connect_with(
+        sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&sqlite_path)
+            .create_if_missing(true),
+    )
+    .await
+    .unwrap();
+    sqlx::query("CREATE TABLE with_pk (id INTEGER PRIMARY KEY, val TEXT NOT NULL);")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO with_pk (id, val) VALUES (1, 'v1');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE no_pk_tbl (code TEXT NOT NULL, val TEXT NOT NULL);")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO no_pk_tbl (code, val) VALUES ('k1', 'v1');")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-rollback-guard",
+            DispatcherConfig::default(),
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "dev-rollback-sqlite".to_owned(),
+            kind: ConnectionKind::Sqlite,
+            host: None,
+            port: None,
+            database: None,
+            username: None,
+            file_path: Some(sqlite_path.to_string_lossy().into_owned()),
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .set_connection_environment(SetConnectionEnvironmentInput {
+            connection_id: conn.connection_ref.clone(),
+            target: Environment::Dev,
+        })
+        .await
+        .unwrap();
+
+    let sess = backend
+        .open_db_session(OpenDbSessionInput {
+            connection_id: conn.connection_ref.clone(),
+            mode: Some(DbSessionMode::ReadWrite),
+            idle_timeout_ms: None,
+        })
+        .await
+        .unwrap();
+    let sid = sess.session_id.to_string();
+
+    // 无主键表更新：必须标为不可自动生成可靠回滚 SQL
+    let no_pk_exec = backend
+        .db_session_execute(DbSessionExecuteInput {
+            session_id: sid.clone(),
+            sql: "UPDATE no_pk_tbl SET val = 'v2' WHERE code = 'k1'".to_owned(),
+            timeout_ms: None,
+        })
+        .await
+        .unwrap();
+    assert!(!no_pk_exec.rollback_draft.available);
+    assert!(no_pk_exec.rollback_draft.message.contains("无主键"));
+
+    // 影响 0 行更新：必须标为不可用（不生成误导草稿）
+    let zero_exec = backend
+        .db_session_execute(DbSessionExecuteInput {
+            session_id: sid.clone(),
+            sql: "UPDATE with_pk SET val = 'v9' WHERE id = 999999".to_owned(),
+            timeout_ms: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(zero_exec.result.rows_affected, 0);
+    assert!(!zero_exec.rollback_draft.available);
+    assert!(zero_exec.rollback_draft.statements.is_empty());
+
+    // 主键表 DELETE：应生成带 WHERE NOT EXISTS 的补偿草稿
+    let del_exec = backend
+        .db_session_execute(DbSessionExecuteInput {
+            session_id: sid.clone(),
+            sql: "DELETE FROM with_pk WHERE id = 1".to_owned(),
+            timeout_ms: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(del_exec.result.rows_affected, 1);
+    assert!(del_exec.rollback_draft.available);
+    assert!(del_exec.rollback_draft.statements[0].contains("WHERE NOT EXISTS"));
+
+    backend.close_db_session(&sid).await.unwrap();
+    backend.shutdown().await;
+}
+
+/// T034 回归测试 3（对应审查 #7）：PTY 事件转发器在收到 `RecordingFrozen` 后绝不提前退出，
+/// 紧随其后的 `Closed { reason, recording_summary }` 终态事件必须完整到达前端回调。
+#[tokio::test]
+async fn regression_t034_pty_forwarder_delivers_closed_after_recording_frozen() {
+    use crate::backend_sessions::spawn_pty_event_forwarder;
+    use opskeel_dispatch::{PtySessionEvent, RecordingSummary};
+
+    let (tx, rx) = tokio::sync::broadcast::channel::<PtySessionEvent>(16);
+    let captured = Arc::new(std::sync::Mutex::new(
+        Vec::<crate::dto::PtyEventPayloadDto>::new(),
+    ));
+    let captured_clone = Arc::clone(&captured);
+
+    let handle = spawn_pty_event_forwarder(
+        "sess-freeze-test".to_owned(),
+        rx,
+        Some(Arc::new(move |dto| {
+            captured_clone.lock().unwrap().push(dto);
+        })),
+    );
+
+    tx.send(PtySessionEvent::Output(b"hello".to_vec())).unwrap();
+    tx.send(PtySessionEvent::RecordingFrozen {
+        reason: "disk full".to_owned(),
+    })
+    .unwrap();
+    tx.send(PtySessionEvent::Closed {
+        reason: "recording frozen shutdown".to_owned(),
+        recording_summary: Some(RecordingSummary {
+            recording_path: PathBuf::from("test.cast"),
+            sha256_hex: "deadbeef".to_owned(),
+            duration_ms: 120,
+            bytes_written: 64,
+            record_stdin: false,
+        }),
+    })
+    .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), handle)
+        .await
+        .expect("转发任务应在收到 Closed 后及时退出")
+        .unwrap();
+
+    let events = captured.lock().unwrap();
+    assert_eq!(
+        events.len(),
+        3,
+        "必须完整转发 Output + RecordingFrozen + Closed 全部 3 条事件"
+    );
+    assert_eq!(events[0].kind, "output");
+    assert_eq!(events[1].kind, "recording_frozen");
+    assert_eq!(events[2].kind, "closed");
+    assert!(events[2].recording_summary.is_some());
+}

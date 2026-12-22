@@ -232,6 +232,9 @@ impl DesktopBackend {
 
         let agent_store = Arc::new(AgentStore::new(providers_path, use_memory_secrets));
 
+        // 幂等注册桌面端人工专用脱敏摘录审计能力（`session.*` 前缀，对 MCP 与内置 Agent 均永久不可见且禁止授权）。
+        crate::backend_sessions::register_desktop_sanitize_capability(&dispatcher);
+
         Self {
             dispatcher,
             device_id,

@@ -7,6 +7,13 @@ import {
   type RuntimeKind,
 } from "../../bridge";
 import { Icon } from "../../shell";
+import {
+  buildRedisScanParams,
+  formatRedisGetDisplay,
+  formatRedisTtlLabel,
+  type RedisKeyDetailDto,
+  type RedisScanResultDto,
+} from "./redisUtils";
 
 export interface RedisPanelProps {
   runtime: RuntimeKind;
@@ -19,29 +26,6 @@ export interface RedisPanelProps {
 
 type RedisSubTab = "keys" | "command" | "diagnostics";
 type RedisDecodeMode = "auto" | "raw" | "json" | "gzip" | "base64";
-
-interface RedisScanResult {
-  keys: string[];
-  next_cursor: string;
-  finished: boolean;
-  truncated: boolean;
-  iterations: number;
-  count_applied: number;
-  duration_ms: number;
-}
-
-interface RedisKeyDetail {
-  key: string;
-  exists?: boolean;
-  key_type?: string;
-  ttl_seconds?: number | null;
-  decoded_as?: string;
-  value?: unknown;
-  raw_bytes?: number;
-  truncated?: boolean;
-  note?: string;
-  [k: string]: unknown;
-}
 
 function splitCommandArgs(input: string): string[] {
   const args: string[] = [];
@@ -84,13 +68,13 @@ export function RedisPanel({
 }: RedisPanelProps) {
   const [subTab, setSubTab] = useState<RedisSubTab>("keys");
 
-  // SCAN 状态
+  // SCAN 状态（cursor 与 next_cursor 严格为后端 u64 整数）
   const [pattern, setPattern] = useState("*");
   const [scanCount, setScanCount] = useState("100");
-  const [cursor, setCursor] = useState("0");
+  const [cursor, setCursor] = useState<number>(0);
   const [scanLoading, setScanLoading] = useState(false);
   const [scanError, setScanError] = useState<string | null>(null);
-  const [scanResult, setScanResult] = useState<RedisScanResult | null>(null);
+  const [scanResult, setScanResult] = useState<RedisScanResultDto | null>(null);
   const [lastInvocationId, setLastInvocationId] = useState<string | null>(null);
 
   // GET 详情状态
@@ -98,7 +82,7 @@ export function RedisPanel({
   const [decodeMode, setDecodeMode] = useState<RedisDecodeMode>("auto");
   const [keyLoading, setKeyLoading] = useState(false);
   const [keyError, setKeyError] = useState<string | null>(null);
-  const [keyDetail, setKeyDetail] = useState<RedisKeyDetail | null>(null);
+  const [keyDetail, setKeyDetail] = useState<RedisKeyDetailDto | null>(null);
 
   // 受控 redis.command
   const [commandInput, setCommandInput] = useState("PING");
@@ -118,22 +102,22 @@ export function RedisPanel({
 
   const isDesktop = runtime === "desktop";
 
-  async function runScan(nextCursor = "0", append = false) {
+  async function runScan(nextCursor = 0, append = false) {
     if (!isDesktop || !connection) {
       return;
     }
     setScanLoading(true);
     setScanError(null);
-    const countNum = Math.max(10, Math.min(1000, Number(scanCount) || 100));
+    const params = buildRedisScanParams({
+      cursor: nextCursor,
+      pattern,
+      count: Number(scanCount) || 100,
+      maxKeys: 500,
+    });
     const res = await desktopClient.invokeCapability({
       capabilityId: "redis.scan",
       targetId: connection.ref,
-      params: {
-        cursor: nextCursor,
-        pattern: pattern.trim() || "*",
-        count: countNum,
-        max_keys: 500,
-      },
+      params: { ...params },
       timeoutMs: 15_000,
     });
     setScanLoading(false);
@@ -146,15 +130,20 @@ export function RedisPanel({
     }
     setLastInvocationId(res.data.invocationId);
     if (res.data.output.body.type === "json") {
-      const parsed = res.data.output.body.value as RedisScanResult;
-      setCursor(parsed.next_cursor ?? "0");
+      const parsed = res.data.output.body.value as RedisScanResultDto;
+      const numericCursor =
+        typeof parsed.next_cursor === "number" && Number.isFinite(parsed.next_cursor)
+          ? parsed.next_cursor
+          : 0;
+      setCursor(numericCursor);
       setScanResult((prev) =>
         append && prev
           ? {
               ...parsed,
+              next_cursor: numericCursor,
               keys: Array.from(new Set([...prev.keys, ...(parsed.keys ?? [])])),
             }
-          : parsed,
+          : { ...parsed, next_cursor: numericCursor },
       );
     }
   }
@@ -185,7 +174,7 @@ export function RedisPanel({
     }
     setLastInvocationId(res.data.invocationId);
     if (res.data.output.body.type === "json") {
-      setKeyDetail(res.data.output.body.value as RedisKeyDetail);
+      setKeyDetail(res.data.output.body.value as RedisKeyDetailDto);
     }
   }
 
@@ -357,12 +346,12 @@ export function RedisPanel({
                 type="button"
                 className="ok-btn ok-btn--primary ok-btn--sm"
                 disabled={!isDesktop || scanLoading}
-                onClick={() => void runScan("0", false)}
+                onClick={() => void runScan(0, false)}
               >
                 <Icon name="Play" size={13} />
                 <span>{scanLoading ? "扫描中…" : "分批 SCAN"}</span>
               </button>
-              {scanResult && !scanResult.finished && cursor !== "0" && (
+              {scanResult && !scanResult.finished && cursor !== 0 && (
                 <button
                   type="button"
                   className="ok-btn ok-btn--secondary ok-btn--sm"
@@ -432,13 +421,7 @@ export function RedisPanel({
                   )}
                   {keyDetail && (
                     <span className="ok-tag ok-tag--muted">
-                      TTL:{" "}
-                      {keyDetail.ttl_seconds === null ||
-                      keyDetail.ttl_seconds === undefined
-                        ? "—"
-                        : keyDetail.ttl_seconds < 0
-                          ? `${keyDetail.ttl_seconds}（永不过期/无）`
-                          : `${keyDetail.ttl_seconds}s`}
+                      TTL: {formatRedisTtlLabel(keyDetail.ttl_secs)}
                     </span>
                   )}
                 </div>
@@ -483,27 +466,28 @@ export function RedisPanel({
                       <Icon name="TriangleAlert" size={15} />
                       <span>{keyError}</span>
                     </div>
-                  ) : keyDetail ? (
-                    <>
-                      {keyDetail.decoded_as && (
-                        <div className="ok-row">
-                          <span className="ok-tag ok-tag--green">
-                            解码方式：{String(keyDetail.decoded_as)}
-                          </span>
-                          {keyDetail.truncated && (
+                  ) : keyDetail ? (() => {
+                    const display = formatRedisGetDisplay(keyDetail);
+                    return (
+                      <>
+                        <div className="ok-row ok-wrap-gap">
+                          {display.decodedAs && (
+                            <span className="ok-tag ok-tag--green">
+                              解码 / 结构：{display.decodedAs}
+                            </span>
+                          )}
+                          {display.truncated && (
                             <span className="ok-tag ok-tag--amber">
-                              值已按体量上限截断
+                              值已按体量或条目上限截断
                             </span>
                           )}
                         </div>
-                      )}
-                      <pre className="ok-license-pre ok-max-h-420">
-                        {typeof keyDetail.value === "string"
-                          ? keyDetail.value
-                          : JSON.stringify(keyDetail, null, 2)}
-                      </pre>
-                    </>
-                  ) : (
+                        <pre className="ok-license-pre ok-max-h-420">
+                          {display.bodyText}
+                        </pre>
+                      </>
+                    );
+                  })() : (
                     <p className="ok-muted ok-small">
                       点击任意键后可在此切换 <code>JSON / Gzip / Base64 / 原文</code> 解码展示。
                     </p>

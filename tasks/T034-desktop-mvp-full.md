@@ -50,6 +50,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在独立分支 `agent/antigravity/T034` 完成桌面端 v0.1-beta/v0.1.x 全量 9 入口真实联调（Rust 受控会话/内置 Agent/BYOK/老工具导入/审计外部锚点与缺口检查/MCP 单连接写授权、前端跨连接多标签与左右分屏/SQL 事务与回滚草稿/10 万行虚拟表与行编辑/Redis 全功能/xterm.js 交互终端与录像回放/SFTP 写前 Diff/端口转发/实时日志流/AI 助手与侧栏/活跃会话防误重启），全套 10 项交付门禁与性能基准全绿，详见 `outputs/T034/acceptance-run.txt`，待 Reviewer 复核。
+- 2026-12-22｜antigravity｜完成 `@reviewer-2`（#118）全部 7 项阻塞缺陷与 3 项非阻塞建议修复（单调事件序号消费、非 PTY 终端/日志后端强制脱敏审计 `sanitize_excerpt_for_ai`、Redis `u64` cursor/`ttl_secs`/`payload` 对齐、SFTP 截断文件只读禁写、关标签/改环境/删连接孤儿会话清理、`DbSession` 回滚草稿 ADR-001 合规/MySQL 方言/实际行数核对、PTY 冻结后继续转发 `Closed` 事件，以及设置页文案/SQL 导出表名校验/JWT-PEM-AK 脱敏），新增 3 个 Rust 与 4 个前端回归测试，全套 10 项交付门禁再次全绿（workspace `457 passed`，前端 `31+10 passed`），详见 `outputs/T034/acceptance-run.txt`，提请复审。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

@@ -1,6 +1,6 @@
 # T034 桌面端 v0.1-beta / v0.1.x 全量 9 入口真实联调 — 验收实跑记录
 
-- 执行日期：2026-12-22
+- 执行日期：2026-12-22（含 `@reviewer-2` #118 审查缺陷全量修复复测）
 - 开发分支：`agent/antigravity/T034`（基于 `main` Commit `7057afe`）
 - 本机环境：macOS（Apple Silicon / Darwin）
 - 无私钥构建环境变量：`env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
@@ -12,7 +12,7 @@
 1. **`app/package-lock.json` 纯官方源校验**
    - 检查规则：全部 `packages[*].resolved` 必须以 `https://registry.npmjs.org/` 开头，0 镜像 URL。
    - 新增前端依赖（T002 批准，MIT 协议）：`@xterm/xterm@6.0.0`、`@xterm/addon-fit@0.11.0`。
-   - 结果：`PASS`（`total_packages=88`, `non_official_resolved=0`）。
+   - 结果：`PASS`（`resolved_count=87`, `non_official=0`）。
 
 2. **`npm --prefix app run typecheck`**
    - 执行：`tsc -b`
@@ -22,13 +22,13 @@
    - 执行：`node --test src/updater/__tests__/controller.test.mjs`
    - 结果：`PASS`（10 passed, 0 failed）。
 
-4. **前端单测与性能基准测试**
+4. **前端单测、审查回归与性能基准测试**
    - 执行：`node --test app/src/shell/__tests__/shell.test.mjs app/src/bridge/__tests__/bridge.test.mjs app/src/features/__tests__/t034.test.mjs`
-   - 结果：`PASS`（27 passed, 0 failed；涵盖 Shell 布局与快捷键、Bridge 防串数据与降级、跨连接多标签与左右分屏状态隔离、`useUpdater.canRestart` 活跃工作态保护、结果集脱敏格式化、`asciicast` v2 回放切片、SFTP 统一 Diff、ADR-002 无换行草稿净化以及两项性能基准）。
+   - 结果：`PASS`（31 passed, 0 failed；涵盖 Shell 布局与快捷键、Bridge 防串数据与降级、跨连接多标签与左右分屏状态隔离、`useUpdater.canRestart` 活跃工作态保护、结果集脱敏格式化含 JWT/PEM/AK、Redis `SCAN`/`GET` 契约校验、流式事件单调序号窗口消费、关标签/改环境/删连接孤儿会话收集、`asciicast` v2 回放切片、SFTP 统一 Diff、ADR-002 无换行草稿净化以及两项性能基准）。
 
 5. **`npm --prefix app run build`**
    - 执行：`tsc -b && vite build`
-   - 结果：`PASS`（79 modules transformed，产出 `dist/index.html`、`dist/assets/index-*.css`、`dist/assets/index-*.js`，耗时 ~413ms）。
+   - 结果：`PASS`（80 modules transformed，产出 `dist/index.html`、`dist/assets/index-*.css`、`dist/assets/index-*.js`，耗时 ~94ms）。
 
 6. **`cargo fmt --all --check`**
    - 结果：`PASS`（0 diff）。
@@ -37,14 +37,14 @@
    - 结果：`PASS`（0 warnings, 0 errors；全改动范围 0 `unsafe`、0 `#[allow]`）。
 
 8. **`cargo test --locked --workspace`**
-   - 结果：`PASS`（全 workspace 共计 `454 passed; 0 failed; 3 ignored`；其中 `opskeel-app` 17/17 passed，`xtask` 6/6 passed，含 4 项 T034 新增端到端测试覆盖 DbSession 事务/SAVEPOINT/回滚草稿、PTY 准入与防路径穿越读取录像、内置 Agent 本机 `127.0.0.1` Mock HTTP 与 BYOK 零密钥泄露、5 类老工具导入/审计外部锚点/MCP 单连接写授权与永禁拦截）。
+   - 结果：`PASS`（全 workspace 共计 `457 passed; 0 failed; 3 ignored`；其中 `opskeel-app` 20/20 passed，`xtask` 6/6 passed，含 4 项 T034 核心端到端测试及 3 项审查缺陷 Rust 回归测试：`regression_t034_sanitize_excerpt_for_ai_redacts_secrets_and_audits`、`regression_t034_db_session_rollback_draft_adr001_mysql_dialect_and_rows_check`、`regression_t034_pty_forwarder_delivers_closed_after_recording_frozen`）。
 
 9. **`cargo run --locked -p xtask -- check-deps`**
    - 结果：`PASS`（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`；`opskeel-app` 允许内部依赖为 `["opskeel-core", "opskeel-dispatch", "opskeel-agent", "opskeel-mcp"]`，仍严格禁止 `opskeel-caps`、`opskeel-conn`、`opskeel-vault`）。
 
 10. **无签名私钥桌面端调试构建**
     - 执行：`env -u TAURI_SIGNING_PRIVATE_KEY -u TAURI_SIGNING_PRIVATE_KEY_PASSWORD npm --prefix app run tauri -- build --debug --no-bundle`
-    - 结果：`PASS`（编译耗时 21.87s，成功生成 `target/debug/opskeel-app`）。
+    - 结果：`PASS`（编译耗时 18.37s，成功生成 `target/debug/opskeel-app`）。
 
 ---
 
@@ -54,26 +54,44 @@
 - 测试样本：100,000 行 × 6 列结果集，连续 2,000 次全区间 `scrollTop` 拖拽采样（视口 480px、行高 32px、overscan 10）。
 - 实测指标：
   - 单帧最大 DOM 渲染行数：`35` 行（严格 O(1) 有界）
-  - 2,000 次连续滚动切片总耗时：`0.40 ms`（单帧平均 `0.0002 ms`）
-  - 100,000 行指定列本地快筛耗时：`2.22 ms`
-  - 100,000 行全列（6 列）本地快筛耗时：`8.03 ms`
+  - 2,000 次连续滚动切片总耗时：`0.45 ms`（单帧平均 `0.0002 ms`）
+  - 100,000 行指定列本地快筛耗时：`2.63 ms`
+  - 100,000 行全列（6 列）本地快筛耗时：`8.48 ms`
 
 ### 2. 终端高频输出吞吐合流器 + Base64 UTF-8 解码（macOS 本机实测）
 - 测试样本：50,000 个高频 PTY ANSI 输出块（共 4,150,000 字符 / ~3.96 MiB），经 `decodeBase64ToUtf8` + `createTerminalOutputBatcher(65_536)` 合流。
 - 实测指标：
-  - 总耗时：`15.77 ms`
-  - 解码与合流吞吐：`250.90 MB/s`
+  - 总耗时：`17.28 ms`
+  - 解码与合流吞吐：`229.05 MB/s`
   - 提交给 xterm 渲染批次：`64` 批（将 50,000 碎块压缩 **781×**，大幅降低 WebView 重绘开销）
 
 > **跨平台复核说明**：以上为本机 macOS（Apple Silicon）实测基线；**Linux WebKitGTK 待实机复核**（含 xterm.js Canvas/DOM 帧率与超大滚动区域实际体感）。
 
 ---
 
-## 三、安全红线与写入边界核验
+## 三、`@reviewer-2`（#118）审查缺陷逐项修复与回归验证
+
+### 阻塞缺陷（7/7 已修复并附回归测试）
+1. **缺陷 #1（PTY / Stream 滑动窗口长度游标卡死）**：引入 `SequencedEvent<T>`、`appendSequencedEvent`、`consumeSequencedEvents`，在 `App.tsx` 为 `ptyEvents` / `streamEvents` 分配单调递增全局 `seq`，在 `ServerPage.tsx` 与 `ServiceLogsPanel.tsx` 按 `seq > lastSeq` 增量消费（打开会话前捕获 `baselineSeq` 防丢首包）。前端回归测试覆盖 2,000 条连续事件（窗口裁至 800）及 `recording_frozen`/`closed` 终态。
+2. **缺陷 #2（非 PTY 终端缓冲区与服务日志未经脱敏审计直接送 AI）**：新增后端受控命令 `sanitize_excerpt_for_ai`（内部注册仅人工可用且前缀 `session.` 永禁 MCP/Agent 的 `session.sanitize_excerpt_for_ai` 能力，强制先经 `opskeel_dispatch::Redactor` 脱敏裁剪再经 `Dispatcher::invoke` 写主审计链，审计失败阻断返回且明文绝不落审计）；`ServerPage.tsx` 移除未脱敏回退，`ServiceLogsPanel.tsx` 送 AI 必走该命令。附 Rust 回归测试 `regression_t034_sanitize_excerpt_for_ai_redacts_secrets_and_audits`。
+3. **缺陷 #3（Redis `SCAN` 参数类型与 `GET` 字段错配）**：新增 `redisUtils.ts` 并修正 `RedisPanel.tsx`，`cursor`/`next_cursor` 严格采用 JSON `number` (`u64`)，`ttl_secs` 与 `payload`（`string`/`hash`/`list`/`set`/`zset`/`stream`/`none`）与后端 `opskeel-caps::redis_caps` 契约完全对齐。附前端回归测试。
+4. **缺陷 #4（SFTP >256 KiB 截断文件直接写回覆盖数据丢失）**：`SftpPanel.tsx` 同时检测 `res.data.truncated` 与 `body.truncated`，截断时展示红色只读告警横幅、设置 `<textarea readOnly />`、禁用写前 Diff 与保存按钮并在提交函数硬守卫拦截。
+5. **缺陷 #5（关标签 / 连接改环境 / 删连接遗留孤儿 `DbSession` / `PtySession` / `StreamSession`）**：新增 `collectTabSessions` / `collectOrphanedSessionsOnSync`，在 `App.tsx`（含连接清空为 `"empty"` 场景）、`DatabasePage.tsx`、`ServerPage.tsx` 与 `ServiceLogsPanel.tsx` 全链路同步关闭失效后端会话并刷新 `activeWorkload`。附前端回归测试。
+6. **缺陷 #6（`DbSession` 回滚 SQL 草稿不符 ADR-001 且缺 MySQL 方言与实际行数核对）**：重构 `backend_sessions.rs` 词法/语法校验与方言引号（MySQL 反引号 + `FROM DUAL`、PG/SQLite 双引号）、`db.schema` 主键探测（拒视图与无主键表）、`DELETE` 改为 ADR-001 §2.3 #2 的 `INSERT INTO ... SELECT ... WHERE NOT EXISTS (...)`、`UPDATE` 按 PK 元组配对并核对变更列执行后值、严格拒绝多语句/JOIN/LIMIT/RETURNING/无 WHERE 及执行后 `rows_affected` 异常不匹配。附 Rust 回归测试 `regression_t034_db_session_rollback_draft_adr001_mysql_dialect_and_rows_check`。
+7. **缺陷 #7（PTY 事件转发器在 `RecordingFrozen` 后提前 `break` 丢弃 `Closed`）**：抽取 `spawn_pty_event_forwarder` 并移除 `RecordingFrozen` 分支的 `break`，确保冻结后仍持续转发后续 `Closed` 事件与状态更新。附 Rust 回归测试 `regression_t034_pty_forwarder_delivers_closed_after_recording_frozen`。
+
+### 非阻塞建议（3/3 已顺手修复）
+1. **设置页遗留 Alpha 占位文案**：`SettingsPage.tsx` 三处「待 db.query 接入」「待终端会话接入」「待接入查询服务」已更新为真实「已生效」状态说明。
+2. **SQL 导出目标表名必填校验**：`DatabaseTransferModals.tsx` 在选择 `format === "sql"` 时强制校验 `table_name` 非空并标注必填。
+3. **前端脱敏复制正则扩展**：`resultUtils.ts` 新增 JWT (`eyJ...`)、PEM 私钥块与云厂商 AK (`AKIA`/`ASIA`/`LTAI`) 脱敏模式并补齐回归测试。
+
+---
+
+## 四、安全红线与写入边界核验
 
 - **零 `unsafe` / 零 `#[allow]`**：扫描 `app/src-tauri/src` 与 `crates/xtask/src` 结果为 0 命中。
-- **`Cargo.lock` 零新增外部第三方 Rust crate**：`git diff Cargo.lock` 仅在 `opskeel-app` 依赖列表同步 3 条既有 workspace/锁定边（`keyring`、`opskeel-agent`、`opskeel-mcp`），未引入任何新外部 crate。
-- **AI → PTY 硬隔离（ADR-002）**：未暴露任何让 AI/Agent 向 PTY 写入或一键回车执行的命令/通道；建议命令统一经 `build_terminal_suggestion` 评估风险（`auto_execute_in_pty: false`），前端仅提供「离散 `ssh.exec` 审批执行」或「经 `sanitizeCommandDraftForPaste` 净化的无换行草稿粘贴」。
+- **写入边界与任务卡复选框**：全部改动严格落在 `app/`、`crates/xtask/src/main.rs`、`outputs/T034/`、`Cargo.lock`（0 新增外部 Rust crate）与 `tasks/T034-desktop-mvp-full.md`（仅追加进度记录，5 项验收复选框均保持未勾选 `- [ ]`）。
+- **AI → PTY 硬隔离（ADR-002）**：未暴露任何让 AI/Agent 向 PTY 写入或一键回车执行的命令/通道；所有送 AI 的终端/日志文本均强制经后端强脱敏与审计放行。
 - **录像读取防路径穿越**：`read_pty_recording` 仅接受 `SessionAuditStore` 中已登记的合法 UUID `session_id`，并校验 `canonicalize(file).starts_with(canonicalize(recordings_dir))`，绝不按前端任意路径读盘。
 - **BYOK 凭据隔离**：API Key 仅存系统钥匙串（测试态走 `OPSKEEL_MEMORY_SECRETS` 内存安全存储），落盘 JSON 与前端展示仅含 `hasApiKey` 与掩码提示，零明文回显。
-- **活跃工作态更新防误重启**：`useUpdater.canRestart` 实时聚合未提交 SQL 事务、活跃 PTY 会话、端口转发隧道、实时日志流、运行中 Agent、待审批与在途请求，任一活跃即阻止静默重启并提示原因。
+- **活跃工作态更新防误重启**：`useUpdater.canRestart` 实时聚合未提交 SQL 事务、活跃 PTY 会话、端口转发隧道、实时日志流、运行中 Agent、待审批与在途请求，任一活跃即阻止静默重启并提示原因；关标签/改环境/删连接时立即关闭失效会话防止孤儿锁死。

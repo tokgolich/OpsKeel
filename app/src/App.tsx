@@ -53,10 +53,13 @@ import {
 import {
   addNewTab,
   AiPage,
+  appendSequencedEvent,
   ApprovalsPage,
   AsciicastPlayerModal,
   AuditPage,
   closeTab,
+  collectOrphanedSessionsOnSync,
+  collectTabSessions,
   ConnectionsPage,
   createInitialSplitState,
   DatabasePage,
@@ -78,6 +81,7 @@ import {
   syncTabsWithConnections,
   toggleSplitMode,
   WorkbenchPage,
+  type SequencedEvent,
   type SplitWorkspaceState,
 } from "./features";
 import {
@@ -230,13 +234,23 @@ export default function App() {
   const [dbSplitState, setDbSplitState] = useState<SplitWorkspaceState>(() =>
     createInitialSplitState("database"),
   );
+  const dbSplitStateRef = useRef(dbSplitState);
+  dbSplitStateRef.current = dbSplitState;
   const [serverSplitState, setServerSplitState] = useState<SplitWorkspaceState>(
     () => createInitialSplitState("server"),
   );
+  const serverSplitStateRef = useRef(serverSplitState);
+  serverSplitStateRef.current = serverSplitState;
 
-  // 实时会话事件流、活跃隧道与工作负载（供 useUpdater.canRestart 防误重启）
-  const [ptyEvents, setPtyEvents] = useState<PtyEventPayload[]>([]);
-  const [streamEvents, setStreamEvents] = useState<StreamEventPayload[]>([]);
+  // 实时会话事件流（单调递增序号包装，滑动窗口裁剪后消费游标永不卡死）、活跃隧道与工作负载
+  const [ptyEvents, setPtyEvents] = useState<SequencedEvent<PtyEventPayload>[]>(
+    [],
+  );
+  const [streamEvents, setStreamEvents] = useState<
+    SequencedEvent<StreamEventPayload>[]
+  >([]);
+  const ptyEventSeqRef = useRef(0);
+  const streamEventSeqRef = useRef(0);
   const [tunnels, setTunnels] = useState<TunnelSessionInfo[]>([]);
   const [activeWorkload, setActiveWorkload] = useState<ActiveWorkload | null>(
     null,
@@ -333,15 +347,6 @@ export default function App() {
     [connectionsResource],
   );
 
-  // 连接列表变更（改名/改环境/删除）自动同步数据库与服务器全部多标签，并递增环境变更标签 revision
-  useEffect(() => {
-    if (connectionsResource.status !== "ready") {
-      return;
-    }
-    setDbSplitState((prev) => syncTabsWithConnections(prev, connections));
-    setServerSplitState((prev) => syncTabsWithConnections(prev, connections));
-  }, [connectionsResource.status, connections]);
-
   const focusedDbTab = useMemo(
     () => getFocusedTab(dbSplitState),
     [dbSplitState],
@@ -405,6 +410,102 @@ export default function App() {
       setActiveWorkload(res.data);
     }
   }, [shell.runtime]);
+
+  const closeOrphanedSessions = useCallback(
+    (dbSessionIds: readonly string[], ptySessionIds: readonly string[]) => {
+      if (
+        shell.runtime !== "desktop" ||
+        (dbSessionIds.length === 0 && ptySessionIds.length === 0)
+      ) {
+        return;
+      }
+      const uniqueDb = Array.from(new Set(dbSessionIds));
+      const uniquePty = Array.from(new Set(ptySessionIds));
+      void Promise.allSettled([
+        ...uniqueDb.map((sid) => desktopClient.closeDbSession(sid)),
+        ...uniquePty.map((sid) => desktopClient.closePtySession(sid)),
+      ]).then(() => {
+        void refreshActiveWorkload();
+      });
+    },
+    [shell.runtime, refreshActiveWorkload],
+  );
+
+  // 连接列表变更（改名/改环境/删除/清空）前先关闭被失效标签持有的后端 DbSession / PtySession，避免孤儿会话锁死更新重启
+  useEffect(() => {
+    if (
+      connectionsResource.status !== "ready" &&
+      connectionsResource.status !== "empty"
+    ) {
+      return;
+    }
+    const dbOrphans = collectOrphanedSessionsOnSync(
+      dbSplitStateRef.current,
+      connections,
+    );
+    const serverOrphans = collectOrphanedSessionsOnSync(
+      serverSplitStateRef.current,
+      connections,
+    );
+    closeOrphanedSessions(
+      [...dbOrphans.dbSessionIds, ...serverOrphans.dbSessionIds],
+      [...dbOrphans.ptySessionIds, ...serverOrphans.ptySessionIds],
+    );
+    setDbSplitState((prev) => syncTabsWithConnections(prev, connections));
+    setServerSplitState((prev) => syncTabsWithConnections(prev, connections));
+  }, [connectionsResource.status, connections, closeOrphanedSessions]);
+
+  const handleCloseDbTab = useCallback(
+    (tabId: string) => {
+      const { dbSessionId, ptySessionId } = collectTabSessions(
+        dbSplitStateRef.current,
+        tabId,
+      );
+      closeOrphanedSessions(
+        dbSessionId ? [dbSessionId] : [],
+        ptySessionId ? [ptySessionId] : [],
+      );
+      setDbSplitState((prev) => closeTab(prev, tabId, "database"));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleSetDbTabConnection = useCallback(
+    (tabId: string, conn: ConnectionDetail | null) => {
+      const tab = dbSplitStateRef.current.tabs.find((t) => t.id === tabId);
+      if (tab && tab.connectionId !== (conn?.ref ?? null) && tab.dbSessionId) {
+        closeOrphanedSessions([tab.dbSessionId], []);
+      }
+      setDbSplitState((prev) => setTabConnection(prev, tabId, conn));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleCloseServerTab = useCallback(
+    (tabId: string) => {
+      const { dbSessionId, ptySessionId } = collectTabSessions(
+        serverSplitStateRef.current,
+        tabId,
+      );
+      closeOrphanedSessions(
+        dbSessionId ? [dbSessionId] : [],
+        ptySessionId ? [ptySessionId] : [],
+      );
+      setServerSplitState((prev) => closeTab(prev, tabId, "server"));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleSetServerTabConnection = useCallback(
+    (tabId: string, conn: ConnectionDetail | null) => {
+      const tab = serverSplitStateRef.current.tabs.find((t) => t.id === tabId);
+      if (tab && tab.connectionId !== (conn?.ref ?? null) && tab.ptySessionId) {
+        closeOrphanedSessions([], [tab.ptySessionId]);
+      }
+      setServerSplitState((prev) => setTabConnection(prev, tabId, conn));
+    },
+    [closeOrphanedSessions],
+  );
 
   const refreshTunnels = useCallback(async () => {
     if (shell.runtime !== "desktop") return;
@@ -654,7 +755,8 @@ export default function App() {
     register(
       desktopClient.subscribePtyEvent((payload) => {
         if (cancelled) return;
-        setPtyEvents((prev) => [...prev.slice(-800), payload]);
+        const seq = ++ptyEventSeqRef.current;
+        setPtyEvents((prev) => appendSequencedEvent(prev, seq, payload, 800));
         if (payload.kind === "recording_frozen") {
           setPtyFrozenBanner(
             payload.reason ??
@@ -666,7 +768,10 @@ export default function App() {
     register(
       desktopClient.subscribeStreamEvent((payload) => {
         if (cancelled) return;
-        setStreamEvents((prev) => [...prev.slice(-1500), payload]);
+        const seq = ++streamEventSeqRef.current;
+        setStreamEvents((prev) =>
+          appendSequencedEvent(prev, seq, payload, 1500),
+        );
       }),
     );
     register(
@@ -1497,9 +1602,7 @@ export default function App() {
                 onSelectTab={(tabId) =>
                   setDbSplitState((prev) => selectTab(prev, tabId))
                 }
-                onCloseTab={(tabId) =>
-                  setDbSplitState((prev) => closeTab(prev, tabId, "database"))
-                }
+                onCloseTab={handleCloseDbTab}
                 onAddTab={() =>
                   setDbSplitState((prev) => addNewTab(prev, "database"))
                 }
@@ -1509,9 +1612,7 @@ export default function App() {
                 onFocusPane={(focusedPane) =>
                   setDbSplitState((prev) => ({ ...prev, focusedPane }))
                 }
-                onSetTabConnection={(tabId, conn) =>
-                  setDbSplitState((prev) => setTabConnection(prev, tabId, conn))
-                }
+                onSetTabConnection={handleSetDbTabConnection}
                 onPatchTab={(tabId, patch) =>
                   setDbSplitState((prev) => patchTab(prev, tabId, patch))
                 }
@@ -1551,9 +1652,7 @@ export default function App() {
                 onSelectTab={(tabId) =>
                   setServerSplitState((prev) => selectTab(prev, tabId))
                 }
-                onCloseTab={(tabId) =>
-                  setServerSplitState((prev) => closeTab(prev, tabId, "server"))
-                }
+                onCloseTab={handleCloseServerTab}
                 onAddTab={() =>
                   setServerSplitState((prev) => addNewTab(prev, "server"))
                 }
@@ -1563,11 +1662,7 @@ export default function App() {
                 onFocusPane={(focusedPane) =>
                   setServerSplitState((prev) => ({ ...prev, focusedPane }))
                 }
-                onSetTabConnection={(tabId, conn) =>
-                  setServerSplitState((prev) =>
-                    setTabConnection(prev, tabId, conn),
-                  )
-                }
+                onSetTabConnection={handleSetServerTabConnection}
                 onPatchTab={(tabId, patch) =>
                   setServerSplitState((prev) => patchTab(prev, tabId, patch))
                 }
