@@ -47,6 +47,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜分支 `agent/antigravity/T031` 完成全部 15 项 MVP 能力实现（升级 `db.query` 受控写与环境分层预览/回滚 SQL 草稿；新增 `db.edit_rows`/`db.export`/`db.import`、`redis.scan`/`get`/`command`、`ssh.exec`/`tail_log`、`sftp.list`/`read`/`write`；扩展 `ShellRiskAssessor`/`RedisRiskAssessor` 与三域后端抽象；全量再导出 `opskeel-conn` 非凭据连接与会话类型；补齐 39 项 `opskeel-caps` 测试）。`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（421 passed, 0 failed）、`cargo run -p xtask -- check-deps` 全绿，摘要已写入 `outputs/T031/acceptance-run.txt`，待 Reviewer 复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

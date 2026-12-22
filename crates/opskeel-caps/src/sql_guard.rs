@@ -12,6 +12,7 @@
 //!   避免被尾部单行注释吞掉，同时绝不粗暴包裹子查询导致重复列名报错。
 
 use opskeel_conn::DbEngine;
+use opskeel_core::Value;
 use thiserror::Error;
 
 /// SQL 词法分析或结构校验失败。
@@ -888,6 +889,546 @@ fn has_non_comment_content(engine: DbEngine, sql: &str) -> Result<bool, SqlGuard
     }
 
     Ok(false)
+}
+
+/// 按方言将多条 SQL 文本安全拆分为非空单条语句（供 `db.import` 等受控批执行使用）。
+pub(crate) fn split_sql_statements(
+    engine: DbEngine,
+    sql: &str,
+) -> Result<Vec<&str>, SqlGuardError> {
+    split_statements(engine, sql)
+}
+
+/// 按数据库方言安全引用单个标识符（防止关键字冲突与标识符注入）。
+pub(crate) fn quote_ident(engine: DbEngine, ident: &str) -> String {
+    match engine {
+        DbEngine::Mysql => format!("`{}`", ident.replace('`', "``")),
+        DbEngine::Sqlite | DbEngine::Postgres => format!("\"{}\"", ident.replace('"', "\"\"")),
+    }
+}
+
+/// 按数据库方言安全引用表名（支持可选 schema/库名前缀）。
+pub(crate) fn quote_table_name(engine: DbEngine, schema: Option<&str>, table: &str) -> String {
+    match schema.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{}.{}", quote_ident(engine, sc), quote_ident(engine, table)),
+        None => quote_ident(engine, table),
+    }
+}
+
+/// 按数据库方言将 JSON 标量/值格式化为安全的 SQL 字面量（防单引号与反斜杠逃逸）。
+pub(crate) fn format_sql_literal(engine: DbEngine, value: &Value) -> Result<String, String> {
+    match value {
+        Value::Null => Ok("NULL".into()),
+        Value::Bool(b) => match engine {
+            DbEngine::Sqlite => Ok(if *b { "1".into() } else { "0".into() }),
+            DbEngine::Mysql | DbEngine::Postgres => {
+                Ok(if *b { "TRUE".into() } else { "FALSE".into() })
+            }
+        },
+        Value::Number(n) => {
+            if let Some(f) = n.as_f64()
+                && !f.is_finite()
+            {
+                return Err("数值必须是有限数".into());
+            }
+            Ok(n.to_string())
+        }
+        Value::String(s) => Ok(quote_sql_string(engine, s)),
+        Value::Array(_) | Value::Object(_) => {
+            let encoded =
+                serde_json::to_string(value).map_err(|e| format!("序列化 JSON 字段值失败：{e}"))?;
+            Ok(quote_sql_string(engine, &encoded))
+        }
+    }
+}
+
+fn quote_sql_string(engine: DbEngine, s: &str) -> String {
+    match engine {
+        DbEngine::Mysql => {
+            let escaped = s.replace('\\', "\\\\").replace('\'', "''");
+            format!("'{escaped}'")
+        }
+        DbEngine::Sqlite | DbEngine::Postgres => {
+            let escaped = s.replace('\'', "''");
+            format!("'{escaped}'")
+        }
+    }
+}
+
+/// 构造列值相等校验谓词（`NULL` 严格使用 `IS NULL`，非空使用 `= <literal>`）。
+pub(crate) fn format_eq_predicate(
+    engine: DbEngine,
+    column: &str,
+    value: &Value,
+) -> Result<String, String> {
+    let col = quote_ident(engine, column);
+    if value.is_null() {
+        Ok(format!("{col} IS NULL"))
+    } else {
+        Ok(format!("{col} = {}", format_sql_literal(engine, value)?))
+    }
+}
+
+/// 单条 DML 语句目标表与有界性结构分析结果（供生成回滚 SQL 草稿判断适用条件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SingleTableDml {
+    /// 单表带 `WHERE` 条件的 `UPDATE` 语句。
+    Update {
+        schema: Option<String>,
+        table: String,
+        where_clause: String,
+    },
+    /// 单表带 `WHERE` 条件的 `DELETE` 语句。
+    Delete {
+        schema: Option<String>,
+        table: String,
+        where_clause: String,
+    },
+    /// 明确不可自动生成可靠回滚 SQL 的场景（多表 JOIN、无 WHERE、INSERT/DDL 等）。
+    Ineligible { reason: String },
+}
+
+/// 分析一条单语句 DML 是否符合单表有界 `UPDATE` / `DELETE` 条件（ADR-001 §2.3）。
+///
+/// 严格拒绝多表 `JOIN`、逗号多表、`UPDATE ... FROM`、`DELETE ... USING`、CTE、无 `WHERE` 条件等情形。
+pub(crate) fn analyze_single_table_dml(engine: DbEngine, sql: &str) -> SingleTableDml {
+    let Ok(stmts) = split_statements(engine, sql) else {
+        return SingleTableDml::Ineligible {
+            reason: "SQL 词法不完整或包含不受支持的注释结构".into(),
+        };
+    };
+    if stmts.len() != 1 {
+        return SingleTableDml::Ineligible {
+            reason: "仅单条 DML 语句支持自动生成回滚 SQL 草稿".into(),
+        };
+    }
+    let stmt = stmts[0];
+    let Ok(tokens) = tokenize_statement(engine, stmt) else {
+        return SingleTableDml::Ineligible {
+            reason: "SQL 词法解析失败".into(),
+        };
+    };
+    let Some(first) = first_effective_word(&tokens) else {
+        return SingleTableDml::Ineligible {
+            reason: "无法识别 SQL 语句类型".into(),
+        };
+    };
+
+    // 检测顶层是否存在多表关联关键字 JOIN
+    if tokens
+        .iter()
+        .any(|t| t.depth == 0 && matches!(&t.kind, TokenKind::Word(w) if w == "JOIN"))
+    {
+        return SingleTableDml::Ineligible {
+            reason: "检测到多表 JOIN 写操作".into(),
+        };
+    }
+
+    let stripped = strip_leading_ws_and_comments(engine, stmt);
+    match first {
+        "UPDATE" => analyze_single_table_update(engine, stripped, &tokens),
+        "DELETE" => analyze_single_table_delete(engine, stripped, &tokens),
+        "INSERT" | "REPLACE" | "MERGE" | "UPSERT" => SingleTableDml::Ineligible {
+            reason: format!("{first} 插入/合并语句可能依赖自增键或触发器，不支持自动生成回滚 SQL"),
+        },
+        other => SingleTableDml::Ineligible {
+            reason: format!("{other} 语句不属于单表有界 UPDATE/DELETE"),
+        },
+    }
+}
+
+fn analyze_single_table_update(
+    engine: DbEngine,
+    stripped: &str,
+    tokens: &[LexToken],
+) -> SingleTableDml {
+    // PG `UPDATE t SET ... FROM other WHERE ...` 属于多表关联更新
+    if tokens
+        .iter()
+        .any(|t| t.depth == 0 && matches!(&t.kind, TokenKind::Word(w) if w == "FROM"))
+    {
+        return SingleTableDml::Ineligible {
+            reason: "检测到 UPDATE ... FROM 多表关联写操作".into(),
+        };
+    }
+
+    let rest = stripped.get("UPDATE".len()..).unwrap_or("").trim_start();
+    let rest = skip_dml_modifiers(rest);
+    let Some(set_pos) = find_top_level_keyword(engine, rest, "SET") else {
+        return SingleTableDml::Ineligible {
+            reason: "无法定位 UPDATE 的 SET 子句".into(),
+        };
+    };
+    let target_clause = rest[..set_pos].trim();
+    if target_clause.is_empty() || contains_top_level_comma(engine, target_clause) {
+        return SingleTableDml::Ineligible {
+            reason: "检测到多表逗号连接 UPDATE 写操作".into(),
+        };
+    }
+    let Some((schema, table)) = parse_simple_table_ref(target_clause) else {
+        return SingleTableDml::Ineligible {
+            reason: "目标表表达式含复杂别名或关联子句，无法安全提取单表名".into(),
+        };
+    };
+
+    let after_set = &rest[set_pos + 3..];
+    let Some(where_clause) = extract_top_level_where_clause(engine, after_set) else {
+        return SingleTableDml::Ineligible {
+            reason: "UPDATE 缺少 WHERE 条件（无界写操作）".into(),
+        };
+    };
+
+    SingleTableDml::Update {
+        schema,
+        table,
+        where_clause,
+    }
+}
+
+fn analyze_single_table_delete(
+    engine: DbEngine,
+    stripped: &str,
+    tokens: &[LexToken],
+) -> SingleTableDml {
+    // PG / MySQL `DELETE FROM t USING other ...` 属于多表删除
+    if tokens
+        .iter()
+        .any(|t| t.depth == 0 && matches!(&t.kind, TokenKind::Word(w) if w == "USING"))
+    {
+        return SingleTableDml::Ineligible {
+            reason: "检测到 DELETE ... USING 多表关联删除".into(),
+        };
+    }
+
+    let rest = stripped.get("DELETE".len()..).unwrap_or("").trim_start();
+    let rest = skip_dml_modifiers(rest);
+    let Some(from_pos) = find_top_level_keyword(engine, rest, "FROM") else {
+        return SingleTableDml::Ineligible {
+            reason: "无法定位 DELETE 的 FROM 子句".into(),
+        };
+    };
+    if !rest[..from_pos].trim().is_empty() {
+        return SingleTableDml::Ineligible {
+            reason: "检测到多表 DELETE 语法（DELETE 与 FROM 之间存在目标表列表）".into(),
+        };
+    }
+
+    let after_from = rest[from_pos + 4..].trim_start();
+    let after_from = skip_dml_modifiers(after_from);
+    let clause_start =
+        find_top_level_delete_tail_start(engine, after_from).unwrap_or(after_from.len());
+    let target_clause = after_from[..clause_start].trim();
+    if target_clause.is_empty() || contains_top_level_comma(engine, target_clause) {
+        return SingleTableDml::Ineligible {
+            reason: "检测到多表逗号连接 DELETE 写操作".into(),
+        };
+    }
+    let Some((schema, table)) = parse_simple_table_ref(target_clause) else {
+        return SingleTableDml::Ineligible {
+            reason: "目标表表达式含复杂别名或关联子句，无法安全提取单表名".into(),
+        };
+    };
+
+    let Some(where_clause) = extract_top_level_where_clause(engine, &after_from[clause_start..])
+    else {
+        return SingleTableDml::Ineligible {
+            reason: "DELETE 缺少 WHERE 条件（无界写操作）".into(),
+        };
+    };
+
+    SingleTableDml::Delete {
+        schema,
+        table,
+        where_clause,
+    }
+}
+
+fn strip_leading_ws_and_comments(engine: DbEngine, sql: &str) -> &str {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if engine == DbEngine::Mysql && bytes[i] == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len
+            && bytes[i] == b'/'
+            && bytes[i + 1] == b'*'
+            && let Ok(end) = scan_block_comment_end(engine, bytes, i)
+        {
+            i = end;
+            continue;
+        }
+        break;
+    }
+    &sql[i..]
+}
+
+fn starts_with_sql_word(upper: &str, word: &str) -> bool {
+    if !upper.starts_with(word) {
+        return false;
+    }
+    match upper.as_bytes().get(word.len()) {
+        None => true,
+        Some(&b) => !(b.is_ascii_alphanumeric() || b == b'_'),
+    }
+}
+
+fn skip_dml_modifiers(mut s: &str) -> &str {
+    loop {
+        let upper = s.to_ascii_uppercase();
+        if starts_with_sql_word(&upper, "ONLY") {
+            s = s["ONLY".len()..].trim_start();
+        } else if starts_with_sql_word(&upper, "LOW_PRIORITY") {
+            s = s["LOW_PRIORITY".len()..].trim_start();
+        } else if starts_with_sql_word(&upper, "QUICK") {
+            s = s["QUICK".len()..].trim_start();
+        } else if starts_with_sql_word(&upper, "IGNORE") {
+            s = s["IGNORE".len()..].trim_start();
+        } else if starts_with_sql_word(&upper, "OR") {
+            let after_or = s["OR".len()..].trim_start();
+            let mod_len = after_or
+                .bytes()
+                .take_while(|b| b.is_ascii_alphabetic())
+                .count();
+            if mod_len > 0 {
+                s = after_or[mod_len..].trim_start();
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+fn find_top_level_keyword(engine: DbEngine, sql: &str, keyword: &str) -> Option<usize> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if engine == DbEngine::Mysql && b == b'#' {
+            i += 1;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i = scan_block_comment_end(engine, bytes, i).ok()?;
+            continue;
+        }
+        if matches!(b, b'\'' | b'"' | b'`') {
+            i = scan_quoted_end(engine, bytes, i).ok()?;
+            continue;
+        }
+        if engine == DbEngine::Sqlite && b == b'[' {
+            i = scan_sqlite_bracket_ident_end(bytes, i).ok()?;
+            continue;
+        }
+        if engine == DbEngine::Postgres
+            && b == b'$'
+            && let Some(tag_len) = match_dollar_quote_tag(&bytes[i..])
+        {
+            i = scan_dollar_quote_end(bytes, i, tag_len).ok()?;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if sql[start..i].eq_ignore_ascii_case(keyword) {
+                return Some(start);
+            }
+            continue;
+        }
+        let ch = sql[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+fn contains_top_level_comma(engine: DbEngine, sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let Ok(next) = scan_quoted_end(engine, bytes, i) else {
+                return true;
+            };
+            i = next;
+            continue;
+        }
+        if engine == DbEngine::Sqlite && b == b'[' {
+            let Ok(next) = scan_sqlite_bracket_ident_end(bytes, i) else {
+                return true;
+            };
+            i = next;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn find_top_level_delete_tail_start(engine: DbEngine, clause: &str) -> Option<usize> {
+    let mut earliest: Option<usize> = None;
+    for kw in ["WHERE", "ORDER", "LIMIT", "RETURNING", "USING"] {
+        if let Some(pos) = find_top_level_keyword(engine, clause, kw) {
+            earliest = Some(earliest.map_or(pos, |cur| cur.min(pos)));
+        }
+    }
+    earliest
+}
+
+fn extract_top_level_where_clause(engine: DbEngine, clause: &str) -> Option<String> {
+    let where_pos = find_top_level_keyword(engine, clause, "WHERE")?;
+    let after_where = clause[where_pos + "WHERE".len()..].trim_start();
+    let mut end = after_where.len();
+    for stop_kw in ["ORDER", "LIMIT", "RETURNING", "GROUP", "HAVING", "OFFSET"] {
+        if let Some(pos) = find_top_level_keyword(engine, after_where, stop_kw) {
+            end = end.min(pos);
+        }
+    }
+    let cond = after_where[..end].trim();
+    if cond.is_empty() {
+        None
+    } else {
+        Some(cond.to_owned())
+    }
+}
+
+/// 解析简单的单表名引用（支持 `table`、`schema.table` 与引号包裹，不允许带未声明的复杂别名/多表）。
+fn parse_simple_table_ref(raw: &str) -> Option<(Option<String>, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // 拆分出标识符段，允许至多一个 `.` 分隔 schema.table，拒绝空白分隔的多词（防止遗漏表别名导致 WHERE 别名失配）
+    let mut parts: Vec<String> = Vec::new();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let (ident, next_i) = parse_single_ident_at(trimmed, i)?;
+        parts.push(ident);
+        i = next_i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() {
+            if bytes[i] == b'.' && parts.len() == 1 {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+            } else {
+                // 存在额外表别名或非法尾随词：为避免生成 WHERE 中引用了表别名而失效的 SQL，保守拒绝
+                return None;
+            }
+        }
+    }
+    match parts.len() {
+        1 => Some((None, parts.remove(0))),
+        2 => {
+            let table = parts.pop()?;
+            let schema = parts.pop()?;
+            Some((Some(schema), table))
+        }
+        _ => None,
+    }
+}
+
+fn parse_single_ident_at(s: &str, start: usize) -> Option<(String, usize)> {
+    let bytes = s.as_bytes();
+    let first = *bytes.get(start)?;
+    match first {
+        b'"' | b'`' => {
+            let mut i = start + 1;
+            let mut out = String::new();
+            while i < bytes.len() {
+                if bytes[i] == first {
+                    if i + 1 < bytes.len() && bytes[i + 1] == first {
+                        out.push(first as char);
+                        i += 2;
+                        continue;
+                    }
+                    return if out.is_empty() {
+                        None
+                    } else {
+                        Some((out, i + 1))
+                    };
+                }
+                let ch = s[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            None
+        }
+        b'[' => {
+            let close = s[start + 1..].find(']')?;
+            let inner = &s[start + 1..start + 1 + close];
+            if inner.is_empty() {
+                None
+            } else {
+                Some((inner.to_owned(), start + 1 + close + 1))
+            }
+        }
+        b if b.is_ascii_alphabetic() || b == b'_' => {
+            let mut i = start + 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            Some((s[start..i].to_owned(), i))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
