@@ -2,11 +2,11 @@
 
 > 先读 `AGENTS.md` 与 `docs/AGENT-PROTOCOL.md`，再读本文件。**本文件仅 Lead 改写**；其他 Agent 的日志写在 `handoff/`，诉求写在任务卡。
 
-- **最后更新**：2026-12-22（antigravity，T033 MCP 全量适配与全入口默认 MvpFull 切换一次审查通过合入 `main`，解锁 Wave D2 `T034` 桌面端 9 入口完整联调）
+- **最后更新**：2026-12-22（antigravity，T034 桌面端 9 入口完整联调二轮审查通过并合入 `main`，进入最终 Wave E `T035` 开源合规核查、推送 GitHub 四平台云端打包验收与更新 `README.md`）
 - **当前 Lead**：用户
-- **当前阶段**：`v0.1-alpha`（`T001`～`T025`）与 `v0.1-beta`/`v0.1.x` 后端、CLI 及 MCP 全部 8 项（`T026`～`T033`）均已独立复审通过并合入本地 `main`（全仓 449 passed / 0 failed，所有 4 入口默认装配全量 15 项 MVP 能力，暂不推送打包）。现进入 Wave D2 `T034`（桌面端 9 入口完整联调、多标签分屏、真交互终端录像回放、SQL 事务/大结果集虚拟滚动、内置 Agent 与老工具导入），完成后进入最终 Wave E `T035`（首次开源合规核查、推送 GitHub 验证四平台打包并最终更新 `README.md`）。
+- **当前阶段**：`v0.1-alpha`（`T001`～`T025`）与 `v0.1-beta`/`v0.1.x` 全部 9 项开发任务（`T026`～`T034`）均已独立复审加固通过并合入本地 `main`（全仓 Rust 457 passed + 前端 41 passed + `xtask check-deps` 15 成员全绿 + 无私钥 `tauri build --debug --no-bundle` 通过）。现进入最终收官 Wave E（`T035`）：执行首次开源安全合规与许可核查 → 推送 `origin/main` 验收 GitHub Actions 四平台（Linux/Windows/macOS arm64/macOS x64）云端打包全绿 → 最后更新根目录 `README.md` 与最终收口。
 
-- **前端下一步**：`v0.1-alpha` 首批 9 入口外壳（T024）与 5 入口真实联调（T025：连接管理、只读 SQL 含最小估算预览、操作审批、审计日志与最小 MCP 授权）均已落地；下一步进入 `v0.1-beta`（跨连接多标签与分屏、交互终端 `xterm.js`、结果集高频手感与老工具导入）。
+- **前端下一步**：桌面端全部 9 个一级入口真实联调（含跨连接多标签分屏、SQL 事务/回滚草稿/10 万行虚拟大表、Redis、xterm.js 交互终端录像回放、SFTP Diff、端口转发、服务日志、内置 Agent/BYOK、5 类老工具导入、审计锚点/缺口与 MCP 单连接写授权）已于 `T034` 全部落地，待 `T035` 四平台云端打包验收完成后即可公开发布。
 - **既有待办（不阻断）**：后续择机更新 `README.md` 过时状态（「设计阶段，尚无代码」）与认领速查。
 
 ## 1. 已敲定的关键决策（受保护：推翻须先写 ADR 并经用户确认）
@@ -40,7 +40,7 @@
 - `.github/workflows/`：`desktop.yml`（只读 PR 检查 + `main`/手动四平台未签名打包 CI）、`release.yml`（Tag/手动触发四平台签包草稿 Release 与 `latest.json`）
 - `docs/`：`design.md`（产品设计 v0.3）、`AGENT-PROTOCOL.md`（协作协议）、`20261212-oss-landscape.md`（竞品与依赖调研）、`20261212-capability-policy-contract.md`（能力与策略契约，已锁定并同步 ADR-001/002）、`ui-design.md`（桌面设计基线含 V6 说明）、`product-roadmap.md`（产品规划与优先级 v2）、`frontend-shell.md`（桌面前端框架详细设计，已确认）、`desktop-ci.md`（桌面端持续集成说明）、`desktop-release.md`（桌面端签包发布与回滚 Runbook）、`20261216-adr-001-safety-rules-and-preview.md`（ADR-001）、`20261216-adr-002-session-model-and-terminal-boundary.md`（ADR-002）、`20261221-risk-adr001-regression.md`（212 条风险回归对比报告）、`specs/20261221-desktop-updater/`（桌面端更新与 Release 发布规格与技术设计）
 - `OSS-PLAN.md`：开源范围与商业版边界
-- `tasks/`：T001～T035 任务卡（`T001`～`T033` 全部 `done`，剩余 `T034`～`T035` 共 2 张待收官）
+- `tasks/`：T001～T035 任务卡（`T001`～`T034` 全部 `done`，仅剩最终收官 `T035`）
 - `handoff/`：分 Agent 交接日志
 - `samples/`：`samples/risk/golden.json`（212 条风险分级回归用例集）
 - `crates/`（12 个 opskeel-* + xtask）、`app/`（Tauri 2 + React）、`cli/`（opskeel）、`dev/`（docker compose，已验证）、`outputs/T003/`～`outputs/T006/`（各任务验收记录）、`outputs/T008/`（首批交互原型与 30 组浅深色图集）、`outputs/T011/`（V6 完整概念定稿原型与 48 组双主题参考图）
@@ -82,8 +82,8 @@
 | T031-caps-mvp-full | done | antigravity（reviewer-2 复审加固） | `crates/opskeel-caps/`、`outputs/T031/` |
 | T032-dispatch-sessions-full | done | antigravity（reviewer-1 复审加固） | `crates/opskeel-dispatch/`、`outputs/T032/` |
 | T033-mcp-mvp-full | done | antigravity（reviewer-1 一次通过） | `crates/opskeel-mcp/`、`crates/opskeel-dispatch/{src/dispatcher.rs,tests/mvp_sessions_e2e.rs}`、`crates/opskeel-agent/src/provider.rs`、`cli/{src/exec.rs,tests/cli_e2e.rs}`、`outputs/T033/` |
-| T034-desktop-mvp-full | todo（Wave D2 已解锁） | — | `app/`、`crates/xtask/src/main.rs`、`outputs/T034/` |
-| T035-oss-release-pack-readme | todo（Wave E，依赖 T033/T034） | — | `README.md`、`outputs/T035/` |
+| T034-desktop-mvp-full | done | antigravity（reviewer-2 复审加固） | `app/`、`crates/xtask/src/main.rs`、`outputs/T034/` |
+| T035-oss-release-pack-readme | todo（Wave E 已解锁） | — | `README.md`、`outputs/T035/` |
 
 > 约定：共享自动生成文件（如 `Cargo.lock`）今后不再列入单任务 `write_scope`，统一由 Lead 合并时重新生成。
 

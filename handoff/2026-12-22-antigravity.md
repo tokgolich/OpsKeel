@@ -21,3 +21,9 @@
   - `opskeel-mcp` 默认精确暴露 10 项只读工具、隐藏 5 项非只读工具按单连接授权与即时撤权，新增 `is_mcp_permanently_forbidden` 静动态双重封堵全部 `meta.*`/`session.*`/`ssh.tunnel_*`/`pty.*`；
   - 对齐 `cli/src/exec.rs` 全部 15 项子命令 JSON 参数字段至 `opskeel-caps` `deny_unknown_fields` Schema 并升级 `cli/tests/cli_e2e.rs`；
   - 全仓 `--locked` 门禁 449 passed / 0 failed、`xtask check-deps` 15 成员全绿；已合入本地 `main` 并解锁 `T034`。
+
+## 4. Wave D2（T034）二轮审查加固通过并合入 main
+- **T034**（桌面端 `v0.1-beta`/`v0.1.x` 全量 9 入口真实联调，reviewer-2 首轮拦截 7 项阻塞缺陷并复审通过 #120）：
+  - 首轮闭环滑动窗单调序号 `SequencedEvent<T>`、后端强制脱敏审计 `sanitize_excerpt_for_ai`、Redis `u64` cursor/`ttl_secs` 对齐、SFTP >256 KiB 截断只读禁写、关标签/切连接/改环境孤儿会话清理、`DbSession` 回滚草稿 MySQL 方言与 `rows_affected` 校验及 PTY 冻结后 `Closed` 转发；
+  - 前端仅引入 `@xterm/xterm@6.0.0` 与 `@xterm/addon-fit@0.11.0`（`app/package-lock.json` 87/87 纯 `https://registry.npmjs.org/`）；`crates/xtask/src/main.rs` 按决策 #23 扩展 `opskeel-app` 托管同级入口 `opskeel-agent`/`opskeel-mcp`，严格维持禁止 `caps`/`conn`/`vault`；
+  - 全套 10/10 门禁全绿（Rust 457 passed / 0 failed + 前端 41 passed + 10 万行虚拟滚动 `0.0002ms/frame` + 无私钥 `tauri build --debug --no-bundle` 通过），合入本地 `main` 解锁最终 Wave E（`T035`）。

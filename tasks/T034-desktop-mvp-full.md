@@ -1,8 +1,8 @@
 ---
 id: T034
 title: "桌面端 v0.1-beta/v0.1.x 全量 9 入口联调（多标签分屏/PTY录像/事务/Redis/SFTP/Agent）"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - app/
   - crates/xtask/src/main.rs
@@ -12,7 +12,7 @@ depends_on: [T029, T032, T033]
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-2
 ---
 
 ## 背景与目标
@@ -41,11 +41,11 @@ reviewer:
 3. **跨平台性能自测基线**：编写可复现的虚拟大表格（10 万行）与终端高频输出吞吐基准单测/脚本并将数据记入 `outputs/T034/acceptance-run.txt`（注明本机 macOS 实测数据及 Linux WebKitGTK 待实机复核说明）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 全部 9 个一级入口真实联调可用，无伪造数据；跨连接多标签与分屏、SQL 事务会话与回滚草稿、Redis 解码、真交互 PTY（含准入确认/录像故障冻结/禁 AI 回车直发）、SFTP Diff、端口转发、内置 Agent（Mock HTTP 实测）与老工具导入均已验证
-- [ ] `app/package-lock.json` 纯官方源 `registry.npmjs.org`；`xtask check-deps` 严格通过且 `opskeel-app` 仍禁止直接依赖 `caps`/`conn`/`vault`
-- [ ] 无 `TAURI_SIGNING_PRIVATE_KEY` 环境下全套门禁全绿：`typecheck`、`test:updater`、`shell.test.mjs`、`bridge.test.mjs`、新增前端单测、`vite build`、`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps`、`npm --prefix app run tauri -- build --debug --no-bundle`，验收摘要存入 `outputs/T034/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 全部 9 个一级入口真实联调可用，无伪造数据；跨连接多标签与分屏、SQL 事务会话与回滚草稿、Redis 解码、真交互 PTY（含准入确认/录像故障冻结/禁 AI 回车直发）、SFTP Diff、端口转发、内置 Agent（Mock HTTP 实测）与老工具导入均已验证
+- [x] `app/package-lock.json` 纯官方源 `registry.npmjs.org`；`xtask check-deps` 严格通过且 `opskeel-app` 仍禁止直接依赖 `caps`/`conn`/`vault`
+- [x] 无 `TAURI_SIGNING_PRIVATE_KEY` 环境下全套门禁全绿：`typecheck`、`test:updater`、`shell.test.mjs`、`bridge.test.mjs`、新增前端单测、`vite build`、`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`、`cargo run --locked -p xtask -- check-deps`、`npm --prefix app run tauri -- build --debug --no-bundle`，验收摘要存入 `outputs/T034/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
@@ -55,3 +55,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-2（首轮退回 #118 → 复审通过 #120）｜首轮精准拦截 7 项阻断缺陷（滑动窗后终端/日志永久停更、未脱敏日志直传 AI、Redis `SCAN` `u64`/`ttl_secs` 字段错位、SFTP >256 KiB 截断文件可覆写、关标签/改环境孤儿会话锁死更新器重启、`DbSession` 回滚草稿 MySQL 方言/PK/行数核对、PTY 冻结后丢失 `Closed` 终态）及 3 项非阻断建议；Author 于 `7738860c` 全部修复并补齐 3 个 Rust 与 4 个前端回归测试。复审独立核验写入边界、`package-lock.json` 87/87 纯官方源、`Cargo.lock` 0 新增外部 Rust crate、`xtask check-deps`、0 `unsafe`/0 `#[allow]` 及全套 10/10 门禁全绿（Rust 457 passed + 前端 41 passed + 无私钥 `tauri build --debug --no-bundle` 通过），已合入 `main` 并完成 DoD 收口。
