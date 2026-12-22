@@ -467,6 +467,40 @@ impl StreamSessionRegistry {
                                 .await?;
                             return Err(DispatchError::ApprovalVerificationFailed { reason });
                         }
+                        // 契约 §12 / §17 #9：审批等待期间 MCP 授权可能已被撤销或过期，执行前强制 TOCTOU 复核！
+                        if let Principal::McpClient { client, grant } = principal
+                            && let Err(denial) = self.ctx.mcp_grants.verify_invocation_effective(
+                                client,
+                                *grant,
+                                &mcp_check_spec,
+                                Some(conn),
+                                assessment.level() >= RiskLevel::L2,
+                            )
+                        {
+                            let reason = denial.reason();
+                            let mut ev = AuditEvent::from_ctx(
+                                &invoke_ctx,
+                                CapabilityId::new(CAP_SESSION_STREAM_OPEN)
+                                    .expect("valid static id"),
+                                format_redacted_audit_payload(&self.ctx.redactor, &req_payload),
+                                params_hash,
+                                assessment.level(),
+                                AuditDecision::Denied,
+                            );
+                            ev.approver = Some(receipt.approver().to_owned());
+                            ev.risk_reasons = assessment.reasons().to_vec();
+                            ev.duration_ms = Some(elapsed_ms(started));
+                            ev.error = Some(reason.clone());
+                            self.ctx
+                                .append_main_audit("stream_post_approval_mcp_denied", &ev)
+                                .await?;
+                            return Err(DispatchError::McpUnauthorized {
+                                client: client.clone(),
+                                grant_id: *grant,
+                                capability: CAP_SESSION_STREAM_OPEN.into(),
+                                reason,
+                            });
+                        }
                         let verified = receipt
                             .verify_and_consume(&params_hash, &live.name)
                             .map_err(|e| DispatchError::ApprovalVerificationFailed {
@@ -609,6 +643,12 @@ impl StreamSessionRegistry {
         let connect_opts = options
             .connect_options
             .unwrap_or_else(|| ssh_mgr.default_connect_options());
+        let effective_non_read = assessment.level() >= RiskLevel::L2;
+        let mcp_rev_rx = if matches!(principal, Principal::McpClient { .. }) {
+            Some(self.ctx.mcp_grants.subscribe_revocations())
+        } else {
+            None
+        };
 
         let pump = StreamPumpConfig {
             ctx: Arc::clone(&self.ctx),
@@ -626,8 +666,10 @@ impl StreamSessionRegistry {
             max_lines,
             max_bytes,
             is_auto,
+            effective_non_read,
             connect_opts,
             stop_rx,
+            mcp_rev_rx,
             event_tx,
             closed_audited,
             started_at: active.started_at,
@@ -667,9 +709,35 @@ impl StreamSessionRegistry {
 
         // 自动主体仅允许关闭自己发起的流；人工可关闭任意流
         if principal.is_automated() && stream.principal != *principal {
-            return Err(DispatchError::Denied {
-                reason: "自动主体只能关闭自己发起的日志流会话".into(),
+            let reason = "自动主体只能关闭自己发起的日志流会话".to_owned();
+            let payload = json!({
+                "session_id": session_id,
+                "connection_id": stream.info.connection_ref.id,
+                "action": "close_stream",
             });
+            let invoke_ctx = InvokeCtx::from_request(
+                InvokeRequest {
+                    principal: principal.clone(),
+                    target: Some(stream.info.connection_ref),
+                    parent: Some(session_id),
+                    timeout: Duration::from_secs(5),
+                },
+                stream.info.environment,
+            );
+            let mut ev = AuditEvent::from_ctx(
+                &invoke_ctx,
+                CapabilityId::new(CAP_SESSION_STREAM_CLOSE).expect("valid static id"),
+                format_redacted_audit_payload(&self.ctx.redactor, &payload),
+                canonical_params_hash(&payload),
+                RiskLevel::L2,
+                AuditDecision::Denied,
+            );
+            ev.session_id = Some(session_id);
+            ev.error = Some(reason.clone());
+            self.ctx
+                .append_main_audit("stream_close_unauthorized_denied", &ev)
+                .await?;
+            return Err(DispatchError::Denied { reason });
         }
 
         self.streams.lock().await.remove(&session_id);
@@ -747,11 +815,38 @@ struct StreamPumpConfig {
     max_lines: Option<usize>,
     max_bytes: Option<usize>,
     is_auto: bool,
+    effective_non_read: bool,
     connect_opts: SshConnectOptions,
     stop_rx: watch::Receiver<bool>,
+    mcp_rev_rx: Option<watch::Receiver<u64>>,
     event_tx: mpsc::Sender<StreamEvent>,
     closed_audited: Arc<AtomicBool>,
     started_at: Instant,
+}
+
+fn is_stream_mcp_grant_valid(
+    ctx: &SessionContext,
+    principal: &Principal,
+    conn: ConnectionRef,
+    effective_non_read: bool,
+) -> bool {
+    if let Principal::McpClient { client, grant } = principal {
+        let spec = stream_policy_spec(CAP_SSH_TAIL_LOG);
+        ctx.mcp_grants
+            .verify_invocation_effective(client, *grant, &spec, Some(conn), effective_non_read)
+            .is_ok()
+    } else {
+        true
+    }
+}
+
+async fn wait_mcp_revocation_signal(rx: &mut Option<watch::Receiver<u64>>) {
+    match rx {
+        Some(r) => {
+            let _ = r.changed().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
 }
 
 async fn run_stream_pump(mut cfg: StreamPumpConfig) {
@@ -761,6 +856,7 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
     let mut total_lines: usize = 0;
     let mut total_bytes: usize = 0;
     let mut truncated = false;
+    let mut pem_redactor = StreamPemRedactor::default();
     let close_reason: String;
 
     loop {
@@ -770,6 +866,11 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
             } else {
                 "receiver_closed".into()
             };
+            break;
+        }
+        // 运行中每轮拉取前强制复核 MCP 授权有效性（撤销零延迟生效，契约 §12 / §17 #9）
+        if !is_stream_mcp_grant_valid(&cfg.ctx, &cfg.principal, cfg.conn, cfg.effective_non_read) {
+            close_reason = "mcp_grant_revoked".into();
             break;
         }
         if let Some(dl) = deadline
@@ -806,6 +907,13 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
                 }
                 continue;
             }
+            () = wait_mcp_revocation_signal(&mut cfg.mcp_rev_rx) => {
+                if !is_stream_mcp_grant_valid(&cfg.ctx, &cfg.principal, cfg.conn, cfg.effective_non_read) {
+                    close_reason = "mcp_grant_revoked".into();
+                    break;
+                }
+                continue;
+            }
             () = async {
                 match deadline {
                     Some(dl) => tokio::time::sleep_until(tokio::time::Instant::from_std(dl)).await,
@@ -818,6 +926,12 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
             }
             res = cfg.ssh_mgr.ssh_tail_log_with_options(cfg.conn, &req, &cfg.connect_opts) => res,
         };
+
+        // 推送任何刚拉取到的日志前再次核验 MCP 授权，杜绝拉取期间撤销仍漏推一批日志
+        if !is_stream_mcp_grant_valid(&cfg.ctx, &cfg.principal, cfg.conn, cfg.effective_non_read) {
+            close_reason = "mcp_grant_revoked".into();
+            break;
+        }
 
         match fetch_res {
             Ok(tail) => {
@@ -834,7 +948,19 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
                     let mut batch_stats = RedactionStats::default();
                     let mut hit_limit_reason: Option<&'static str> = None;
 
-                    for raw_line in delta {
+                    let processed_lines: Vec<(String, usize)> = if cfg.is_auto {
+                        redact_automated_stream_batch(
+                            &cfg.ctx,
+                            cfg.conn,
+                            &delta,
+                            &mut pem_redactor,
+                            cfg.max_bytes.unwrap_or(HARD_AUTO_STREAM_MAX_BYTES),
+                        )
+                    } else {
+                        delta.into_iter().map(|l| (l, 0usize)).collect()
+                    };
+
+                    for (line_text, line_redactions) in processed_lines {
                         if let Some(lim) = cfg.max_lines
                             && total_lines >= lim
                         {
@@ -842,17 +968,6 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
                             hit_limit_reason = Some("line_limit_reached");
                             break;
                         }
-                        let (line_text, line_stats) = if cfg.is_auto {
-                            let (redacted, _, _, stats) = cfg.ctx.redact_text_for_ai(
-                                &raw_line,
-                                Some(cfg.conn),
-                                4,
-                                cfg.max_bytes.unwrap_or(HARD_AUTO_STREAM_MAX_BYTES),
-                            );
-                            (redacted, stats)
-                        } else {
-                            (raw_line, RedactionStats::default())
-                        };
 
                         let line_bytes = line_text.len() + 1;
                         if let Some(byte_lim) = cfg.max_bytes
@@ -866,7 +981,7 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
                                     batch_lines.push(line_text[..cut].to_owned());
                                     total_lines += 1;
                                     total_bytes += cut;
-                                    batch_stats.value_redactions += line_stats.value_redactions;
+                                    batch_stats.value_redactions += line_redactions;
                                 }
                             }
                             truncated = true;
@@ -876,7 +991,7 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
 
                         total_lines += 1;
                         total_bytes += line_bytes;
-                        batch_stats.value_redactions += line_stats.value_redactions;
+                        batch_stats.value_redactions += line_redactions;
                         batch_lines.push(line_text);
                     }
 
@@ -916,12 +1031,18 @@ async fn run_stream_pump(mut cfg: StreamPumpConfig) {
             }
         }
 
-        // 等待下一轮轮询、取消或总超时
+        // 等待下一轮轮询、取消、MCP 授权撤销或总超时
         tokio::select! {
             biased;
             changed = cfg.stop_rx.changed() => {
                 if changed.is_err() || *cfg.stop_rx.borrow() {
                     close_reason = "stopped".into();
+                    break;
+                }
+            }
+            () = wait_mcp_revocation_signal(&mut cfg.mcp_rev_rx) => {
+                if !is_stream_mcp_grant_valid(&cfg.ctx, &cfg.principal, cfg.conn, cfg.effective_non_read) {
+                    close_reason = "mcp_grant_revoked".into();
                     break;
                 }
             }
@@ -1100,34 +1221,44 @@ fn elevate_sensitive_log_path(assessment: &mut RiskAssessment, path: &str) {
             comps.push(seg.clone());
         }
     }
+    let norm_last = comps.last().map(String::as_str).unwrap_or("");
+    let last_candidates = [raw_last, norm_last];
 
-    let is_shadow = matches!(
-        raw_last,
-        "shadow" | "shadow-" | "gshadow" | "gshadow-" | "master.passwd" | "opasswd"
-    ) || raw_last.starts_with("shadow*")
-        || raw_last.starts_with("gshadow*");
+    let is_shadow = last_candidates.iter().any(|last| {
+        matches!(
+            *last,
+            "shadow" | "shadow-" | "gshadow" | "gshadow-" | "master.passwd" | "opasswd"
+        ) || last.starts_with("shadow*")
+            || last.starts_with("gshadow*")
+    });
     let in_ssh_dir = raw_segs.iter().any(|c| c == ".ssh") || comps.iter().any(|c| c == ".ssh");
-    let is_ssh_private_key = !raw_last.ends_with(".pub")
-        && (["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss"]
-            .iter()
-            .any(|k| raw_last.starts_with(k))
-            || (in_ssh_dir
-                && (raw_last.starts_with("id_")
-                    || raw_last == "*"
-                    || (raw_last.contains("key")
-                        && raw_last != "authorized_keys"
-                        && raw_last != "known_hosts")))
-            || (raw_last.starts_with("ssh_host_")
-                && (raw_last.ends_with("_key") || raw_last.contains("_key*"))));
-    let is_key_ext = CREDENTIAL_EXTS.iter().any(|e| raw_last.ends_with(e));
-    let is_cred_file = CREDENTIAL_FILES.contains(&raw_last)
-        || raw_last.starts_with(".env.")
-        || raw_last.starts_with(".env*");
-    let is_cred_dir_entry = (raw_segs.iter().any(|c| c == ".kube") && raw_last == "config")
-        || (raw_segs.iter().any(|c| c == ".docker") && raw_last == "config.json")
+    let is_ssh_private_key = last_candidates.iter().any(|last| {
+        !last.is_empty()
+            && !last.ends_with(".pub")
+            && (["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "id_xmss"]
+                .iter()
+                .any(|k| last.starts_with(k))
+                || (in_ssh_dir
+                    && (last.starts_with("id_")
+                        || *last == "*"
+                        || (last.contains("key")
+                            && *last != "authorized_keys"
+                            && *last != "known_hosts")))
+                || (last.starts_with("ssh_host_")
+                    && (last.ends_with("_key") || last.contains("_key*"))))
+    });
+    let is_key_ext = last_candidates
+        .iter()
+        .any(|last| CREDENTIAL_EXTS.iter().any(|e| last.ends_with(e)));
+    let is_cred_file = last_candidates.iter().any(|last| {
+        CREDENTIAL_FILES.contains(last) || last.starts_with(".env.") || last.starts_with(".env*")
+    });
+    let is_cred_dir_entry = (raw_segs.iter().any(|c| c == ".kube")
+        && last_candidates.contains(&"config"))
+        || (raw_segs.iter().any(|c| c == ".docker") && last_candidates.contains(&"config.json"))
         || (raw_segs.iter().any(|c| c == ".gnupg")
             && (raw_segs.iter().any(|c| c.starts_with("private-keys"))
-                || raw_last == "secring.gpg"))
+                || last_candidates.contains(&"secring.gpg")))
         || (comps.len() >= 3 && comps[0] == "etc" && comps[1] == "ssl" && comps[2] == "private")
         || (comps.len() >= 3
             && comps[0] == "etc"
@@ -1136,6 +1267,7 @@ fn elevate_sensitive_log_path(assessment: &mut RiskAssessment, path: &str) {
     let is_proc_secret = normalized.starts_with('/')
         && comps.first().map(String::as_str) == Some("proc")
         && (raw_segs.iter().any(|c| c == "environ" || c == "mem")
+            || comps.iter().any(|c| c == "environ" || c == "mem")
             || comps.get(1).map(String::as_str) == Some("kcore"));
 
     if is_shadow
@@ -1155,6 +1287,15 @@ fn elevate_sensitive_log_path(assessment: &mut RiskAssessment, path: &str) {
         return;
     }
 
+    const HARMLESS_DEV: &[&str] = &[
+        "null", "zero", "stdout", "stderr", "stdin", "tty", "random", "urandom", "fd",
+    ];
+    let is_sensitive_device = normalized.starts_with('/')
+        && comps.first().map(String::as_str) == Some("dev")
+        && match comps.get(1).map(String::as_str) {
+            None => true,
+            Some(second) => !HARMLESS_DEV.contains(&second),
+        };
     let is_sensitive_abs = normalized.starts_with('/')
         && (matches!(
             comps.first().map(String::as_str),
@@ -1168,17 +1309,185 @@ fn elevate_sensitive_log_path(assessment: &mut RiskAssessment, path: &str) {
     let is_sensitive_dir_or_hist = raw_segs
         .iter()
         .any(|c| SENSITIVE_DIRS.contains(&c.as_str()))
-        || SENSITIVE_HISTORY_FILES.contains(&raw_last);
+        || comps.iter().any(|c| SENSITIVE_DIRS.contains(&c.as_str()))
+        || last_candidates
+            .iter()
+            .any(|last| SENSITIVE_HISTORY_FILES.contains(last));
 
-    if is_sensitive_abs || is_sensitive_dir_or_hist {
+    if is_sensitive_device || is_sensitive_abs || is_sensitive_dir_or_hist {
         assessment.raise_to(
             RiskLevel::L1,
             RiskReason::new(
                 RiskCode::SensitiveRead,
-                format!("日志流路径 `{path}` 位于敏感系统或凭据目录"),
+                format!("日志流路径 `{path}` 位于敏感系统、设备或凭据目录"),
             ),
         );
     }
+}
+
+const PEM_REDACTED_TAG: &str = "[已脱敏:private_key]";
+
+/// 跨批次/跨行 PEM 私钥块状态机：防止多行 PEM（含 `Proc-Type`/`DEK-Info`、空行、短尾行或跨轮询切分）
+/// 因逐行脱敏而泄露私钥正文给自动主体。
+#[derive(Debug, Default)]
+struct StreamPemRedactor {
+    in_pem_block: bool,
+}
+
+impl StreamPemRedactor {
+    /// 处理单行原始日志：
+    /// - 返回 `None` 表示该行位于 PEM 私钥块内部（或纯 `-----END ... PRIVATE KEY-----` 结束行），直接折叠抑制；
+    /// - 返回 `Some((text, pem_hits))` 表示应继续进入通用脱敏并输出的非密钥正文或折叠后的 `[已脱敏:private_key]` 行。
+    fn process_line(&mut self, line: &str) -> Option<(String, usize)> {
+        let started_in_pem = self.in_pem_block;
+        let mut rest = line;
+        let mut out = String::new();
+        let mut pem_hits = 0usize;
+
+        loop {
+            if self.in_pem_block {
+                if let Some((_, end_pos)) = find_pem_private_key_end(rest) {
+                    self.in_pem_block = false;
+                    rest = &rest[end_pos..];
+                    continue;
+                }
+                // 整行剩余内容均处于 PEM 私钥正文内，严格抑制不透传任何字节
+                break;
+            }
+            if let Some((begin_start, begin_end)) = find_pem_private_key_begin(rest) {
+                out.push_str(&rest[..begin_start]);
+                out.push_str(PEM_REDACTED_TAG);
+                pem_hits += 1;
+                self.in_pem_block = true;
+                rest = &rest[begin_end..];
+                continue;
+            }
+            out.push_str(rest);
+            break;
+        }
+
+        if started_in_pem && pem_hits == 0 && out.trim().is_empty() {
+            None
+        } else {
+            Some((out, pem_hits))
+        }
+    }
+}
+
+/// 对自动主体的一批增量日志行先执行跨行/跨批 PEM 块折叠脱敏，再整批应用 `opskeel-redact` 通用脱敏。
+fn redact_automated_stream_batch(
+    ctx: &SessionContext,
+    conn: ConnectionRef,
+    delta: &[String],
+    pem_redactor: &mut StreamPemRedactor,
+    byte_cap: usize,
+) -> Vec<(String, usize)> {
+    let mut staged: Vec<(String, usize)> = Vec::with_capacity(delta.len());
+    for raw_line in delta {
+        if let Some(processed) = pem_redactor.process_line(raw_line) {
+            staged.push(processed);
+        }
+    }
+    if staged.is_empty() {
+        return Vec::new();
+    }
+
+    // 整批脱敏（保留按行映射，同时允许 `opskeel-redact` 在批次内识别跨行片段与各类内联凭据）
+    let joined = staged
+        .iter()
+        .map(|(line, _)| line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let max_batch_bytes = joined
+        .len()
+        .saturating_add(4096)
+        .max(byte_cap)
+        .min(opskeel_redact::HARD_MAX_BYTES);
+    let max_batch_rows = staged.len().clamp(1, opskeel_redact::HARD_MAX_ROWS);
+    let (batch_redacted, _, _, batch_stats) =
+        ctx.redact_text_for_ai(&joined, Some(conn), max_batch_rows, max_batch_bytes);
+
+    let redacted_lines: Vec<String> = batch_redacted.split('\n').map(str::to_owned).collect();
+    let pem_total: usize = staged.iter().map(|(_, hits)| *hits).sum();
+    let extra_redactions = batch_stats.value_redactions.saturating_sub(pem_total);
+
+    let mut out = Vec::with_capacity(redacted_lines.len());
+    for (idx, line) in redacted_lines.into_iter().enumerate() {
+        let mut hits = staged.get(idx).map_or(0, |(_, h)| *h);
+        if idx == 0 {
+            hits = hits.saturating_add(extra_redactions);
+        }
+        out.push((line, hits));
+    }
+    out
+}
+
+fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8], from: usize) -> Option<usize> {
+    if needle_lower.is_empty() || from + needle_lower.len() > haystack.len() {
+        return None;
+    }
+    for i in from..=(haystack.len() - needle_lower.len()) {
+        if haystack[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower.iter())
+            .all(|(h, n)| h.to_ascii_lowercase() == *n)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn is_pem_label_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-')
+}
+
+fn find_pem_private_key_begin(s: &str) -> Option<(usize, usize)> {
+    const PREFIX: &[u8] = b"-----begin ";
+    const DASHES: &[u8] = b"-----";
+    let bytes = s.as_bytes();
+    let mut cursor = 0;
+    while let Some(start) = find_ascii_ci(bytes, PREFIX, cursor) {
+        let label_start = start + PREFIX.len();
+        let search_limit = (label_start + 72).min(bytes.len());
+        if let Some(close_pos) = find_ascii_ci(&bytes[..search_limit], DASHES, label_start) {
+            let label = &bytes[label_start..close_pos];
+            if label.iter().all(|b| is_pem_label_byte(*b))
+                && find_ascii_ci(label, b"private key", 0).is_some()
+            {
+                return Some((start, close_pos + DASHES.len()));
+            }
+        } else {
+            // 兼容日志行在 BEGIN 头部未闭合 `-----` 就被截断的情形
+            let tail = &bytes[label_start..search_limit];
+            if find_ascii_ci(tail, b"private key", 0).is_some() {
+                return Some((start, bytes.len()));
+            }
+        }
+        cursor = label_start;
+    }
+    None
+}
+
+fn find_pem_private_key_end(s: &str) -> Option<(usize, usize)> {
+    const PREFIX: &[u8] = b"-----end ";
+    const DASHES: &[u8] = b"-----";
+    let bytes = s.as_bytes();
+    let mut cursor = 0;
+    while let Some(start) = find_ascii_ci(bytes, PREFIX, cursor) {
+        let label_start = start + PREFIX.len();
+        let search_limit = (label_start + 72).min(bytes.len());
+        if let Some(close_pos) = find_ascii_ci(&bytes[..search_limit], DASHES, label_start) {
+            let label = &bytes[label_start..close_pos];
+            if label.iter().all(|b| is_pem_label_byte(*b))
+                && find_ascii_ci(label, b"private key", 0).is_some()
+            {
+                return Some((start, close_pos + DASHES.len()));
+            }
+        }
+        cursor = label_start;
+    }
+    None
 }
 
 /// 通过寻找旧快照后缀与新快照前缀的最大重叠，提取本轮新追加的增量日志行。

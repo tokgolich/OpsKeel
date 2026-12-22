@@ -42,6 +42,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在分支 `agent/antigravity/T032` 完成 `opskeel-dispatch` 双通道受控会话管辖层（`DbSession` / `PtySession` / `TunnelSession` / `StreamSession`）、`CapabilityBundle`（默认暂保持 `AlphaReadOnly`，提供 `DispatcherConfig::mvp()` 一键装配 15 项 MVP 能力 + `meta.audit_search` 与 SQL/Shell/Redis 三域风险适配器）、老工具连接导入安全门面与审计锚点/会话完整性门面；新增 14 项端到端实测用例（`tests/mvp_sessions_e2e.rs` 13 项 + `src/sessions/pty.rs` 运行中录像故障冻结单测 1 项，含嵌入式 `127.0.0.1` SSH/SFTP/PTY/隧道与微型 RESP2 Redis），`cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（442 passed, 0 failed, 3 ignored）与 `cargo run --locked -p xtask -- check-deps` 全绿，实跑摘要写入 `outputs/T032/acceptance-run.txt`，提请独立复查。
+- 2026-12-22｜antigravity｜按复查退回意见（#103）完成全部 3 项阻塞安全修复与 3 项建议清理：`StreamSession` 补齐审批后 MCP TOCTOU 复核与运行中撤销零延迟即时中止（`session_closed(mcp_grant_revoked)`）、新增跨行/跨轮询 `StreamPemRedactor` 折叠多行 PEM 私钥块（含 `Proc-Type`/`DEK-Info`/短尾行）、路径规整防尾部 `..` 与 `/dev/<device>` 升档及越权关闭主审计；`DbSession::query()` 严守只读边界硬拒写/DDL/`RETURNING *` 及改写会话只读态语句，裸 TCL 拦截补齐 `ABORT`/`PREPARE TRANSACTION`/前导括号/`XA`，去重 `apply_row_threshold`；`PtySession::shutdown()` 清理历史元数据。新增 3 项端到端回归测试，复跑全套 `--locked` 门禁全绿（445 passed, 0 failed, 3 ignored，`check-deps` 通过），刷新 `outputs/T032/acceptance-run.txt` 提请复审。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

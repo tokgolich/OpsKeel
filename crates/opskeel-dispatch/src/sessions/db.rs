@@ -24,8 +24,8 @@ use opskeel_caps::{
 };
 use opskeel_core::{
     CapabilityId, CapabilitySpec, ConnectionRef, Domain, Effect, Environment, InvokeCtx,
-    InvokeRequest, Preview, PreviewDetail, Principal, ResultKind, RiskAssessment, RiskCode,
-    RiskLevel, RiskReason, Uuid, Value,
+    InvokeRequest, ParseOutcome, Preview, PreviewDetail, Principal, ResultKind, RiskAssessment,
+    RiskCode, RiskLevel, RiskReason, Uuid, Value,
 };
 use opskeel_policy::{ApprovalOutcome, DESKTOP_OFFLINE_REASON, PolicyInput, PolicyOutcome};
 use opskeel_risk::assess_sql;
@@ -635,6 +635,49 @@ impl DbSessionRegistry {
         let entry = self.get_live_entry(session_id).await?;
         reject_raw_tcl_statement(CAP_SESSION_DB_QUERY, sql)?;
         let cap_spec = db_session_cap_spec(CAP_SESSION_DB_QUERY, Effect::Read, ResultKind::Table);
+
+        // `DbSession::query()` 固定以 `Effect::Read` 语义运行：
+        // 严禁放行任何写/DDL/无法解析的语句（如 `DELETE/UPDATE/INSERT ... RETURNING *`）
+        // 或篡改会话只读/事务态语句（如 `SET SESSION TRANSACTION READ WRITE` / `SET default_transaction_read_only = off` / `PRAGMA query_only`），
+        // 违者写 `Denied` 审计并硬拒绝，引导变更语句走 `execute()`（`Effect::Write`）。
+        let pre_assessment = assess_sql(sql, db_engine_to_sql_dialect(entry.engine));
+        if is_session_readonly_mutation_sql(sql)
+            || is_non_readonly_query_assessment(&pre_assessment)
+        {
+            let reason = if is_session_readonly_mutation_sql(sql) {
+                "SQL 事务会话的 query() 禁止执行修改会话只读或事务特性的语句（如 SET TRANSACTION / default_transaction_read_only / PRAGMA query_only）"
+                    .to_owned()
+            } else {
+                "SQL 事务会话的 query() 仅允许只读查询语句（已拦截写/DDL/会话变更或无法解析语句），请改用 execute() 执行变更操作"
+                    .to_owned()
+            };
+            let invoke_ctx = InvokeCtx::from_request(
+                InvokeRequest {
+                    principal: principal.clone(),
+                    target: Some(entry.connection_ref),
+                    parent: Some(entry.session_id),
+                    timeout: Duration::from_secs(5),
+                },
+                entry.environment,
+            );
+            let mut ev = AuditEvent::from_ctx(
+                &invoke_ctx,
+                cap_spec.id,
+                format_redacted_audit_payload(&self.ctx.redactor, &params_val),
+                canonical_params_hash(&params_val),
+                pre_assessment.level().at_least(RiskLevel::L2),
+                AuditDecision::Denied,
+            );
+            ev.session_id = Some(entry.session_id);
+            ev.risk_reasons = pre_assessment.reasons().to_vec();
+            ev.duration_ms = Some(elapsed_ms(started));
+            ev.error = Some(reason.clone());
+            self.ctx
+                .append_main_audit("db_session_query_write_denied", &ev)
+                .await?;
+            return Err(DispatchError::Denied { reason });
+        }
+
         let gate = self
             .gate_sql_statement(&entry, principal, &cap_spec, sql, &params_val, started)
             .await?;
@@ -732,6 +775,12 @@ impl DbSessionRegistry {
 
         let entry = self.get_live_entry(session_id).await?;
         reject_raw_tcl_statement(CAP_SESSION_DB_EXECUTE, sql)?;
+        if is_session_readonly_mutation_sql(sql) {
+            return Err(DispatchError::InvalidParams {
+                capability: CAP_SESSION_DB_EXECUTE.into(),
+                detail: "SQL 事务会话内禁止通过裸 SET TRANSACTION / default_transaction_read_only / PRAGMA query_only 篡改会话只读或事务模式，请在打开会话时指定 DbSessionMode".into(),
+            });
+        }
         let cap_spec = db_session_cap_spec(CAP_SESSION_DB_EXECUTE, Effect::Write, ResultKind::Json);
         let gate = self
             .gate_sql_statement(&entry, principal, &cap_spec, sql, &params_val, started)
@@ -1092,18 +1141,11 @@ impl DbSessionRegistry {
                 Err(DispatchError::Denied { reason: redacted })
             }
             PolicyOutcome::RequireApproval { .. } => {
-                // 预览（非生产已开事务内仅用 SAVEPOINT；生产/未标注仅用只读 EXPLAIN）
+                // 预览（非生产已开事务内仅用 SAVEPOINT；生产/未标注仅用只读 EXPLAIN；
+                // 影响行数阈值升档已在 `build_sql_preview` 内单处完成，避免重复记录 `RowsOverThreshold`）
                 let (preview_opt, _, _) = self.build_sql_preview(entry, sql, &mut assessment).await;
 
-                if let Some(ref preview) = preview_opt {
-                    if let Some(rows) = preview.affected {
-                        opskeel_risk::apply_row_threshold(
-                            &mut assessment,
-                            rows,
-                            self.ctx.row_threshold,
-                        );
-                    }
-                } else {
+                if preview_opt.is_none() {
                     // 契约 §7、ADR-001 §2.3：无法预览则风险等级 +1（上限 L4）并重评策略
                     assessment.escalate(RiskReason::new(
                         RiskCode::PreviewUnavailable,
@@ -1372,6 +1414,9 @@ impl DbSessionRegistry {
                     .explain_readonly(entry.connection_ref, sql, Some(MAX_EXPLAIN_TIMEOUT))
                     .await
             {
+                if let Some(rows) = plan.estimated_rows {
+                    opskeel_risk::apply_row_threshold(assessment, rows, self.ctx.row_threshold);
+                }
                 let summary =
                     if entry.engine == DbEngine::Mysql && is_ddl_or_admin_assessment(assessment) {
                         format!("只读 EXPLAIN 预览；{MYSQL_DDL_IMPLICIT_COMMIT_NOTICE}")
@@ -1442,41 +1487,102 @@ fn is_ddl_or_admin_assessment(assessment: &RiskAssessment) -> bool {
     })
 }
 
-/// 剥离前导空白与 SQL 注释（`-- ...`、`/* ... */`、`# ...`）后拦截裸事务控制语句，
+fn is_non_readonly_query_assessment(assessment: &RiskAssessment) -> bool {
+    if assessment.level() >= RiskLevel::L2 || assessment.parsed() != ParseOutcome::Parsed {
+        return true;
+    }
+    assessment.reasons().iter().any(|r| {
+        matches!(
+            r.code(),
+            RiskCode::BoundedWrite
+                | RiskCode::NoWhereWrite
+                | RiskCode::Ddl
+                | RiskCode::Truncate
+                | RiskCode::DropObject
+                | RiskCode::PrivilegeChange
+                | RiskCode::ServerAdmin
+                | RiskCode::DynamicCode
+                | RiskCode::FileWrite
+                | RiskCode::ProcessKill
+                | RiskCode::ParseFailed
+                | RiskCode::UnknownCommand
+        )
+    })
+}
+
+/// 剥离前导空白、SQL 注释（`-- ...`、`/* ... */`、`# ...`）与前导括号 `(` 后拦截裸事务控制语句
+///（含 PostgreSQL `ABORT` / `END` / `PREPARE TRANSACTION` 与 MySQL `XA`），
 /// 防止绕过 `begin_tx`/`commit_tx`/`rollback_tx`/`savepoint` 导致会话事务状态漂移。
 fn reject_raw_tcl_statement(capability: &str, sql: &str) -> Result<(), DispatchError> {
-    let stripped = strip_leading_sql_comments(sql);
-    let first_word: String = stripped
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
-        .collect::<String>()
-        .to_ascii_uppercase();
+    let stripped = strip_leading_sql_comments_and_parens(sql);
+    let first_word = next_sql_ident(stripped);
+    let rest_after_first = strip_leading_sql_comments_and_parens(&stripped[first_word.len()..]);
+    let second_word = next_sql_ident(rest_after_first);
     let is_tcl = match first_word.as_str() {
-        "BEGIN" | "COMMIT" | "ROLLBACK" | "SAVEPOINT" | "RELEASE" | "END" => true,
-        "START" => {
-            let rest = strip_leading_sql_comments(&stripped[first_word.len()..]);
-            let second_word: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphabetic() || *c == '_')
-                .collect::<String>()
-                .to_ascii_uppercase();
-            second_word == "TRANSACTION"
-        }
+        "BEGIN" | "COMMIT" | "ROLLBACK" | "ABORT" | "SAVEPOINT" | "RELEASE" | "END" | "XA" => true,
+        "START" | "PREPARE" => second_word == "TRANSACTION",
         _ => false,
     };
     if is_tcl {
         return Err(DispatchError::InvalidParams {
             capability: capability.to_owned(),
-            detail: "SQL 事务会话内禁止直接发送裸 BEGIN/COMMIT/ROLLBACK/SAVEPOINT 语句，请使用显式事务控制方法（begin_tx / commit_tx / rollback_tx / savepoint）".into(),
+            detail: "SQL 事务会话内禁止直接发送裸 BEGIN/COMMIT/ROLLBACK/ABORT/SAVEPOINT/PREPARE TRANSACTION 语句，请使用显式事务控制方法（begin_tx / commit_tx / rollback_tx / savepoint）".into(),
         });
     }
     Ok(())
 }
 
-fn strip_leading_sql_comments(mut s: &str) -> &str {
+/// 识别尝试修改会话只读模式或事务特性的语句（如 `SET [SESSION|LOCAL] TRANSACTION ...`、
+/// `SET ... default_transaction_read_only ...`、`SET ... transaction_read_only ...`、
+/// `SET ... tx_read_only ...`、`PRAGMA query_only ...`、`PRAGMA writable_schema ...`）。
+fn is_session_readonly_mutation_sql(sql: &str) -> bool {
+    let stripped = strip_leading_sql_comments_and_parens(sql);
+    let first = next_sql_ident(stripped);
+    let rest1 = strip_leading_sql_comments_and_parens(&stripped[first.len()..]);
+    let second = next_sql_ident(rest1);
+    let rest2 = strip_leading_sql_comments_and_parens(&rest1[second.len()..]);
+    let third = next_sql_ident(rest2);
+    let upper_rest = stripped.to_ascii_uppercase();
+
+    match first.as_str() {
+        "SET" => {
+            let target_word = if matches!(second.as_str(), "SESSION" | "LOCAL") {
+                third.as_str()
+            } else {
+                second.as_str()
+            };
+            matches!(
+                target_word,
+                "TRANSACTION"
+                    | "DEFAULT_TRANSACTION_READ_ONLY"
+                    | "TRANSACTION_READ_ONLY"
+                    | "TX_READ_ONLY"
+            ) || upper_rest.contains("DEFAULT_TRANSACTION_READ_ONLY")
+                || upper_rest.contains("TRANSACTION_READ_ONLY")
+                || upper_rest.contains("TX_READ_ONLY")
+        }
+        "PRAGMA" => {
+            matches!(second.as_str(), "QUERY_ONLY" | "WRITABLE_SCHEMA")
+                || upper_rest.contains("QUERY_ONLY")
+                || upper_rest.contains("WRITABLE_SCHEMA")
+        }
+        _ => false,
+    }
+}
+
+fn next_sql_ident(s: &str) -> String {
+    s.chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect::<String>()
+        .to_ascii_uppercase()
+}
+
+fn strip_leading_sql_comments_and_parens(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("--") {
+        if let Some(rest) = s.strip_prefix('(') {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix("--") {
             match rest.find('\n') {
                 Some(idx) => s = &rest[idx + 1..],
                 None => return "",

@@ -996,6 +996,7 @@ impl PtySessionRegistry {
         for inner in all {
             let _ = finalize_pty_normal(&self.ctx, &self.sessions, &inner, "shutdown").await;
         }
+        self.human_sessions_meta.lock().await.clear();
     }
 
     async fn audit_pty_init_failure(&self, args: PtyInitFailureAudit<'_>) {

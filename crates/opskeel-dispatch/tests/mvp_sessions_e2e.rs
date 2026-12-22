@@ -20,13 +20,14 @@ use opskeel_audit::{
 };
 use opskeel_core::{
     CapabilityId, ConnectionRef, Environment, InvokeRequest, OutputBody, PreviewDetail, Principal,
-    RiskLevel, Uuid,
+    RiskCode, RiskLevel, Uuid,
 };
 use opskeel_dispatch::{
     ApprovalAction, ApprovalError, CAP_DB_EDIT_ROWS, CAP_DB_EXPLAIN, CAP_DB_EXPORT, CAP_DB_IMPORT,
     CAP_DB_LIST_CONNECTIONS, CAP_DB_QUERY, CAP_DB_SCHEMA, CAP_META_AUDIT_SEARCH,
     CAP_META_IMPORT_LEGACY, CAP_REDIS_COMMAND, CAP_REDIS_GET, CAP_REDIS_SCAN, CAP_SESSION_DB_OPEN,
-    CAP_SESSION_PTY_CAPTURE_AI, CAP_SESSION_PTY_OPEN, CAP_SESSION_TUNNEL_OPEN, CAP_SFTP_LIST,
+    CAP_SESSION_DB_QUERY, CAP_SESSION_PTY_CAPTURE_AI, CAP_SESSION_PTY_OPEN,
+    CAP_SESSION_STREAM_CLOSE, CAP_SESSION_STREAM_OPEN, CAP_SESSION_TUNNEL_OPEN, CAP_SFTP_LIST,
     CAP_SFTP_READ, CAP_SFTP_WRITE, CAP_SSH_EXEC, CAP_SSH_TAIL_LOG, CapabilityBundle,
     ConnectionKind, DbSessionOpenOptions, DispatchError, Dispatcher, DispatcherConfig,
     EnvironmentRule, EnvironmentRuleMatcher, HostKeyPolicy, LegacyImportFormat, LocalForwardSpec,
@@ -3192,4 +3193,536 @@ async fn secret_rotation_and_delete_connection_invalidate_cached_pools_and_activ
     );
 
     dispatcher.shutdown().await;
+    // shutdown() 应释放 PTY 元数据映射，避免长期运行无限增长
+    let post_shutdown_cap = dispatcher
+        .sessions()
+        .capture_terminal_for_ai(&human(), sid, "after shutdown")
+        .await
+        .expect_err("shutdown 后历史 PTY 元数据应已清理");
+    assert!(matches!(
+        post_shutdown_cap,
+        DispatchError::SessionNotFound { .. }
+    ));
+}
+
+// ========================================================================= 14. 回归测试：StreamSession MCP TOCTOU 审批中撤销 + 运行中零延迟即时撤销 + 路径规整/越权关闭审计
+
+#[tokio::test]
+async fn stream_session_mcp_revocation_blocks_post_approval_and_terminates_live_stream() {
+    let sandbox = TempSandbox::new("stream-mcp-revoke");
+    let server = EmbeddedSshServer::start(&sandbox, 11, "ops", "Pass#StreamRev11").await;
+    server.state.append_file(
+        "/etc/nginx/nginx.conf",
+        "worker_processes auto;\nerror_log /var/log/nginx/error.log;\n",
+    );
+    server
+        .state
+        .append_file("/var/log/live.log", "2026-12-22 INFO boot-ok\n");
+
+    let config = DispatcherConfig {
+        ssh_config: server.ssh_config(),
+        ..DispatcherConfig::mvp()
+    };
+    let dispatcher = Arc::new(Dispatcher::open_in_memory(config).await.unwrap());
+    let dev_conn = server
+        .register_conn(&dispatcher, "dev-rev", Environment::Dev)
+        .await;
+    let prod_conn = server
+        .register_conn(&dispatcher, "prod-rev", Environment::Prod)
+        .await;
+
+    // A) 审批等待期间撤销 MCP 授权 → 即使桌面端点击批准，建流前 TOCTOU 复核仍必须硬拒绝并写 Denied 审计！
+    let prod_grant = dispatcher
+        .grant_mcp_read_only("cursor-toctou", Some(prod_conn), None, None)
+        .unwrap();
+    let mcp_toctou = Principal::McpClient {
+        client: "cursor-toctou".into(),
+        grant: prod_grant.id,
+    };
+
+    let mut desktop = dispatcher.register_desktop_approver();
+    let d_approve = Arc::clone(&dispatcher);
+    let revoke_and_approve = tokio::spawn(async move {
+        let card = desktop
+            .next_request()
+            .await
+            .expect("收到 Prod L1 日志流审批卡");
+        assert_eq!(card.environment, Environment::Prod);
+        assert_eq!(card.assessment.level(), RiskLevel::L1);
+
+        // 批准之前撤销该 MCP 授权！
+        assert!(d_approve.revoke_mcp_grant(prod_grant.id));
+
+        d_approve
+            .resolve_approval(
+                card.invocation_id,
+                ApprovalAction::Approve {
+                    approver: "human:desktop-toctou".into(),
+                    params_hash: card.params_hash,
+                    confirmed_connection_name: None,
+                },
+            )
+            .unwrap();
+    });
+
+    let mut prod_opts = StreamSessionOpenOptions::new("/etc/nginx/nginx.conf");
+    prod_opts.connect_options = Some(server.connect_options());
+    let toctou_err = dispatcher
+        .sessions()
+        .open_stream(&mcp_toctou, prod_conn, prod_opts)
+        .await
+        .expect_err("审批等待期间 MCP 授权被撤销后必须阻断建流");
+    revoke_and_approve.await.unwrap();
+    assert!(
+        matches!(toctou_err, DispatchError::McpUnauthorized { .. }),
+        "期望 McpUnauthorized，实际：{toctou_err:?}"
+    );
+
+    let denied_audits = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new(CAP_SESSION_STREAM_OPEN).unwrap()),
+            decision: Some(AuditDecision::Denied),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        !denied_audits.records.is_empty(),
+        "审批后 MCP 撤销拦截必须写入 Denied 主审计"
+    );
+
+    // B) 运行中撤销 MCP 授权 → 即使轮询间隔长达 5 秒，也必须在毫秒级立即中止流并写 session_closed(mcp_grant_revoked)
+    let live_grant = dispatcher
+        .grant_mcp_read_only("cursor-live", Some(dev_conn), None, None)
+        .unwrap();
+    let mcp_live = Principal::McpClient {
+        client: "cursor-live".into(),
+        grant: live_grant.id,
+    };
+    let mut live_opts = StreamSessionOpenOptions::new("/var/log/live.log");
+    live_opts.poll_interval = Some(Duration::from_secs(5));
+    live_opts.max_duration = Some(Duration::from_secs(30));
+    live_opts.max_lines = Some(50);
+    live_opts.connect_options = Some(server.connect_options());
+
+    let mut opened = dispatcher
+        .sessions()
+        .open_stream(&mcp_live, dev_conn, live_opts)
+        .await
+        .expect("有效 MCP 只读授权在 Dev 打开普通日志流应成功");
+    let live_sid = opened.info.session_id;
+
+    // 收到首帧日志
+    let first = tokio::time::timeout(Duration::from_secs(3), opened.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(first, StreamEvent::Lines { .. }));
+
+    // 同时测试另一自动主体尝试越权关闭他人流必须被拒且写主审计
+    let other_agent = Principal::BuiltinAgent {
+        session: Uuid::now_v7(),
+        model: "other-agent".into(),
+    };
+    let unauth_close = dispatcher
+        .sessions()
+        .close_stream(&other_agent, live_sid)
+        .await
+        .expect_err("其他自动主体不得关闭他人日志流");
+    assert!(unauth_close.is_denied());
+    let close_denied_audits = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new(CAP_SESSION_STREAM_CLOSE).unwrap()),
+            decision: Some(AuditDecision::Denied),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(close_denied_audits.records.len(), 1);
+
+    // 远端追加新日志并立即撤销 MCP 授权（远短于 5s 轮询周期）
+    server
+        .state
+        .append_file("/var/log/live.log", "2026-12-22 INFO AFTER_REVOKE_LEAK\n");
+    assert!(dispatcher.revoke_mcp_grant(live_grant.id));
+
+    let closed_ev = tokio::time::timeout(Duration::from_secs(2), opened.events.recv())
+        .await
+        .expect("撤销 MCP 授权后活跃流必须在 2 秒内立即终止（无需等 5s 轮询周期）")
+        .expect("应收到 Closed 事件");
+    match closed_ev {
+        StreamEvent::Closed { reason, .. } => {
+            assert_eq!(reason, "mcp_grant_revoked");
+        }
+        other => panic!("撤销后不得再推送日志行，期望 Closed(mcp_grant_revoked)，实际：{other:?}"),
+    }
+
+    let entry = dispatcher
+        .check_single_session_integrity(live_sid)
+        .await
+        .unwrap()
+        .expect("应存在已关闭流会话审计");
+    assert!(entry.integrity.is_intact());
+    assert_eq!(
+        entry.summary.close_reason.as_deref(),
+        Some("mcp_grant_revoked")
+    );
+
+    // C) 尾部 `..` 路径规整与 `/dev/<device>` 设备路径升档回归
+    let ro_dev_grant = dispatcher
+        .grant_mcp_read_only("cursor-paths", Some(dev_conn), None, None)
+        .unwrap();
+    let mcp_paths = Principal::McpClient {
+        client: "cursor-paths".into(),
+        grant: ro_dev_grant.id,
+    };
+    for bypass_path in ["/etc/shadow/x/..", ".ssh/id_rsa/sub/.."] {
+        let mut opts = StreamSessionOpenOptions::new(bypass_path);
+        opts.connect_options = Some(server.connect_options());
+        let err = dispatcher
+            .sessions()
+            .open_stream(&mcp_paths, dev_conn, opts)
+            .await
+            .expect_err("尾部 `..` 路径规整后命中凭据文件必须被只读 MCP 边界拒绝");
+        assert!(
+            matches!(err, DispatchError::McpUnauthorized { .. }),
+            "路径 `{bypass_path}` 期望 McpUnauthorized，实际：{err:?}"
+        );
+    }
+    // `/dev/sda` 在 Prod 对自动主体应升档至 L1（离线桌面端拒绝，绝不按 L0 静默放行）
+    let mut dev_opts = StreamSessionOpenOptions::new("/dev/sda");
+    dev_opts.connect_options = Some(server.connect_options());
+    let dev_err = dispatcher
+        .sessions()
+        .open_stream(&other_agent, prod_conn, dev_opts)
+        .await
+        .expect_err("Prod 自动主体读取 /dev/sda 必须升档触发审批（桌面离线拒绝）");
+    assert!(matches!(dev_err, DispatchError::DesktopOffline { .. }));
+}
+
+// ========================================================================= 15. 回归测试：StreamSession 自动主体多行与跨轮询 PEM 私钥块零泄露脱敏
+
+#[tokio::test]
+async fn stream_session_redacts_multiline_and_cross_poll_pem_private_keys_for_automated_principals()
+{
+    let sandbox = TempSandbox::new("stream-pem-redact");
+    let server = EmbeddedSshServer::start(&sandbox, 12, "ops", "Pass#Pem12").await;
+
+    // 构造包含完整多行加密 RSA PEM（含 Proc-Type / DEK-Info / 空行 / 短尾行）
+    // 以及跨轮询切分的 OpenSSH PEM 私钥前半段的日志文件
+    let initial_log = [
+        "2026-12-22 INFO start-pem-test",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "Proc-Type: 4,ENCRYPTED",
+        "DEK-Info: AES-128-CBC,0123456789ABCDEF",
+        "",
+        "MIIEowIBAAKCAQEAFirstSecretBodyLineAlpha0123456789",
+        "SecondSecretBodyLineBeta9876543210",
+        "aB9z==",
+        "-----END RSA PRIVATE KEY-----",
+        "2026-12-22 INFO mid-marker-ok",
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "b3BlbnNzaC1rZXktdjEAAAAACmF1dG9zZWNyZXQ=",
+        "",
+    ]
+    .join("\n");
+    server.state.append_file("/var/log/pem.log", &initial_log);
+
+    let config = DispatcherConfig {
+        ssh_config: server.ssh_config(),
+        ..DispatcherConfig::mvp()
+    };
+    let dispatcher = Dispatcher::open_in_memory(config).await.unwrap();
+    let dev_conn = server
+        .register_conn(&dispatcher, "dev-pem", Environment::Dev)
+        .await;
+
+    let agent = Principal::BuiltinAgent {
+        session: Uuid::now_v7(),
+        model: "pem-guard-agent".into(),
+    };
+    let mut opts = StreamSessionOpenOptions::new("/var/log/pem.log");
+    opts.poll_interval = Some(Duration::from_millis(25));
+    opts.max_lines = Some(50);
+    opts.max_duration = Some(Duration::from_secs(5));
+    opts.connect_options = Some(server.connect_options());
+
+    let mut stream = dispatcher
+        .sessions()
+        .open_stream(&agent, dev_conn, opts)
+        .await
+        .unwrap();
+
+    // 第 1 批：应收到起始行、折叠后的 [已脱敏:private_key]、中间标记与第 2 个 PEM 折叠标记
+    let mut all_lines = Vec::new();
+    let mut total_redactions = 0usize;
+    let first = tokio::time::timeout(Duration::from_secs(3), stream.events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    match first {
+        StreamEvent::Lines {
+            lines,
+            redaction_stats,
+            ..
+        } => {
+            total_redactions += redaction_stats.value_redactions;
+            all_lines.extend(lines);
+        }
+        other => panic!("期望首批 Lines，实际：{other:?}"),
+    }
+
+    // 第 2 批（跨轮询边界）：追加第 2 把 PEM 的剩余私钥正文、短尾行、END 行以及结束正常日志行
+    let second_chunk = [
+        "CrossPollSecretBodyLineGamma55555",
+        "xy12==",
+        "-----END OPENSSH PRIVATE KEY-----",
+        "2026-12-22 INFO after-cross-poll-ok",
+        "",
+    ]
+    .join("\n");
+    server.state.append_file("/var/log/pem.log", &second_chunk);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !all_lines.iter().any(|l| l.contains("after-cross-poll-ok"))
+        && tokio::time::Instant::now() < deadline
+    {
+        if let Ok(Some(StreamEvent::Lines {
+            lines,
+            redaction_stats,
+            ..
+        })) = tokio::time::timeout(Duration::from_millis(500), stream.events.recv()).await
+        {
+            total_redactions += redaction_stats.value_redactions;
+            all_lines.extend(lines);
+        }
+    }
+
+    dispatcher
+        .sessions()
+        .close_stream(&agent, stream.info.session_id)
+        .await
+        .unwrap();
+
+    assert!(
+        all_lines.iter().any(|l| l.contains("start-pem-test")),
+        "正常起始日志行应保留：{all_lines:?}"
+    );
+    assert!(
+        all_lines.iter().any(|l| l.contains("mid-marker-ok")),
+        "两把 PEM 之间的正常日志行应保留：{all_lines:?}"
+    );
+    assert!(
+        all_lines.iter().any(|l| l.contains("after-cross-poll-ok")),
+        "跨轮询 PEM 结束后的正常日志行应恢复输出：{all_lines:?}"
+    );
+    assert!(
+        all_lines
+            .iter()
+            .filter(|l| l.contains("[已脱敏:private_key]"))
+            .count()
+            >= 2,
+        "两段多行 PEM 私钥块均应折叠为 [已脱敏:private_key]：{all_lines:?}"
+    );
+    assert!(total_redactions >= 2);
+
+    let joined_out = all_lines.join("\n");
+    for forbidden in [
+        "Proc-Type",
+        "DEK-Info",
+        "0123456789ABCDEF",
+        "MIIEowIBAAKCAQEAFirstSecretBodyLineAlpha",
+        "SecondSecretBodyLineBeta",
+        "aB9z==",
+        "b3BlbnNzaC1rZXktdjE",
+        "CrossPollSecretBodyLineGamma",
+        "xy12==",
+        "END RSA PRIVATE KEY",
+        "END OPENSSH PRIVATE KEY",
+    ] {
+        assert!(
+            !joined_out.contains(forbidden),
+            "自动主体日志流绝不可泄露 PEM 私钥片断 `{forbidden}`，实际输出：\n{joined_out}"
+        );
+    }
+}
+
+// ========================================================================= 16. 回归测试：DbSession::query 只读边界 + 裸 TCL 全变体拦截 + 行阈值单次记因
+
+#[tokio::test]
+async fn db_session_query_blocks_writes_returning_and_session_state_mutations_plus_raw_tcl() {
+    let sandbox = TempSandbox::new("db-query-readonly-guard");
+    let db_path = sandbox.path("guard.sqlite");
+    seed_sqlite(&db_path).await;
+
+    let mut cfg = DispatcherConfig::mvp();
+    cfg.row_threshold = 2; // 3 行表在 Staging 环境触发审批、非生产预览与 RowsOverThreshold，验证不重复记因
+    let dispatcher = Arc::new(Dispatcher::open_in_memory(cfg).await.unwrap());
+    let conn = register_sqlite(
+        &dispatcher,
+        "staging-guard-db",
+        &db_path,
+        Environment::Staging,
+    )
+    .await;
+
+    let sess = dispatcher
+        .sessions()
+        .open_db_session(&human(), conn, DbSessionOpenOptions::read_write())
+        .await
+        .unwrap();
+
+    // 1) DbSession::query() 必须硬拒绝任何写语句（含 RETURNING *）与篡改会话只读态语句，并落 Denied 审计
+    for forbidden_in_query in [
+        "DELETE FROM users WHERE id = 1 RETURNING *",
+        "UPDATE users SET status = 9 WHERE id = 1 RETURNING *",
+        "INSERT INTO users (id, name, email, status) VALUES (99, 'x', 'x@e.com', 1) RETURNING *",
+        "UPDATE users SET status = 9 WHERE id = 1",
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET default_transaction_read_only = off",
+        "PRAGMA query_only = 0",
+    ] {
+        let err = dispatcher
+            .sessions()
+            .query(&human(), sess.session_id, forbidden_in_query, None, None)
+            .await
+            .expect_err("DbSession::query() 必须硬拒绝写/RETURNING/会话态修改语句");
+        assert!(
+            matches!(err, DispatchError::Denied { .. }),
+            "SQL `{forbidden_in_query}` 期望 Denied，实际：{err:?}"
+        );
+    }
+
+    let query_denied_audits = dispatcher
+        .search_audit(&AuditFilter {
+            capability: Some(CapabilityId::new(CAP_SESSION_DB_QUERY).unwrap()),
+            decision: Some(AuditDecision::Denied),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        query_denied_audits.records.len(),
+        7,
+        "7 次越界 query() 调用均应写入 Denied 主审计"
+    );
+
+    // 2) 确认数据库记录完好无损（上述 RETURNING * 写语句未落库）
+    let verify_q = dispatcher
+        .sessions()
+        .query(
+            &human(),
+            sess.session_id,
+            "SELECT id, status FROM users ORDER BY id LIMIT 10",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(verify_q.result.row_count, 3);
+    assert_eq!(verify_q.result.rows[0][1], json!(1));
+
+    // 3) 裸 TCL 语句（含 PostgreSQL ABORT、PREPARE TRANSACTION、前导括号变体、XA）在 query/execute 均被拒绝
+    for raw_tcl in [
+        "ABORT",
+        "PREPARE TRANSACTION 'tx_2pc'",
+        "(BEGIN)",
+        "(/* trick */ ABORT)",
+        "START TRANSACTION",
+        "XA START 'x1'",
+    ] {
+        let q_err = dispatcher
+            .sessions()
+            .query(&human(), sess.session_id, raw_tcl, None, None)
+            .await
+            .expect_err("query() 必须拒绝裸 TCL");
+        assert!(
+            matches!(q_err, DispatchError::InvalidParams { .. }),
+            "query `{raw_tcl}` 期望 InvalidParams，实际：{q_err:?}"
+        );
+
+        let e_err = dispatcher
+            .sessions()
+            .execute(&human(), sess.session_id, raw_tcl, None)
+            .await
+            .expect_err("execute() 必须拒绝裸 TCL");
+        assert!(
+            matches!(e_err, DispatchError::InvalidParams { .. }),
+            "execute `{raw_tcl}` 期望 InvalidParams，实际：{e_err:?}"
+        );
+    }
+
+    // 4) execute() 亦禁止裸改会话只读/事务模式
+    for state_mut in [
+        "SET SESSION TRANSACTION READ WRITE",
+        "SET default_transaction_read_only = off",
+        "PRAGMA query_only = 0",
+    ] {
+        let err = dispatcher
+            .sessions()
+            .execute(&human(), sess.session_id, state_mut, None)
+            .await
+            .expect_err("execute() 应拒绝裸改会话只读/事务态");
+        assert!(matches!(err, DispatchError::InvalidParams { .. }));
+    }
+
+    // 5) 非阻塞优化回归：超行阈值写操作（3 行 > row_threshold 2）只追加一次 RowsOverThreshold 理由
+    let mut desktop = dispatcher.register_desktop_approver();
+    let d_approve = Arc::clone(&dispatcher);
+    let approve_task = tokio::spawn(async move {
+        let card = tokio::time::timeout(Duration::from_secs(5), desktop.next_request())
+            .await
+            .expect("应在 5 秒内收到 Staging 审批卡")
+            .expect("收到 Staging 审批卡");
+        let threshold_hits = card
+            .assessment
+            .reasons()
+            .iter()
+            .filter(|r| r.code() == RiskCode::RowsOverThreshold)
+            .count();
+        assert_eq!(
+            threshold_hits,
+            1,
+            "RowsOverThreshold 不得重复追加：{:?}",
+            card.assessment.reasons()
+        );
+        d_approve
+            .resolve_approval(
+                card.invocation_id,
+                ApprovalAction::Approve {
+                    approver: "human:desktop-threshold".into(),
+                    params_hash: card.params_hash,
+                    confirmed_connection_name: None,
+                },
+            )
+            .unwrap();
+    });
+
+    let exec_out = dispatcher
+        .sessions()
+        .execute(
+            &human(),
+            sess.session_id,
+            "UPDATE users SET status = 2 WHERE id >= 1",
+            None,
+        )
+        .await
+        .unwrap();
+    approve_task.await.unwrap();
+    assert_eq!(exec_out.result.rows_affected, 3);
+    assert_eq!(
+        exec_out
+            .assessment
+            .reasons()
+            .iter()
+            .filter(|r| r.code() == RiskCode::RowsOverThreshold)
+            .count(),
+        1
+    );
+
+    dispatcher
+        .sessions()
+        .close_db_session(&human(), sess.session_id)
+        .await
+        .unwrap();
 }
