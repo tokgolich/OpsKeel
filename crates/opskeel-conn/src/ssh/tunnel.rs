@@ -20,6 +20,20 @@ use crate::error::{ConnError, sanitize_message};
 use crate::ssh::auth::SshClientSession;
 use crate::types::DbEndpointOverride;
 
+/// 单条入站转发连接向远端打开 `direct-tcpip` 通道的超时上限。
+const DIRECT_TCPIP_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn wait_session_disconnected(disconnect_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *disconnect_rx.borrow() {
+            return;
+        }
+        if disconnect_rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 /// 本地端口转发规格（`ssh -L` 语义）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalForwardSpec {
@@ -157,6 +171,7 @@ impl TunnelHandle {
         let remote_port = spec.remote_port;
 
         let task_session = Arc::clone(&session);
+        let mut disconnect_rx = session.subscribe_disconnect();
         let task_active = Arc::clone(&active);
         let task_aborts = Arc::clone(&child_aborts);
         let task_remote_host = remote_host.clone();
@@ -173,6 +188,10 @@ impl TunnelHandle {
                             break;
                         }
                     }
+                    () = wait_session_disconnected(&mut disconnect_rx) => {
+                        // 远端 SSH 或任一 ProxyJump 跳板断线时，无需等待新入站连接，立即回收本地监听端口。
+                        break;
+                    }
                     accepted = listener.accept() => {
                         let Ok((mut tcp_stream, peer_addr)) = accepted else {
                             break;
@@ -181,16 +200,17 @@ impl TunnelHandle {
                         let sess = Arc::clone(&task_session);
                         let r_host = task_remote_host.clone();
                         let child_handle = tokio::spawn(async move {
-                            let Ok(channel) = sess
-                                .handle()
-                                .channel_open_direct_tcpip(
+                            let open_res = tokio::time::timeout(
+                                DIRECT_TCPIP_OPEN_TIMEOUT,
+                                sess.handle().channel_open_direct_tcpip(
                                     r_host,
                                     u32::from(remote_port),
                                     peer_addr.ip().to_string(),
                                     u32::from(peer_addr.port()),
-                                )
-                                .await
-                            else {
+                                ),
+                            )
+                            .await;
+                            let Ok(Ok(channel)) = open_res else {
                                 return;
                             };
                             let mut ssh_stream = channel.into_stream();
@@ -204,7 +224,7 @@ impl TunnelHandle {
                 }
             }
 
-            // 退出循环时显式丢弃监听器并立即中止全部子转发任务。
+            // 退出循环时显式丢弃监听器并立即中止全部子转发任务，确保端口确定性回收。
             drop(listener);
             if let Ok(mut guard) = task_aborts.lock() {
                 for abort_h in guard.drain(..) {

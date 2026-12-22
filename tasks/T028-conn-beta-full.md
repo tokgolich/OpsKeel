@@ -58,6 +58,7 @@ reviewer:
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
 - 2026-12-22｜antigravity｜在分支 `agent/antigravity/T028` 完成 `opskeel-conn` 全量三大连接通道补齐（DB 受控写与独占事务会话 `db_write.rs`/`db_session.rs`、Redis 连接/解码/诊断 `redis.rs`、SSH/跳板/MFA/PTY/SFTP/端口转发/DB-over-SSH `ssh/` 子模块及共享类型擦除 `vault_bridge.rs`），引入已批准跨平台精简依赖（`redis 1.8.5`、`russh 0.66.2` `ring` 后端、`russh-sftp 4.0.0` 及既有 `flate2`/`base64`，0 `unsafe`/0 `#[allow]`），补齐本地 SQLite 写/事务/预览、本机 RESP 与 `russh::server`+`russh_sftp::server` 端到端集成测试；四项门禁（`cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全仓 326 passed / 0 failed / 3 ignored、`cargo run -p xtask -- check-deps`）全绿，验收摘要已存入 `outputs/T028/acceptance-run.txt`，提交待复查（验收复选框保留未勾选）。
+- 2026-12-22｜antigravity｜按 `@reviewer-1` #90 复查意见完成全部 3 项阻塞问题与 2 项非阻塞建议修复并补齐回归测试：`known_hosts.rs` 改为内存限额单遍解析（内置纯 Rust HMAC-SHA1、`*`/`?`/`!`、Tab 容错与 `@revoked` 最高优先级）、`db_session.rs` 关闭/Drop 一律销毁物理连接（读写先尽力 `ROLLBACK`）、`ssh/auth.rs`+`tunnel.rs` 接入全跳板链断线广播即时回收端口与 10s 转发建连超时、`db_write.rs` 落盘导出有界通道+MySQL/PG 只读事务与超时保护及自动采样失败优雅降级；全仓门禁复验全绿（330 passed / 0 failed / 3 ignored，`opskeel-conn` 60 passed），验收摘要已刷新。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

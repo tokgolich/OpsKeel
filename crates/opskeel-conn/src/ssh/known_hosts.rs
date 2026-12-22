@@ -3,7 +3,11 @@
 //! 安全约束（ADR-002 §2.3）：
 //! - 默认策略 [`HostKeyPolicy::Strict`] 拒绝所有未知与已变更的主机密钥，
 //!   并在 [`ConnError::SshHostKeyUntrusted`] 中返回精确算法名与 `SHA256:...` 指纹供人工核验；
-//! - 支持标准 OpenSSH `known_hosts` 格式（明文主机、`[host]:port`、逗号多主机、以及 `|1|...` HMAC-SHA1 哈希主机）。
+//! - 全量基于已限额读入内存的字节（上限 16 MiB）单遍解析，绝不二次读盘绕过上限；
+//! - 完整支持 OpenSSH `known_hosts` 规范：明文主机、`[host]:port`、`*`/`?` 通配符、`!` 否定模式、
+//!   逗号多主机、`@revoked` / `@cert-authority`、Tab/空格分隔以及 `|1|<salt>|<hash>` HMAC-SHA1 哈希主机；
+//! - `@revoked` 拥有最高优先级（无论明文、通配符还是哈希，且无论位于信任行之前或之后），绝不被提前短路绕过；
+//! - 单行格式异常仅跳过该行，绝不中断后续条目解析或把密钥变更降级为 `Unknown`。
 
 use std::fmt;
 use std::fs::File;
@@ -11,15 +15,15 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// `known_hosts` 单文件安全读取上限（16 MiB，防止畸形或特殊设备文件引发 OOM）。
-const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
-
-use russh::keys::{
-    HashAlg, PublicKey, check_known_hosts_path, known_hosts, parse_public_key_base64,
-};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use russh::keys::{HashAlg, PublicKey, known_hosts, parse_public_key_base64};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ConnError, HostKeyRejectReason, sanitize_message};
+
+/// `known_hosts` 单文件安全读取上限（16 MiB，防止畸形或特殊设备文件引发 OOM）。
+const MAX_KNOWN_HOSTS_BYTES: u64 = 16 * 1024 * 1024;
 
 /// 供人工核验回调展示的远端主机公钥信息（仅含公钥与指纹，绝不含私密材料）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,8 +171,9 @@ pub fn verify_host_key(
     }
 }
 
-/// 针对指定 `known_hosts` 文件执行严格校验：
-/// - 命中相同主机与完全一致公钥 → `Ok(())`；
+/// 针对指定 `known_hosts` 文件执行严格校验（单次限额读入内存全量解析）：
+/// - 命中任意 `@revoked`（明文 / `*`/`?` 通配符 / `|1|...` 哈希）且公钥一致 → 立即返回 `Changed`；
+/// - 无吊销且命中相同主机与一致公钥 → `Ok(())`；
 /// - 命中相同主机但记录的公钥均不匹配 → `Err(SshHostKeyUntrusted { reason: Changed { line } })`；
 /// - 文件不存在或未收录该主机 → `Err(SshHostKeyUntrusted { reason: Unknown })`。
 pub fn verify_known_hosts_file(
@@ -221,25 +226,47 @@ pub fn verify_known_hosts_file(
         });
     }
 
-    let reader = BufReader::new(raw_buf.as_slice());
+    verify_known_hosts_bytes(host, port, pubkey, &raw_buf)
+}
+
+/// 基于已限额读入内存的 `known_hosts` 字节内容执行单遍完整解析与校验。
+fn verify_known_hosts_bytes(
+    host: &str,
+    port: u16,
+    pubkey: &PublicKey,
+    raw_buf: &[u8],
+) -> Result<(), ConnError> {
+    let algorithm = pubkey.algorithm().as_str().to_owned();
+    let fingerprint = public_key_fingerprint_sha256(pubkey);
+
+    let mut reader = BufReader::new(raw_buf);
+    let mut line_bytes = Vec::new();
+    let mut line_no = 0usize;
     let mut matched_valid = false;
     let mut host_matched_line: Option<usize> = None;
-    let mut has_hashed_entries = false;
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line_no = idx + 1;
-        let line = line_res.map_err(|err| ConnError::SshConnectFailed {
-            detail: sanitize_message(
-                &format!("读取 known_hosts 文件第 {line_no} 行失败：{err}"),
-                &[],
-            ),
+    loop {
+        line_bytes.clear();
+        let n = reader.read_until(b'\n', &mut line_bytes).map_err(|err| {
+            ConnError::SshConnectFailed {
+                detail: sanitize_message(&format!("解析 known_hosts 失败：{err}"), &[]),
+            }
         })?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+
+        // 单行若含非 UTF-8 字节仅跳过该行，不中断其余合法条目。
+        let Ok(line) = std::str::from_utf8(&line_bytes) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        // 处理 @cert-authority / @revoked 标记行：@revoked 拥有最高优先级，即便前面出现过
-        // 普通信任行也必须完整扫描完文件再放行，防止后续吊销条目被短路绕过。
+
+        // 支持空格与 Tab 分隔符（`split_whitespace` 天然兼容空格与 `\t`）。
         let mut parts = trimmed.split_whitespace();
         let Some(first) = parts.next() else {
             continue;
@@ -259,12 +286,7 @@ pub fn verify_known_hosts_file(
             continue;
         };
 
-        if hosts_field.starts_with("|1|") {
-            has_hashed_entries = true;
-            continue;
-        }
-
-        if !matches_plain_known_host(host, port, hosts_field) {
+        if !matches_known_host_field(host, port, hosts_field) {
             continue;
         }
 
@@ -272,6 +294,8 @@ pub fn verify_known_hosts_file(
             continue;
         };
 
+        // `@revoked` 拥有绝对最高优先级：无论明文、通配符（如 `@revoked *`）或哈希（如 `@revoked |1|...`），
+        // 亦无论其出现在普通信任行之前还是之后，命中即立即拒绝。
         if marker.is_some_and(|m| m.eq_ignore_ascii_case("@revoked")) {
             if recorded == *pubkey {
                 return Err(ConnError::SshHostKeyUntrusted {
@@ -287,6 +311,7 @@ pub fn verify_known_hosts_file(
             continue;
         }
         if marker.is_some() {
+            // 例如 `@cert-authority` 暂不作为普通主机密钥放行，跳过且不中断后续行。
             continue;
         }
 
@@ -299,24 +324,6 @@ pub fn verify_known_hosts_file(
 
     if matched_valid {
         return Ok(());
-    }
-
-    // 若文件中存在 `|1|...` HMAC-SHA1 哈希主机项，进一步委托 `russh::keys::check_known_hosts_path` 校验。
-    if has_hashed_entries {
-        match check_known_hosts_path(host, port, pubkey, path) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
-            Err(russh::keys::Error::KeyChanged { line }) => {
-                return Err(ConnError::SshHostKeyUntrusted {
-                    host: host.to_owned(),
-                    port,
-                    algorithm,
-                    fingerprint,
-                    reason: HostKeyRejectReason::Changed { line: Some(line) },
-                });
-            }
-            Err(_) => {}
-        }
     }
 
     let reason = match host_matched_line {
@@ -364,22 +371,222 @@ fn resolve_known_hosts_path(custom: Option<&Path>) -> Result<PathBuf, ConnError>
     }
 }
 
-fn matches_plain_known_host(host: &str, port: u16, hosts_field: &str) -> bool {
-    let bracketed = format!("[{host}]:{port}");
-    for entry in hosts_field.split(',') {
-        let entry = entry.trim();
-        if entry.is_empty() || entry.starts_with('!') {
+/// 匹配 OpenSSH `known_hosts` 主机字段（逗号分隔）：
+/// - 支持 `!pattern` 否定模式（任一否定模式命中则整行不匹配）；
+/// - 支持 `|1|<base64_salt>|<base64_hmac_sha1>` 哈希主机；
+/// - 支持 `*` / `?` 通配符（ASCII 大小写不敏感）与 `[host]:port` 端口限定格式。
+fn matches_known_host_field(host: &str, port: u16, hosts_field: &str) -> bool {
+    let mut positive_matched = false;
+    for raw_pat in hosts_field.split(',') {
+        let pat = raw_pat.trim();
+        if pat.is_empty() {
             continue;
         }
-        if port == 22 {
-            if entry.eq_ignore_ascii_case(host) || entry.eq_ignore_ascii_case(&bracketed) {
-                return true;
+        if let Some(neg_pat) = pat.strip_prefix('!') {
+            if !neg_pat.is_empty() && matches_single_host_pattern(host, port, neg_pat) {
+                return false;
             }
-        } else if entry.eq_ignore_ascii_case(&bracketed) {
-            return true;
+        } else if matches_single_host_pattern(host, port, pat) {
+            positive_matched = true;
         }
     }
-    false
+    positive_matched
+}
+
+/// 匹配单条主机模式（哈希项或通配符/明文项）。
+fn matches_single_host_pattern(host: &str, port: u16, pattern: &str) -> bool {
+    if pattern.starts_with("|1|") {
+        return matches_hashed_host_entry(host, port, pattern);
+    }
+
+    let bracketed = format!("[{host}]:{port}");
+    if port == 22 {
+        wildcard_match_ascii_ci(pattern, host) || wildcard_match_ascii_ci(pattern, &bracketed)
+    } else if pattern.starts_with('[') {
+        wildcard_match_ascii_ci(pattern, &bracketed)
+    } else if pattern == "*" {
+        // OpenSSH 规范中 `@revoked * <key>` 或裸 `*` 匹配任意主机与任意端口。
+        true
+    } else {
+        // 非 22 端口仅允许带 `[host]:port` 显式端口的模式匹配（避免裸域名跨端口误匹配），
+        // 但若通配模式形如 `*:2222` 或包含 `]:`，仍按 `[host]:port` 匹配。
+        if pattern.contains("]:") {
+            wildcard_match_ascii_ci(pattern, &bracketed)
+        } else {
+            false
+        }
+    }
+}
+
+/// 校验 OpenSSH `|1|<base64_salt>|<base64_hmac_sha1>` 哈希主机项。
+///
+/// 遵循 OpenSSH `hostfile.c` 规范：
+/// - 标准端口 22 校验 `host`（及兼容 `[host]:22`）；
+/// - 非 22 端口校验 `[host]:{port}`。
+fn matches_hashed_host_entry(host: &str, port: u16, entry: &str) -> bool {
+    let Some(rest) = entry.strip_prefix("|1|") else {
+        return false;
+    };
+    let Some((salt_b64, digest_b64)) = rest.split_once('|') else {
+        return false;
+    };
+    if digest_b64.contains('|') {
+        return false;
+    }
+    let Ok(salt) = BASE64_STD.decode(salt_b64) else {
+        return false;
+    };
+    let Ok(expected) = BASE64_STD.decode(digest_b64) else {
+        return false;
+    };
+    if salt.is_empty() || expected.len() != 20 {
+        return false;
+    }
+
+    let bracketed = format!("[{host}]:{port}");
+    if port == 22 {
+        constant_time_eq_20(&hmac_sha1(&salt, host.as_bytes()), &expected)
+            || constant_time_eq_20(&hmac_sha1(&salt, bracketed.as_bytes()), &expected)
+    } else {
+        constant_time_eq_20(&hmac_sha1(&salt, bracketed.as_bytes()), &expected)
+    }
+}
+
+fn constant_time_eq_20(a: &[u8; 20], b: &[u8]) -> bool {
+    if b.len() != 20 {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..20 {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// 线性时间通配符匹配（`*` 匹配任意 0+ 字符，`?` 匹配任意单个字符，ASCII 大小写不敏感，无回溯 ReDoS）。
+fn wildcard_match_ascii_ci(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let txt: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+/// 标准 RFC 2104 HMAC-SHA1（专用于解析 OpenSSH `known_hosts` `|1|...` 哈希主机项，零新增依赖、零 `unsafe`）。
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    const BLOCK_SIZE: usize = 64;
+    let mut key_block = [0u8; BLOCK_SIZE];
+    if key.len() > BLOCK_SIZE {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut ipad = [0x36u8; BLOCK_SIZE];
+    let mut opad = [0x5cu8; BLOCK_SIZE];
+    for i in 0..BLOCK_SIZE {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+
+    let mut inner_input = Vec::with_capacity(BLOCK_SIZE + message.len());
+    inner_input.extend_from_slice(&ipad);
+    inner_input.extend_from_slice(message);
+    let inner_hash = sha1_digest(&inner_input);
+
+    let mut outer_input = [0u8; BLOCK_SIZE + 20];
+    outer_input[..BLOCK_SIZE].copy_from_slice(&opad);
+    outer_input[BLOCK_SIZE..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer_input)
+}
+
+/// 标准 FIPS 180-4 SHA-1 摘要计算（仅用于 OpenSSH `known_hosts` `|1|...` 规范兼容）。
+fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity(data.len() + 72);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    let (chunks, _) = padded.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 80];
+        let (words, _) = chunk.as_chunks::<4>();
+        for (i, word) in words.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*word);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
 }
 
 #[cfg(test)]
@@ -394,6 +601,39 @@ mod tests {
         let kp = Ed25519Keypair::from_seed(&seed);
         let priv_key = PrivateKey::from(kp);
         priv_key.public_key().clone()
+    }
+
+    fn format_hashed_host(host: &str, port: u16, salt: &[u8]) -> String {
+        let target = if port == 22 {
+            host.to_owned()
+        } else {
+            format!("[{host}]:{port}")
+        };
+        let mac = hmac_sha1(salt, target.as_bytes());
+        format!("|1|{}|{}", BASE64_STD.encode(salt), BASE64_STD.encode(mac))
+    }
+
+    #[test]
+    fn hmac_sha1_matches_rfc2202_test_vectors() {
+        // RFC 2202 Test Case 1: key = 0x0b * 20, data = "Hi There"
+        let mac1 = hmac_sha1(&[0x0bu8; 20], b"Hi There");
+        assert_eq!(
+            mac1,
+            [
+                0xb6, 0x17, 0x31, 0x86, 0x55, 0x05, 0x72, 0x64, 0xe2, 0x8b, 0xc0, 0xb6, 0xfb, 0x37,
+                0x8c, 0x8e, 0xf1, 0x46, 0xbe, 0x00
+            ]
+        );
+
+        // RFC 2202 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+        let mac2 = hmac_sha1(b"Jefe", b"what do ya want for nothing?");
+        assert_eq!(
+            mac2,
+            [
+                0xef, 0xfc, 0xdf, 0x6a, 0xe5, 0xeb, 0x2f, 0xa2, 0xd2, 0x74, 0x16, 0xd5, 0xf1, 0x84,
+                0xdf, 0x9c, 0x25, 0x9a, 0x7c, 0x79
+            ]
+        );
     }
 
     #[test]
@@ -455,5 +695,96 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn known_hosts_enforces_wildcard_hashed_revoked_negation_and_tab_resilience() {
+        let key_a = gen_ed25519_pubkey(0x31);
+        let key_b = gen_ed25519_pubkey(0x32);
+        let key_c = gen_ed25519_pubkey(0x33);
+        let open_a = key_a.to_openssh().unwrap();
+        let open_b = key_b.to_openssh().unwrap();
+        let open_c = key_c.to_openssh().unwrap();
+
+        // 1. `@revoked * <key>` 即使位于普通信任行之后也必须拦截，不得绕过。
+        let content_wildcard_revoked = format!(
+            "[127.0.0.1]:2222 {open_a}\n\
+             @revoked * {open_a}\n"
+        );
+        let err1 = verify_known_hosts_bytes(
+            "127.0.0.1",
+            2222,
+            &key_a,
+            content_wildcard_revoked.as_bytes(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err1,
+            ConnError::SshHostKeyUntrusted {
+                reason: HostKeyRejectReason::Changed { line: Some(2) },
+                ..
+            }
+        ));
+
+        // 2. `@revoked |1|... <key>` 与普通信任行共存时，同样必须拦截。
+        let hashed_host = format_hashed_host("127.0.0.1", 2222, b"salt-revoked-1234567");
+        let content_hashed_revoked = format!(
+            "[127.0.0.1]:2222 {open_a}\n\
+             @revoked {hashed_host} {open_a}\n"
+        );
+        let err2 =
+            verify_known_hosts_bytes("127.0.0.1", 2222, &key_a, content_hashed_revoked.as_bytes())
+                .unwrap_err();
+        assert!(matches!(
+            err2,
+            ConnError::SshHostKeyUntrusted {
+                reason: HostKeyRejectReason::Changed { line: Some(2) },
+                ..
+            }
+        ));
+
+        // 3. 通配符 `?`/`*` 与 `!` 否定模式：被 `!` 排除的主机不命中该行。
+        let content_negation = format!(
+            "!bad.prod.local,*.prod.local {open_a}\n\
+             web-?.staging.local {open_b}\n"
+        );
+        verify_known_hosts_bytes("api.prod.local", 22, &key_a, content_negation.as_bytes())
+            .unwrap();
+        let err_neg =
+            verify_known_hosts_bytes("bad.prod.local", 22, &key_a, content_negation.as_bytes())
+                .unwrap_err();
+        assert!(matches!(
+            err_neg,
+            ConnError::SshHostKeyUntrusted {
+                reason: HostKeyRejectReason::Unknown,
+                ..
+            }
+        ));
+        verify_known_hosts_bytes(
+            "web-1.staging.local",
+            22,
+            &key_b,
+            content_negation.as_bytes(),
+        )
+        .unwrap();
+
+        // 4. 混含 `@revoked`、Tab 分隔、`@cert-authority` 与畸形行时，`|1|...` 哈希项仍能准确放行与报 Changed（绝不降级 Unknown）。
+        let hashed_target = format_hashed_host("10.0.0.8", 2200, b"salt-target-01234567");
+        let mixed = format!(
+            "@cert-authority *.corp.local {open_c}\n\
+             @revoked\told.host\t{open_c}\n\
+             malformed_line_without_key\n\
+             {hashed_target}\t{open_a}\n"
+        );
+        verify_known_hosts_bytes("10.0.0.8", 2200, &key_a, mixed.as_bytes()).unwrap();
+        let err_hashed_changed =
+            verify_known_hosts_bytes("10.0.0.8", 2200, &key_b, mixed.as_bytes()).unwrap_err();
+        assert!(matches!(
+            err_hashed_changed,
+            ConnError::SshHostKeyUntrusted {
+                reason: HostKeyRejectReason::Changed { line: Some(4) },
+                ..
+            }
+        ));
     }
 }

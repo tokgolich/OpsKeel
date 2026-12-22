@@ -166,12 +166,13 @@ fn default_mem_fs() -> BTreeMap<String, MemFsNode> {
     fs
 }
 
-/// 已启动的本机嵌入式 SSH/SFTP 服务器句柄（Drop 自动中止监听任务）。
+/// 已启动的本机嵌入式 SSH/SFTP 服务器句柄（Drop/stop 自动中止监听与全部活跃连接）。
 struct EmbeddedSshServer {
     port: u16,
     host_pubkey: PublicKey,
     policy: MockSshPolicy,
     abort_handle: AbortHandle,
+    active_conns: Arc<StdMutex<Vec<AbortHandle>>>,
 }
 
 impl EmbeddedSshServer {
@@ -205,13 +206,23 @@ impl EmbeddedSshServer {
         });
 
         let task_policy = policy.clone();
+        let active_conns: Arc<StdMutex<Vec<AbortHandle>>> = Arc::new(StdMutex::new(Vec::new()));
+        let conns_for_accept = Arc::clone(&active_conns);
         let join = tokio::spawn(async move {
             while let Ok((stream, _peer)) = listener.accept().await {
                 let conn_cfg = Arc::clone(&cfg);
                 let handler = MockSshSessionHandler::new(task_policy.clone());
-                tokio::spawn(async move {
-                    let _ = russh::server::run_stream(conn_cfg, stream, handler).await;
+                let conn_task = tokio::spawn(async move {
+                    if let Ok((_handle, session)) =
+                        russh::server::start_stream(conn_cfg, stream, handler).await
+                    {
+                        let _ = session.await;
+                    }
                 });
+                if let Ok(mut guard) = conns_for_accept.lock() {
+                    guard.retain(|h| !h.is_finished());
+                    guard.push(conn_task.abort_handle());
+                }
             }
         });
 
@@ -220,17 +231,28 @@ impl EmbeddedSshServer {
             host_pubkey,
             policy,
             abort_handle: join.abort_handle(),
+            active_conns,
         }
     }
 
     fn stop(self) {
         self.abort_handle.abort();
+        if let Ok(mut guard) = self.active_conns.lock() {
+            for h in guard.drain(..) {
+                h.abort();
+            }
+        }
     }
 }
 
 impl Drop for EmbeddedSshServer {
     fn drop(&mut self) {
         self.abort_handle.abort();
+        if let Ok(mut guard) = self.active_conns.lock() {
+            for h in guard.drain(..) {
+                h.abort();
+            }
+        }
     }
 }
 
@@ -1633,4 +1655,151 @@ async fn host_key_policy_in_options_inherits_manager_known_hosts_path() {
         .await
         .expect("open_pty inherits manager known_hosts_path");
     pty.close().await.expect("close");
+}
+
+#[tokio::test]
+async fn tunnel_auto_reclaims_loopback_port_on_remote_ssh_disconnect() {
+    let dir = TempTestDir::new("tunnel-remote-drop");
+    let kh_path = dir.file("known_hosts");
+
+    let (echo_port, echo_abort) = start_loopback_echo_service().await;
+    let (vault, mgr) = new_vault_and_manager(kh_path).await;
+
+    // 场景 A：直连 SSH 远端突然断线，不调用 stop()/drop() 也必须自动回收本地监听端口。
+    let direct_server = EmbeddedSshServer::start(
+        make_test_ed25519_key(81),
+        MockSshPolicy::with_password("drop-node", "ops", "drop-pw"),
+    )
+    .await;
+    mgr.trust_host_key(
+        "127.0.0.1",
+        direct_server.port,
+        &direct_server.host_pubkey,
+        None,
+    )
+    .expect("trust direct server");
+    let direct_rec = create_ssh_conn(
+        &vault,
+        "drop-direct",
+        direct_server.port,
+        "ops",
+        Some("drop-pw"),
+        None,
+    )
+    .await;
+
+    let spec = LocalForwardSpec::loopback(0, "127.0.0.1", echo_port);
+    let direct_tunnel = mgr
+        .open_local_tunnel(direct_rec.connection_ref(), &spec)
+        .await
+        .expect("open direct tunnel");
+    let direct_local_port = direct_tunnel.local_port();
+    assert!(direct_tunnel.is_active());
+
+    {
+        let mut client = TcpStream::connect(("127.0.0.1", direct_local_port))
+            .await
+            .expect("connect direct tunnel before disconnect");
+        client.write_all(b"before-drop").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ECHO:before-drop");
+    }
+
+    // 强制关闭远端 SSH 服务端，刻意保持 direct_tunnel 存活（不调 stop 也不 drop）。
+    direct_server.stop();
+
+    let mut direct_reclaimed = false;
+    for _ in 0..50 {
+        if !direct_tunnel.is_active()
+            && let Ok(listener) = TcpListener::bind(("127.0.0.1", direct_local_port)).await
+        {
+            drop(listener);
+            direct_reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        direct_reclaimed,
+        "远端 SSH 断线后即使未调用 stop()/drop()，本地端口 {direct_local_port} 仍必须自动回收"
+    );
+    drop(direct_tunnel);
+
+    // 场景 B：ProxyJump 多级跳板链路中跳板机断线，同样触发本地端口自动回收。
+    let bastion = EmbeddedSshServer::start(
+        make_test_ed25519_key(82),
+        MockSshPolicy::with_password("drop-bastion", "jump", "jump-pw"),
+    )
+    .await;
+    let target = EmbeddedSshServer::start(
+        make_test_ed25519_key(83),
+        MockSshPolicy::with_password("drop-target", "app", "app-pw"),
+    )
+    .await;
+    mgr.trust_host_key("127.0.0.1", bastion.port, &bastion.host_pubkey, None)
+        .expect("trust bastion");
+    mgr.trust_host_key("127.0.0.1", target.port, &target.host_pubkey, None)
+        .expect("trust target");
+
+    let _bastion_rec = create_ssh_conn(
+        &vault,
+        "drop-bastion",
+        bastion.port,
+        "jump",
+        Some("jump-pw"),
+        None,
+    )
+    .await;
+    let target_rec = create_ssh_conn(
+        &vault,
+        "drop-target",
+        target.port,
+        "app",
+        Some("app-pw"),
+        Some(SshOptions {
+            proxy_jump: Some("drop-bastion".into()),
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let jump_tunnel = mgr
+        .open_local_tunnel(target_rec.connection_ref(), &spec)
+        .await
+        .expect("open jumped tunnel");
+    let jump_local_port = jump_tunnel.local_port();
+    assert!(jump_tunnel.is_active());
+
+    {
+        let mut client = TcpStream::connect(("127.0.0.1", jump_local_port))
+            .await
+            .expect("connect jumped tunnel");
+        client.write_all(b"via-jump").await.unwrap();
+        let mut buf = [0u8; 32];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"ECHO:via-jump");
+    }
+
+    // 仅断开跳板机（目标机仍存活），刻意保持 jump_tunnel 不调用 stop()/drop()。
+    bastion.stop();
+
+    let mut jump_reclaimed = false;
+    for _ in 0..50 {
+        if !jump_tunnel.is_active()
+            && let Ok(listener) = TcpListener::bind(("127.0.0.1", jump_local_port)).await
+        {
+            drop(listener);
+            jump_reclaimed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(
+        jump_reclaimed,
+        "ProxyJump 跳板断线后即使未调用 stop()/drop()，本地端口 {jump_local_port} 仍必须自动回收"
+    );
+    drop(jump_tunnel);
+    target.stop();
+    echo_abort.abort();
 }

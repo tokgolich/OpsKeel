@@ -598,3 +598,144 @@ async fn pk_snapshot_and_streaming_export_cover_composite_pks_limits_and_early_d
 
     mgr.close().await;
 }
+
+#[tokio::test]
+async fn db_session_discards_connection_and_rolls_back_manual_begin_and_temp_state_on_close_and_drop()
+ {
+    let tmp = TempDirGuard::new("session-discard");
+    let db_path = tmp.db_path("session_discard.sqlite3");
+    seed_db(&db_path).await;
+
+    let (_vault, mgr, conn_ref) = setup_vault_and_manager(&db_path, Environment::Dev).await;
+
+    // 1. 手动 execute("BEGIN") + INSERT 后未调 commit 直接 close()：
+    //    即使 in_transaction == false，关闭时也必须尽力 ROLLBACK 并销毁物理连接，绝不污染共享池。
+    {
+        let mut s1 = mgr
+            .open_session(conn_ref, DbSessionMode::ReadWrite)
+            .await
+            .unwrap();
+        assert!(!s1.in_transaction());
+        s1.execute("BEGIN", None).await.unwrap();
+        s1.execute(
+            "INSERT INTO users (id, username, score, active) VALUES (901, 'manual_close_leak', 1.0, 1)",
+            None,
+        )
+        .await
+        .unwrap();
+        s1.close().await.unwrap();
+    }
+    let after_close = mgr
+        .query_readonly(
+            conn_ref,
+            "SELECT COUNT(*) FROM users WHERE id = 901",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_close.rows,
+        vec![vec![json!(0)]],
+        "手动 BEGIN + INSERT 后 close() 必须回滚未提交写入"
+    );
+
+    // 2. 手动 execute("BEGIN") + INSERT 后直接 drop(session)：
+    //    同样必须回滚并物理关闭，不锁表、不把未提交事务归还共享池。
+    {
+        let mut s2 = mgr
+            .open_session(conn_ref, DbSessionMode::ReadWrite)
+            .await
+            .unwrap();
+        assert!(!s2.in_transaction());
+        s2.execute("BEGIN", None).await.unwrap();
+        s2.execute(
+            "INSERT INTO users (id, username, score, active) VALUES (902, 'manual_drop_leak', 2.0, 1)",
+            None,
+        )
+        .await
+        .unwrap();
+        drop(s2);
+    }
+    // 稍作让步待 Drop 异步回滚与物理关连完成，随后验证共享写池健康可用且无脏数据。
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let after_drop = mgr
+        .query_readonly(
+            conn_ref,
+            "SELECT COUNT(*) FROM users WHERE id = 902",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        after_drop.rows,
+        vec![vec![json!(0)]],
+        "手动 BEGIN + INSERT 后 drop() 必须回滚未提交写入"
+    );
+    // 共享写池可立即正常执行写入，证明未被前序未提交连接锁死或污染。
+    let clean_write = mgr
+        .execute_write(
+            conn_ref,
+            "INSERT INTO users (id, username, score, active) VALUES (903, 'clean_after_drop', 3.0, 1)",
+            None,
+        )
+        .await
+        .expect("write pool must stay clean after session close/drop");
+    assert_eq!(clean_write.rows_affected, 1);
+
+    // 3. 会话级临时表验证物理连接已销毁（若连接被归还复用，后续会话仍能查到 TEMP TABLE）。
+    {
+        let mut s3 = mgr
+            .open_session(conn_ref, DbSessionMode::ReadWrite)
+            .await
+            .unwrap();
+        s3.execute("CREATE TEMP TABLE tmp_dirty_probe (v INTEGER)", None)
+            .await
+            .unwrap();
+        s3.execute("INSERT INTO tmp_dirty_probe VALUES (42)", None)
+            .await
+            .unwrap();
+        s3.close().await.unwrap();
+    }
+    let mut s4 = mgr
+        .open_session(conn_ref, DbSessionMode::ReadWrite)
+        .await
+        .unwrap();
+    let probe_err = s4
+        .query("SELECT v FROM tmp_dirty_probe", None, None)
+        .await
+        .expect_err("物理连接已销毁，新会话绝不得看到前序会话的 TEMP TABLE");
+    assert!(matches!(probe_err, ConnError::QueryFailed { .. }));
+    s4.close().await.unwrap();
+
+    // 4. 多表 UPDATE ... FROM 导致自动合成采样 SQL 执行失败时，preview_dml_in_tx 应优雅降级为空采样、
+    //    准确返回 rows_affected 并保持零副作用。
+    let multi_table_preview = mgr
+        .preview_dml_in_tx(
+            conn_ref,
+            &DmlPreviewRequest::new(
+                "UPDATE users SET score = score + oi.qty FROM order_items oi WHERE users.id = oi.tenant_id AND oi.order_no = 'ORD-01'",
+            ),
+        )
+        .await
+        .expect("auto-synthesized sample failure on multi-table UPDATE FROM should degrade gracefully");
+    assert_eq!(multi_table_preview.rows_affected, 2);
+    assert!(multi_table_preview.rolled_back);
+    assert!(multi_table_preview.before.is_empty());
+    assert!(multi_table_preview.after.is_empty());
+
+    // 确认零副作用：user 1 与 user 2 的 score 仍保持原始值 10.0 与 20.0。
+    let unchanged = mgr
+        .query_readonly(
+            conn_ref,
+            "SELECT score FROM users WHERE id IN (1, 2) ORDER BY id",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.rows, vec![vec![json!(10.0)], vec![json!(20.0)]]);
+
+    mgr.close().await;
+}

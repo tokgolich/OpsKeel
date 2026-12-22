@@ -501,17 +501,17 @@ impl DbSessionHandle {
             });
         }
 
-        let (single_sql, sample_sql, sample_limit, timeout) =
-            prepare_dml_preview_params(self.engine, request)?;
+        let prepared = prepare_dml_preview_params(self.engine, request)?;
         let started = Instant::now();
-        let deadline = started + timeout;
+        let deadline = started + prepared.timeout;
         let use_savepoint = self.in_transaction;
         let cancel_flag = Arc::clone(&self.cancel_flag);
         let exec_params = DmlPreviewExecParams {
-            single_sql: &single_sql,
-            sample_sql: sample_sql.as_deref(),
-            sample_limit,
-            timeout,
+            single_sql: &prepared.single_sql,
+            sample_sql: prepared.sample_sql.as_deref(),
+            sample_is_auto_synthesized: prepared.sample_is_auto_synthesized,
+            sample_limit: prepared.sample_limit,
+            timeout: prepared.timeout,
             deadline,
             use_savepoint,
             cancel_flag: Some(&cancel_flag),
@@ -566,16 +566,16 @@ impl DbSessionHandle {
         Ok(())
     }
 
-    /// 取消会话：设置取消标记、自动回滚未提交事务并确定性销毁底层连接。
+    /// 取消会话：设置取消标记、对读写会话尽力回滚未提交事务并确定性销毁底层连接（绝不归还共享池）。
     pub async fn cancel(&mut self) -> Result<(), ConnError> {
         self.cancel_flag.store(true, Ordering::Relaxed);
-        self.cleanup_and_close(true).await;
+        self.cleanup_and_close().await;
         Ok(())
     }
 
-    /// 显式关闭会话：若存在未提交事务则自动回滚，再归还或关闭底层连接。
+    /// 显式关闭会话：对读写会话尽力回滚未提交事务并确定性销毁底层连接（绝不归还共享池）。
     pub async fn close(mut self) -> Result<(), ConnError> {
-        self.cleanup_and_close(false).await;
+        self.cleanup_and_close().await;
         Ok(())
     }
 
@@ -630,20 +630,18 @@ impl DbSessionHandle {
         }
     }
 
-    async fn cleanup_and_close(&mut self, force_discard: bool) {
-        let was_in_tx = self.in_transaction;
+    async fn cleanup_and_close(&mut self) {
         self.in_transaction = false;
         self.savepoints.clear();
 
         if let Some(mut conn) = self.conn.take() {
-            let rb_ok = if was_in_tx {
-                conn.rollback_best_effort().await
-            } else {
-                true
-            };
-            if force_discard || !rb_ok {
-                conn.discard().await;
+            // 读写会话无论 `in_transaction` 真假（例如用户曾手动执行 `BEGIN` / `SET autocommit=0`）
+            // 均尽力执行 `ROLLBACK`；且无论读写或只读会话均确定性销毁底层物理连接，
+            // 绝不将可能被 `SET SESSION ...` / `CREATE TEMP TABLE` 污染的连接归还共享池。
+            if self.mode == DbSessionMode::ReadWrite {
+                let _ = conn.rollback_best_effort().await;
             }
+            conn.discard().await;
         }
     }
 }
@@ -651,18 +649,19 @@ impl DbSessionHandle {
 impl Drop for DbSessionHandle {
     fn drop(&mut self) {
         self.cancel_flag.store(true, Ordering::Relaxed);
-        let was_in_tx = self.in_transaction;
         self.in_transaction = false;
         self.savepoints.clear();
 
-        if let Some(mut conn) = self.conn.take()
-            && was_in_tx
-        {
-            // 未提交事务直接 Drop：标记 close_on_drop 绝不归还池，并在运行时可用时立刻执行 ROLLBACK + close。
+        if let Some(mut conn) = self.conn.take() {
+            // 无论 `in_transaction` 真假与会话模式，先标记 `close_on_drop` 保证即使在无 Tokio
+            // 运行时上下文中也不会把独占会话连接归还共享池；若运行时可用则异步回滚（读写模式）并物理关闭。
             conn.mark_close_on_drop();
+            let is_rw = self.mode == DbSessionMode::ReadWrite;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    let _ = conn.rollback_best_effort().await;
+                    if is_rw {
+                        let _ = conn.rollback_best_effort().await;
+                    }
                     conn.discard().await;
                 });
             }

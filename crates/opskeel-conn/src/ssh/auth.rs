@@ -16,13 +16,14 @@ use std::time::Duration;
 
 use opskeel_core::{ConnectionRef, Uuid};
 use opskeel_vault::{ConnectionKind, ConnectionRecord, ResolvedConnection, SecretString};
-use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
+use russh::client::{self, AuthResult, DisconnectReason, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::AgentIdentity;
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKeyWithHashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::{Disconnect, MethodKind, MethodSet};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::error::{ConnError, duration_to_ms, sanitize_message};
 use crate::ssh::known_hosts::{HostKeyPolicy, verify_host_key};
@@ -101,12 +102,13 @@ impl fmt::Debug for SshConnectOptions {
     }
 }
 
-/// `russh` 客户端事件处理器：专注执行 `known_hosts` 严格主机密钥校验并保留结构化拒绝原因。
+/// `russh` 客户端事件处理器：专注执行 `known_hosts` 严格主机密钥校验并即时广播断线通知。
 pub(crate) struct OpsKeelClientHandler {
     host: String,
     port: u16,
     policy: HostKeyPolicy,
     reject_error: Arc<StdMutex<Option<ConnError>>>,
+    disconnect_tx: watch::Sender<bool>,
 }
 
 impl OpsKeelClientHandler {
@@ -115,13 +117,22 @@ impl OpsKeelClientHandler {
         port: u16,
         policy: HostKeyPolicy,
         reject_error: Arc<StdMutex<Option<ConnError>>>,
+        disconnect_tx: watch::Sender<bool>,
     ) -> Self {
         Self {
             host,
             port,
             policy,
             reject_error,
+            disconnect_tx,
         }
+    }
+}
+
+impl Drop for OpsKeelClientHandler {
+    fn drop(&mut self) {
+        // 兜底广播断线：即使底层传输异常中止未回调 `disconnected`，也能立即唤醒端口转发监听回收端口。
+        let _ = self.disconnect_tx.send(true);
     }
 }
 
@@ -143,12 +154,24 @@ impl client::Handler for OpsKeelClientHandler {
             }
         }
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let _ = self.disconnect_tx.send(true);
+        match reason {
+            DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            DisconnectReason::Error(err) => Err(err),
+        }
+    }
 }
 
-/// 已完成认证的 SSH 客户端会话（含前置 `ProxyJump` 跳板句柄保活链）。
+/// 已完成认证的 SSH 客户端会话（含前置 `ProxyJump` 跳板句柄保活链与统一断线通知通道）。
 pub(crate) struct SshClientSession {
     target: client::Handle<OpsKeelClientHandler>,
     jump_handles: Vec<client::Handle<OpsKeelClientHandler>>,
+    disconnect_rx: watch::Receiver<bool>,
     host: String,
     port: u16,
 }
@@ -159,7 +182,7 @@ impl fmt::Debug for SshClientSession {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("jump_hops", &self.jump_handles.len())
-            .field("closed", &self.target.is_closed())
+            .field("closed", &self.is_closed())
             .finish()
     }
 }
@@ -170,7 +193,14 @@ impl SshClientSession {
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.target.is_closed() || self.jump_handles.iter().any(client::Handle::is_closed)
+        *self.disconnect_rx.borrow()
+            || self.target.is_closed()
+            || self.jump_handles.iter().any(client::Handle::is_closed)
+    }
+
+    /// 订阅整条 SSH 会话链（含目标与全部 `ProxyJump` 跳板）的断线通知。
+    pub(crate) fn subscribe_disconnect(&self) -> watch::Receiver<bool> {
+        self.disconnect_rx.clone()
     }
 
     pub(crate) async fn disconnect(&self) {
@@ -435,15 +465,31 @@ pub(crate) async fn connect_ssh_session(
     }
     let russh_cfg = Arc::new(russh_cfg);
 
+    let (disconnect_tx, disconnect_rx) = watch::channel(false);
     let mut established: Vec<client::Handle<OpsKeelClientHandler>> =
         Vec::with_capacity(hop_chain.len());
 
     for (idx, hop) in hop_chain.into_iter().enumerate() {
         let connect_res = if idx == 0 {
-            connect_direct_hop(&russh_cfg, hop, connect_timeout, options).await
+            connect_direct_hop(
+                &russh_cfg,
+                hop,
+                connect_timeout,
+                options,
+                disconnect_tx.clone(),
+            )
+            .await
         } else {
             let prev = &established[idx - 1];
-            connect_chained_hop(prev, &russh_cfg, hop, connect_timeout, options).await
+            connect_chained_hop(
+                prev,
+                &russh_cfg,
+                hop,
+                connect_timeout,
+                options,
+                disconnect_tx.clone(),
+            )
+            .await
         };
 
         match connect_res {
@@ -459,6 +505,9 @@ pub(crate) async fn connect_ssh_session(
         }
     }
 
+    // 释放建连局部发送端，仅由每个活跃 hop 的 Handler 持有发送端；任意一跳断线或 Drop 均立刻触发通知。
+    drop(disconnect_tx);
+
     let target = established
         .pop()
         .ok_or_else(|| ConnError::SshConnectFailed {
@@ -468,6 +517,7 @@ pub(crate) async fn connect_ssh_session(
     Ok(SshClientSession {
         target,
         jump_handles: established,
+        disconnect_rx,
         host: target_host,
         port: target_port,
     })
@@ -568,6 +618,7 @@ async fn connect_direct_hop(
     hop: HopTarget,
     timeout: Duration,
     options: &SshConnectOptions,
+    disconnect_tx: watch::Sender<bool>,
 ) -> Result<client::Handle<OpsKeelClientHandler>, ConnError> {
     let secrets = hop.secret_slices();
     let reject_error = Arc::new(StdMutex::new(None));
@@ -576,6 +627,7 @@ async fn connect_direct_hop(
         hop.port,
         options.host_key_policy.clone(),
         Arc::clone(&reject_error),
+        disconnect_tx,
     );
 
     let tcp = match tokio::time::timeout(timeout, TcpStream::connect((hop.host.as_str(), hop.port)))
@@ -642,6 +694,7 @@ async fn connect_chained_hop(
     hop: HopTarget,
     timeout: Duration,
     options: &SshConnectOptions,
+    disconnect_tx: watch::Sender<bool>,
 ) -> Result<client::Handle<OpsKeelClientHandler>, ConnError> {
     let secrets = hop.secret_slices();
     let reject_error = Arc::new(StdMutex::new(None));
@@ -650,6 +703,7 @@ async fn connect_chained_hop(
         hop.port,
         options.host_key_policy.clone(),
         Arc::clone(&reject_error),
+        disconnect_tx,
     );
 
     let channel = match tokio::time::timeout(

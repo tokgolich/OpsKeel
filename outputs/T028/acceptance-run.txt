@@ -1,4 +1,4 @@
-# T028 验收实跑记录（opskeel-conn 连接层全量补齐）
+# T028 验收实跑记录（opskeel-conn 连接层全量补齐 · 含 #90 复查返工修复）
 
 - 日期：2026-12-22
 - 分支：`agent/antigravity/T028`
@@ -8,12 +8,19 @@
 ## 1. 架构与红线核验
 
 - 内部依赖：`opskeel-core`、`opskeel-vault`（经 `xtask check-deps` 验证 15 个 workspace 成员全部符合契约依赖方向）；
-- 第三方依赖：严格限定在已批准范围 `redis = "1.8.5"`（精简特性 `tokio-comp`）、`russh = "0.66.2"`（`default-features = false` + `ring` 纯 Rust 密码套件，零 `aws-lc-sys`/`cmake` 依赖，兼容 macOS / Linux / Windows 三端）、`russh-sftp = "4.0.0"`，以及复用 `Cargo.lock` 既有 `flate2`、`base64`；
+- 第三方依赖：严格限定在已批准范围 `redis = "1.8.5"`（精简特性 `tokio-comp`）、`russh = "0.66.2"`（`default-features = false` + `ring` 纯 Rust 密码套件，零 `aws-lc-sys`/`cmake` 依赖，兼容 macOS / Linux / Windows 三端）、`russh-sftp = "4.0.0"`，以及复用 `Cargo.lock` 既有 `flate2`、`base64`（本次返工零新增任何依赖）；
 - 代码红线扫描：`crates/opskeel-conn/src/` 与 `crates/opskeel-conn/tests/` 合计 **0 `unsafe`**、**0 `#[allow]`**；
 - 类型擦除：通过 `vault_bridge::VaultBridge` 对 `Vault<S>` 做类型擦除，`DbConnectionManager`、`RedisConnectionManager`、`SshConnectionManager` 均不向 `opskeel-caps` 暴露 `Vault<S>` 泛型或明文凭据；
 - 既有只读回归：原 `DbConnectionManager` 公开只读 API 与 29 项既有基线测试 100% 零回归。
 
-## 2. 验收命令实跑结果
+## 2. #90 复查意见全部修复核验
+
+1. **`ssh/known_hosts.rs` 单遍限额内存解析与 `@revoked` 最高优先级**：彻底移除二次读盘 `check_known_hosts_path` 调用，基于限额（16 MiB）读入内存的字节单遍全量解析；内置纯 Rust FIPS 180-4 SHA-1 + RFC 2104 HMAC-SHA1（RFC 2202 向量校验）支持 `|1|<salt>|<hash>`，支持 OpenSSH `*`/`?` 通配符、`!` 否定模式、Tab/空格分隔及单行畸形容错；确保 `@revoked *` 与 `@revoked |1|...` 拥有最高优先级且不被前文信任行短路，且混含 `@revoked`/Tab 行时哈希项密钥变更准确报 `Changed` 不降级 `Unknown`。
+2. **`db_session.rs` 关闭/Drop 一律销毁底层物理连接绝不归还共享池**：`cleanup_and_close` 与 `Drop` 对所有模式（读写/只读）均确定性销毁连接（`discard()` / `mark_close_on_drop()`），读写模式无论 `in_transaction` 真假均先尽力 `ROLLBACK` 再销毁；新增 E2E 回归实测手动 `execute("BEGIN")` + `INSERT` 后 `close()`/`drop()` 均回滚不污染池、且临时表 `TEMP TABLE` 随物理连接销毁不可见。
+3. **`ssh/auth.rs` + `ssh/tunnel.rs` 远端断线自动回收端口与转发超时**：`OpsKeelClientHandler` 实现 `disconnected` 及 `Drop` 兜底广播，经整条跳板链共享 `watch` 通道即时唤醒 `TunnelHandle` 的 `tokio::select!` 释放 `TcpListener`、中止全部子任务并置 `active = false`；`channel_open_direct_tcpip` 增加 10s 连接超时；新增 E2E 实测直连 SSH 与 `ProxyJump` 跳板断线后（不调 `stop()`/`drop()`）本地端口自动回收可重绑。
+4. **非阻塞建议一并闭环（`db_write.rs`）**：`export_query_stream` 改用有界通道（容量 16 + 有界溢出上限 50,000 行保护 + `max_rows` 硬上限 1,000,000）并在 MySQL/PG 分支补齐 `START/BEGIN TRANSACTION READ ONLY` 与 `max_execution_time`/`statement_timeout` 引擎侧超时保护；自动合成的 DML 采样查询失败时（含 PG 内层保存点恢复）优雅降级为空采样，不阻断多表 `UPDATE ... FROM` 预览试跑。
+
+## 3. 验收命令实跑结果
 
 ### (1) 代码格式检查
 ```bash
@@ -31,31 +38,15 @@ cargo clippy --workspace --all-targets -- -D warnings
 ```bash
 cargo test --workspace
 ```
-- 结果：exit 0（全仓 46 个测试套件，共 **326 passed / 0 failed / 3 ignored**）
-- 其中 `opskeel-conn` 详情（**56 passed / 0 failed / 3 ignored**）：
-  - `src/lib.rs` 单元测试：30 passed / 0 failed / 0 ignored
-    - 覆盖 `sanitize_message`（含无 `secrets` 时含 `@/?#&` 复杂密码 DSN 脱敏与多字节 UTF-8 引号转义）、`db_write::synthesize_dml_sample_select`（含中文表名/注释零切片 panic）、`preview` 拒 `Prod`/`Unknown` 与非 DML、`db_session` SAVEPOINT 注入拦阻、`redis::decode_value`（JSON/Gzip/Base64/嵌套/Gzip 炸弹上限）、`ssh::known_hosts`（Unknown / Trusted / Changed / `@revoked` 最高优先级 + 16 MiB 文件上限）、`ssh::auth::parse_proxy_jump_specs`、`ssh::exec::build_tail_log_command`（POSIX 单引号防注入）、`ssh::tunnel::resolve_tunnel_bind_addr`（默认强制 `127.0.0.1`、拒 `0.0.0.0`/`::`/非环回）与全管理器 `Send + Sync` 校验。
+- 结果：exit 0（全仓 46 个测试套件，共 **330 passed / 0 failed / 3 ignored**）
+- 其中 `opskeel-conn` 详情（**60 passed / 0 failed / 3 ignored**）：
+  - `src/lib.rs` 单元测试：32 passed / 0 failed / 0 ignored（新增 RFC 2202 HMAC-SHA1、`@revoked *`/`@revoked |1|...`/`!` 否定/Tab 与混合文件哈希密钥变更单测）
   - `tests/sqlite_e2e.rs`：7 passed / 0 failed（既有只读 E2E 零回归）
   - `tests/secret_leak.rs`：4 passed / 0 failed（既有 DB 凭据零泄露零回归）
   - `tests/sandbox_mysql_pg.rs`：0 passed / 0 failed / 2 ignored（需本地 MySQL/PG Docker 容器）
-  - `tests/db_write_session_e2e.rs`：4 passed / 0 failed
-    - `execute_write` 可写池执行与只读池严格隔离；
-    - `preview_dml_in_tx` 零副作用与拒 `Prod`/`Unknown`；
-    - `DbSessionHandle` 独占连接手动事务、`SAVEPOINT`/`ROLLBACK TO SAVEPOINT`、已开事务内 `preview_dml` 仅用 SAVEPOINT、Drop 自动回滚未提交事务、`cancel`、只读会话拒写；
-    - `snapshot_rows_by_pk`（单主键/复合主键/拒无主键表）与 `export_query_stream`（分批/上限截断/提前 Drop）。
+  - `tests/db_write_session_e2e.rs`：5 passed / 0 failed（新增手动 `BEGIN` `close()`/`drop()` 回滚、物理销毁 `TEMP TABLE` 验证与多表 `UPDATE ... FROM` 采样降级 E2E）
   - `tests/redis_unit_and_sandbox.rs`：3 passed / 0 failed / 1 ignored（`sandbox_local_redis_e2e` 需本地 `127.0.0.1` Redis 容器）
-    - `decode_value` 全矩阵（JSON 美化 / Gzip / Base64 / 嵌套组合 / 4 MiB Gzip 炸弹拦截 / 二进制回退）；
-    - 本机 `127.0.0.1` 恶意回显密码 RESP 服务端认证失败与命令失败均零凭据泄露；
-    - 本机 `127.0.0.1` 嵌入式 RESP 服务端端到端实测 `redis_scan`、`redis_get`（string/hash/list/set/zset/stream + Gzip+JSON 解码）、`redis_command`、`redis_diagnostics`（SLOWLOG + 有界 SCAN 大 Key）。
-  - `tests/ssh_e2e.rs`：8 passed / 0 failed
-    - 基于本机 `127.0.0.1:0` 真实嵌入式 `russh::server` + `russh_sftp::server`（运行时种子生成密钥，仓库零私钥字面量）：
-    - `known_hosts` 拒绝未知与篡改密钥并返回算法与 SHA-256 指纹、人工信任后放行；
-    - 密码认证、运行时加密 Ed25519 私钥文件（Vault `SshPassphrase`）与 `publickey + keyboard-interactive` MFA 双因素（`partial_success`）及错密码/错口令/错 OTP 零凭据泄露；
-    - 多级 `ProxyJump`（跳板机 → 目标机）且每一跳独立强制 `known_hosts` 校验；
-    - `ssh_exec`（stdout/stderr/退出码/字节截断）与 `ssh_tail_log`（尾部 N 行、`grep -F` 匹配与空匹配、缺文件报错）；
-    - `PtyChannel`（`open_pty` 尺寸与 TERM 协商、双向 I/O、`resize` 服务端校验、`close` 确定性清理与关闭后拒写）；
-    - SFTP（`sftp_list` 排序与 `FileKind`/`into_file_entry`、`sftp_write` + `sftp_read` 往返、`sftp_read` 有界截断）；
-    - `TunnelHandle` 与 `DbTunnelHandle`（默认仅绑 `127.0.0.1`、拒绝 `0.0.0.0`、经隧道实测 TCP 双向转发、`stop()` 与 `Drop` 后立即重绑同一端口验证确定性回收）。
+  - `tests/ssh_e2e.rs`：9 passed / 0 failed（新增直连 SSH 与 `ProxyJump` 跳板断线不调 `stop()`/`drop()` 自动回收本地监听端口 E2E）
 
 ### (4) 工作区依赖方向检查
 ```bash

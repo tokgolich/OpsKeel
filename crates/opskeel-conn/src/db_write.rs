@@ -42,10 +42,29 @@ use crate::types::{
 /// 流式导出默认整次超时（60 秒）。
 const DEFAULT_EXPORT_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 流式导出总行数硬上限（避免调用方传入极大 `max_rows` 引发无界内存增长）。
+const HARD_MAX_EXPORT_ROWS: usize = 1_000_000;
+
+/// 流式导出有界通道容量（批次数）。
+const EXPORT_CHANNEL_CAPACITY: usize = 16;
+
+/// 当消费者极慢导致有界通道暂满时的最大溢出暂存行数，超限即提前触发保护中止防止 OOM。
+const MAX_PENDING_EXPORT_ROWS: usize = 50_000;
+
+/// 规整后的 DML 试跑预览参数。
+pub(crate) struct PreparedDmlPreview {
+    pub(crate) single_sql: String,
+    pub(crate) sample_sql: Option<String>,
+    pub(crate) sample_is_auto_synthesized: bool,
+    pub(crate) sample_limit: usize,
+    pub(crate) timeout: Duration,
+}
+
 /// 单次 DML 试跑预览的执行上下文（封装参数以保持签名整洁）。
 pub(crate) struct DmlPreviewExecParams<'a> {
     pub(crate) single_sql: &'a str,
     pub(crate) sample_sql: Option<&'a str>,
+    pub(crate) sample_is_auto_synthesized: bool,
     pub(crate) sample_limit: usize,
     pub(crate) timeout: Duration,
     pub(crate) deadline: Instant,
@@ -102,6 +121,17 @@ impl fmt::Display for StreamStopCancelled {
 
 impl StdError for StreamStopCancelled {}
 
+#[derive(Debug)]
+struct StreamStopBackpressure;
+
+impl fmt::Display for StreamStopBackpressure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("stream export buffer limit reached")
+    }
+}
+
+impl StdError for StreamStopBackpressure {}
+
 fn is_limit_stop(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Decode(inner) if inner.is::<StreamStopLimit>())
 }
@@ -112,6 +142,10 @@ fn is_decode_stop(err: &sqlx::Error) -> bool {
 
 fn is_cancel_stop(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Decode(inner) if inner.is::<StreamStopCancelled>())
+}
+
+fn is_backpressure_stop(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Decode(inner) if inner.is::<StreamStopBackpressure>())
 }
 
 /// 在可写连接池上执行单条受控写语句，返回 `rows_affected` 与耗时。
@@ -203,16 +237,16 @@ pub(crate) async fn preview_dml_on_pool(
 ) -> Result<DmlPreviewResult, ConnError> {
     validate_preview_environment(environment)?;
     let engine = pool.engine();
-    let (single_sql, sample_sql, sample_limit, timeout) =
-        prepare_dml_preview_params(engine, request)?;
+    let prepared = prepare_dml_preview_params(engine, request)?;
     let started = Instant::now();
-    let deadline = started + timeout;
+    let deadline = started + prepared.timeout;
 
     let params = DmlPreviewExecParams {
-        single_sql: &single_sql,
-        sample_sql: sample_sql.as_deref(),
-        sample_limit,
-        timeout,
+        single_sql: &prepared.single_sql,
+        sample_sql: prepared.sample_sql.as_deref(),
+        sample_is_auto_synthesized: prepared.sample_is_auto_synthesized,
+        sample_limit: prepared.sample_limit,
+        timeout: prepared.timeout,
         deadline,
         use_savepoint: false,
         cancel_flag: None,
@@ -221,7 +255,8 @@ pub(crate) async fn preview_dml_on_pool(
     match pool {
         WritableDbPool::Sqlite(p) => {
             let mut conn =
-                acquire_with_timeout(p, engine, "preview_dml_in_tx", timeout, deadline).await?;
+                acquire_with_timeout(p, engine, "preview_dml_in_tx", prepared.timeout, deadline)
+                    .await?;
             let res = preview_dml_on_sqlite_conn(&mut conn, &params).await;
             match res {
                 Ok(mut preview) => {
@@ -238,7 +273,8 @@ pub(crate) async fn preview_dml_on_pool(
         }
         WritableDbPool::Mysql { pool: p, .. } => {
             let mut conn =
-                acquire_with_timeout(p, engine, "preview_dml_in_tx", timeout, deadline).await?;
+                acquire_with_timeout(p, engine, "preview_dml_in_tx", prepared.timeout, deadline)
+                    .await?;
             let res = preview_dml_on_mysql_conn(&mut conn, &params).await;
             match res {
                 Ok(mut preview) => {
@@ -255,7 +291,8 @@ pub(crate) async fn preview_dml_on_pool(
         }
         WritableDbPool::Postgres(p) => {
             let mut conn =
-                acquire_with_timeout(p, engine, "preview_dml_in_tx", timeout, deadline).await?;
+                acquire_with_timeout(p, engine, "preview_dml_in_tx", prepared.timeout, deadline)
+                    .await?;
             let res = preview_dml_on_pg_conn(&mut conn, &params).await;
             match res {
                 Ok(mut preview) => {
@@ -288,7 +325,7 @@ pub(crate) fn validate_preview_environment(environment: Environment) -> Result<(
 pub(crate) fn prepare_dml_preview_params(
     engine: DbEngine,
     request: &DmlPreviewRequest,
-) -> Result<(String, Option<String>, usize, Duration), ConnError> {
+) -> Result<PreparedDmlPreview, ConnError> {
     let single_sql = ensure_single_statement(engine, &request.sql)?;
     ensure_dml_statement(engine, &single_sql)?;
 
@@ -312,16 +349,25 @@ pub(crate) fn prepare_dml_preview_params(
         None => DEFAULT_PREVIEW_SAMPLE_LIMIT,
     };
 
-    let sample_sql = match request.sample_select_sql.as_deref() {
+    let (sample_sql, sample_is_auto_synthesized) = match request.sample_select_sql.as_deref() {
         Some(raw) => {
             let clean = ensure_single_statement(engine, raw)?;
             ensure_select_statement(engine, &clean)?;
-            Some(clean)
+            (Some(clean), false)
         }
-        None => synthesize_dml_sample_select(engine, &single_sql, sample_limit),
+        None => (
+            synthesize_dml_sample_select(engine, &single_sql, sample_limit),
+            true,
+        ),
     };
 
-    Ok((single_sql, sample_sql, sample_limit, timeout))
+    Ok(PreparedDmlPreview {
+        single_sql,
+        sample_sql,
+        sample_is_auto_synthesized,
+        sample_limit,
+        timeout,
+    })
 }
 
 fn ensure_dml_statement(engine: DbEngine, single_sql: &str) -> Result<(), ConnError> {
@@ -575,9 +621,10 @@ pub(crate) async fn preview_dml_on_sqlite_conn(
     .await?;
 
     let body: Result<PreviewBodyOutput, (ConnError, bool)> = async {
-        let (before_cols, before_rows, before_trunc) = match params.sample_sql {
+        let mut active_sample_sql = params.sample_sql;
+        let (before_cols, before_rows, before_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_sqlite_query_conn(
+                match exec_sqlite_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -586,8 +633,18 @@ pub(crate) async fn preview_dml_on_sqlite_conn(
                     params.sample_limit,
                     params.cancel_flag,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => (raw.columns, raw.rows, raw.truncated),
+                    // 自动合成抽样 SQL 遇复杂多表 UPDATE ... FROM / JOIN 失败时优雅降级为空采样，不阻断主 DML 试跑。
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        active_sample_sql = None;
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -602,9 +659,9 @@ pub(crate) async fn preview_dml_on_sqlite_conn(
         )
         .await?;
 
-        let (after_cols, after_rows, after_trunc) = match params.sample_sql {
+        let (after_cols, after_rows, after_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_sqlite_query_conn(
+                match exec_sqlite_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -613,8 +670,16 @@ pub(crate) async fn preview_dml_on_sqlite_conn(
                     params.sample_limit,
                     params.cancel_flag,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => (raw.columns, raw.rows, raw.truncated),
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -700,9 +765,10 @@ pub(crate) async fn preview_dml_on_mysql_conn(
     .await?;
 
     let body: Result<PreviewBodyOutput, (ConnError, bool)> = async {
-        let (before_cols, before_rows, before_trunc) = match params.sample_sql {
+        let mut active_sample_sql = params.sample_sql;
+        let (before_cols, before_rows, before_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_mysql_query_conn(
+                match exec_mysql_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -710,8 +776,17 @@ pub(crate) async fn preview_dml_on_mysql_conn(
                     params.deadline,
                     params.sample_limit,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => (raw.columns, raw.rows, raw.truncated),
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        active_sample_sql = None;
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -725,9 +800,9 @@ pub(crate) async fn preview_dml_on_mysql_conn(
         )
         .await?;
 
-        let (after_cols, after_rows, after_trunc) = match params.sample_sql {
+        let (after_cols, after_rows, after_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_mysql_query_conn(
+                match exec_mysql_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -735,8 +810,16 @@ pub(crate) async fn preview_dml_on_mysql_conn(
                     params.deadline,
                     params.sample_limit,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => (raw.columns, raw.rows, raw.truncated),
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -821,9 +904,21 @@ pub(crate) async fn preview_dml_on_pg_conn(
     .await?;
 
     let body: Result<PreviewBodyOutput, (ConnError, bool)> = async {
-        let (before_cols, before_rows, before_trunc) = match params.sample_sql {
+        const SAMPLE_SP: &str = "__opskeel_sample_probe";
+        let mut active_sample_sql = params.sample_sql;
+        let (before_cols, before_rows, before_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_pg_query_conn(
+                if params.sample_is_auto_synthesized {
+                    exec_pg_simple_tcl(
+                        conn,
+                        &format!("SAVEPOINT {SAMPLE_SP}"),
+                        "preview_dml_in_tx",
+                        params.timeout,
+                        params.deadline,
+                    )
+                    .await?;
+                }
+                match exec_pg_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -832,8 +927,46 @@ pub(crate) async fn preview_dml_on_pg_conn(
                     params.sample_limit,
                     true,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => {
+                        if params.sample_is_auto_synthesized {
+                            let _ = exec_pg_simple_tcl(
+                                conn,
+                                &format!("RELEASE SAVEPOINT {SAMPLE_SP}"),
+                                "preview_dml_in_tx",
+                                params.timeout,
+                                params.deadline,
+                            )
+                            .await;
+                        }
+                        (raw.columns, raw.rows, raw.truncated)
+                    }
+                    // PG 事务内单语句报错会令事务进入 aborted 态，先回滚采样保存点再降级为空采样。
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        exec_pg_simple_tcl(
+                            conn,
+                            &format!("ROLLBACK TO SAVEPOINT {SAMPLE_SP}"),
+                            "preview_dml_in_tx",
+                            params.timeout,
+                            params.deadline,
+                        )
+                        .await?;
+                        exec_pg_simple_tcl(
+                            conn,
+                            &format!("RELEASE SAVEPOINT {SAMPLE_SP}"),
+                            "preview_dml_in_tx",
+                            params.timeout,
+                            params.deadline,
+                        )
+                        .await?;
+                        active_sample_sql = None;
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -848,9 +981,19 @@ pub(crate) async fn preview_dml_on_pg_conn(
         )
         .await?;
 
-        let (after_cols, after_rows, after_trunc) = match params.sample_sql {
+        let (after_cols, after_rows, after_trunc) = match active_sample_sql {
             Some(sel) => {
-                let raw = exec_pg_query_conn(
+                if params.sample_is_auto_synthesized {
+                    exec_pg_simple_tcl(
+                        conn,
+                        &format!("SAVEPOINT {SAMPLE_SP}"),
+                        "preview_dml_in_tx",
+                        params.timeout,
+                        params.deadline,
+                    )
+                    .await?;
+                }
+                match exec_pg_query_conn(
                     conn,
                     sel,
                     "preview_dml_in_tx",
@@ -859,8 +1002,44 @@ pub(crate) async fn preview_dml_on_pg_conn(
                     params.sample_limit,
                     true,
                 )
-                .await?;
-                (raw.columns, raw.rows, raw.truncated)
+                .await
+                {
+                    Ok(raw) => {
+                        if params.sample_is_auto_synthesized {
+                            let _ = exec_pg_simple_tcl(
+                                conn,
+                                &format!("RELEASE SAVEPOINT {SAMPLE_SP}"),
+                                "preview_dml_in_tx",
+                                params.timeout,
+                                params.deadline,
+                            )
+                            .await;
+                        }
+                        (raw.columns, raw.rows, raw.truncated)
+                    }
+                    Err((ConnError::QueryFailed { .. }, false))
+                        if params.sample_is_auto_synthesized =>
+                    {
+                        exec_pg_simple_tcl(
+                            conn,
+                            &format!("ROLLBACK TO SAVEPOINT {SAMPLE_SP}"),
+                            "preview_dml_in_tx",
+                            params.timeout,
+                            params.deadline,
+                        )
+                        .await?;
+                        exec_pg_simple_tcl(
+                            conn,
+                            &format!("RELEASE SAVEPOINT {SAMPLE_SP}"),
+                            "preview_dml_in_tx",
+                            params.timeout,
+                            params.deadline,
+                        )
+                        .await?;
+                        (Vec::new(), Vec::new(), false)
+                    }
+                    Err(err) => return Err(err),
+                }
             }
             None => (Vec::new(), Vec::new(), false),
         };
@@ -1435,10 +1614,10 @@ fn bind_pg_value<'q>(
     }
 }
 
-/// 数据库只读流式分批导出读取器（Drop 时确定性中断底层流并清理后台任务）。
+/// 数据库只读流式分批导出读取器（有界通道 + Drop 时确定性中断底层流并清理后台任务）。
 pub struct DbExportStream {
     engine: DbEngine,
-    rx: mpsc::UnboundedReceiver<Result<DbExportBatch, ConnError>>,
+    rx: mpsc::Receiver<Result<DbExportBatch, ConnError>>,
     cancel_flag: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
 }
@@ -1503,7 +1682,7 @@ pub(crate) fn start_export_stream(
                 detail: "max_rows 必须大于 0".into(),
             });
         }
-        Some(n) => n,
+        Some(n) => n.min(HARD_MAX_EXPORT_ROWS),
         None => DEFAULT_EXPORT_MAX_ROWS,
     };
     let timeout = match request.timeout {
@@ -1516,7 +1695,7 @@ pub(crate) fn start_export_stream(
         None => DEFAULT_EXPORT_TIMEOUT,
     };
 
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(EXPORT_CHANNEL_CAPACITY);
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let flag_for_task = Arc::clone(&cancel_flag);
 
@@ -1532,7 +1711,7 @@ pub(crate) fn start_export_stream(
         )
         .await;
         if let Err(err) = outcome {
-            let _ = tx.send(Err(err));
+            let _ = tx.send(Err(err)).await;
         }
     });
 
@@ -1544,6 +1723,44 @@ pub(crate) fn start_export_stream(
     })
 }
 
+/// 尝试将导出批次写入有界通道；若通道满则暂存至受硬上限保护的溢出队列，避免无界内存堆积。
+fn push_export_batch_bounded(
+    tx: &mpsc::Sender<Result<DbExportBatch, ConnError>>,
+    pending: &mut Vec<DbExportBatch>,
+    pending_rows: &mut usize,
+    batch: DbExportBatch,
+) -> Result<(), sqlx::Error> {
+    if pending.is_empty() {
+        match tx.try_send(Ok(batch)) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(sqlx::Error::Decode(Box::new(StreamStopCancelled)));
+            }
+            Err(mpsc::error::TrySendError::Full(Ok(b))) => {
+                let rows = b.rows.len();
+                if pending_rows.saturating_add(rows) > MAX_PENDING_EXPORT_ROWS {
+                    return Err(sqlx::Error::Decode(Box::new(StreamStopBackpressure)));
+                }
+                *pending_rows = pending_rows.saturating_add(rows);
+                pending.push(b);
+                return Ok(());
+            }
+            Err(mpsc::error::TrySendError::Full(Err(_))) => return Ok(()),
+        }
+    }
+
+    if tx.is_closed() {
+        return Err(sqlx::Error::Decode(Box::new(StreamStopCancelled)));
+    }
+    let rows = batch.rows.len();
+    if pending_rows.saturating_add(rows) > MAX_PENDING_EXPORT_ROWS {
+        return Err(sqlx::Error::Decode(Box::new(StreamStopBackpressure)));
+    }
+    *pending_rows = pending_rows.saturating_add(rows);
+    pending.push(batch);
+    Ok(())
+}
+
 async fn run_export_producer(
     pool: ReadOnlyDbPool,
     sql: String,
@@ -1551,7 +1768,7 @@ async fn run_export_producer(
     max_rows: usize,
     timeout: Duration,
     cancel_flag: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<Result<DbExportBatch, ConnError>>,
+    tx: mpsc::Sender<Result<DbExportBatch, ConnError>>,
 ) -> Result<(), ConnError> {
     let engine = pool.engine();
     let deadline = Instant::now() + timeout;
@@ -1575,6 +1792,8 @@ async fn run_export_producer(
             let res = tokio::time::timeout(outer, async {
                 let mut columns: Option<Vec<QueryColumn>> = None;
                 let mut batch_rows: Vec<Vec<Value>> = Vec::with_capacity(batch_size.min(256));
+                let mut pending_batches: Vec<DbExportBatch> = Vec::new();
+                let mut pending_rows = 0usize;
                 let mut batch_index = 0usize;
                 let mut total_rows = 0usize;
                 let mut truncated = false;
@@ -1607,11 +1826,12 @@ async fn run_export_producer(
                                         truncated: false,
                                     };
                                     batch_index += 1;
-                                    if tx.send(Ok(emit)).is_err() {
-                                        return Err(sqlx::Error::Decode(Box::new(
-                                            StreamStopCancelled,
-                                        )));
-                                    }
+                                    push_export_batch_bounded(
+                                        &tx,
+                                        &mut pending_batches,
+                                        &mut pending_rows,
+                                        emit,
+                                    )?;
                                 }
                                 Ok(())
                             }
@@ -1630,6 +1850,7 @@ async fn run_export_producer(
                         fetch_res,
                         decode_err,
                         columns,
+                        pending_batches,
                         batch_rows,
                         batch_index,
                         total_rows,
@@ -1639,6 +1860,7 @@ async fn run_export_producer(
                     },
                     &tx,
                 )
+                .await
             })
             .await;
 
@@ -1662,10 +1884,47 @@ async fn run_export_producer(
             let mut conn =
                 acquire_with_timeout(&p, engine, "export_query_stream", timeout, deadline).await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnError::Timeout {
+                    operation: "export_query_stream",
+                    timeout_ms: duration_to_ms(timeout),
+                });
+            }
             let outer = remaining.saturating_add(ENGINE_CANCEL_GRACE);
             let res = tokio::time::timeout(outer, async {
+                let timeout_ms = duration_to_ms(remaining).max(1);
+                let set_ok = sqlx::query(AssertSqlSafe(format!(
+                    "SET SESSION max_execution_time = {timeout_ms}"
+                )))
+                .execute(&mut *conn)
+                .await
+                .is_ok();
+                if let Err(err) = sqlx::query("START TRANSACTION READ ONLY")
+                    .execute(&mut *conn)
+                    .await
+                {
+                    let reset_ok = !set_ok
+                        || sqlx::query("SET SESSION max_execution_time = 0")
+                            .execute(&mut *conn)
+                            .await
+                            .is_ok();
+                    return (
+                        Err(map_sqlx_error(
+                            engine,
+                            "export_query_stream",
+                            timeout,
+                            Instant::now() >= deadline,
+                            &err,
+                            &[],
+                        )),
+                        !reset_ok,
+                    );
+                }
+
                 let mut columns: Option<Vec<QueryColumn>> = None;
                 let mut batch_rows: Vec<Vec<Value>> = Vec::with_capacity(batch_size.min(256));
+                let mut pending_batches: Vec<DbExportBatch> = Vec::new();
+                let mut pending_rows = 0usize;
                 let mut batch_index = 0usize;
                 let mut total_rows = 0usize;
                 let mut truncated = false;
@@ -1698,11 +1957,12 @@ async fn run_export_producer(
                                         truncated: false,
                                     };
                                     batch_index += 1;
-                                    if tx.send(Ok(emit)).is_err() {
-                                        return Err(sqlx::Error::Decode(Box::new(
-                                            StreamStopCancelled,
-                                        )));
-                                    }
+                                    push_export_batch_bounded(
+                                        &tx,
+                                        &mut pending_batches,
+                                        &mut pending_rows,
+                                        emit,
+                                    )?;
                                 }
                                 Ok(())
                             }
@@ -1715,12 +1975,20 @@ async fn run_export_producer(
                     .fetch_all(&mut *conn)
                     .await;
 
-                finalize_export_batches(
+                let rb_ok = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+                let reset_ok = !set_ok
+                    || sqlx::query("SET SESSION max_execution_time = 0")
+                        .execute(&mut *conn)
+                        .await
+                        .is_ok();
+
+                let outcome = finalize_export_batches(
                     ExportFinalizeArgs {
                         engine,
                         fetch_res,
                         decode_err,
                         columns,
+                        pending_batches,
                         batch_rows,
                         batch_index,
                         total_rows,
@@ -1730,11 +1998,18 @@ async fn run_export_producer(
                     },
                     &tx,
                 )
+                .await;
+                (outcome, !(rb_ok && reset_ok))
             })
             .await;
 
             match res {
-                Ok(inner) => inner,
+                Ok((inner, dirty)) => {
+                    if dirty {
+                        discard_mysql_conn(conn).await;
+                    }
+                    inner
+                }
                 Err(_) => {
                     discard_mysql_conn(conn).await;
                     Err(ConnError::Timeout {
@@ -1748,10 +2023,55 @@ async fn run_export_producer(
             let mut conn =
                 acquire_with_timeout(&p, engine, "export_query_stream", timeout, deadline).await?;
             let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(ConnError::Timeout {
+                    operation: "export_query_stream",
+                    timeout_ms: duration_to_ms(timeout),
+                });
+            }
             let outer = remaining.saturating_add(ENGINE_CANCEL_GRACE);
             let res = tokio::time::timeout(outer, async {
+                if let Err(err) = sqlx::query("BEGIN TRANSACTION READ ONLY")
+                    .execute(&mut *conn)
+                    .await
+                {
+                    return (
+                        Err(map_sqlx_error(
+                            engine,
+                            "export_query_stream",
+                            timeout,
+                            Instant::now() >= deadline,
+                            &err,
+                            &[],
+                        )),
+                        true,
+                    );
+                }
+                let timeout_ms = duration_to_ms(remaining).max(1);
+                if let Err(err) = sqlx::query(AssertSqlSafe(format!(
+                    "SET LOCAL statement_timeout = '{timeout_ms}ms'"
+                )))
+                .execute(&mut *conn)
+                .await
+                {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return (
+                        Err(map_sqlx_error(
+                            engine,
+                            "export_query_stream",
+                            timeout,
+                            Instant::now() >= deadline,
+                            &err,
+                            &[],
+                        )),
+                        true,
+                    );
+                }
+
                 let mut columns: Option<Vec<QueryColumn>> = None;
                 let mut batch_rows: Vec<Vec<Value>> = Vec::with_capacity(batch_size.min(256));
+                let mut pending_batches: Vec<DbExportBatch> = Vec::new();
+                let mut pending_rows = 0usize;
                 let mut batch_index = 0usize;
                 let mut total_rows = 0usize;
                 let mut truncated = false;
@@ -1784,11 +2104,12 @@ async fn run_export_producer(
                                         truncated: false,
                                     };
                                     batch_index += 1;
-                                    if tx.send(Ok(emit)).is_err() {
-                                        return Err(sqlx::Error::Decode(Box::new(
-                                            StreamStopCancelled,
-                                        )));
-                                    }
+                                    push_export_batch_bounded(
+                                        &tx,
+                                        &mut pending_batches,
+                                        &mut pending_rows,
+                                        emit,
+                                    )?;
                                 }
                                 Ok(())
                             }
@@ -1801,12 +2122,14 @@ async fn run_export_producer(
                     .fetch_all(&mut *conn)
                     .await;
 
-                finalize_export_batches(
+                let rb_ok = sqlx::query("ROLLBACK").execute(&mut *conn).await.is_ok();
+                let outcome = finalize_export_batches(
                     ExportFinalizeArgs {
                         engine,
                         fetch_res,
                         decode_err,
                         columns,
+                        pending_batches,
                         batch_rows,
                         batch_index,
                         total_rows,
@@ -1816,11 +2139,18 @@ async fn run_export_producer(
                     },
                     &tx,
                 )
+                .await;
+                (outcome, !rb_ok)
             })
             .await;
 
             match res {
-                Ok(inner) => inner,
+                Ok((inner, dirty)) => {
+                    if dirty {
+                        discard_pg_conn(conn).await;
+                    }
+                    inner
+                }
                 Err(_) => {
                     discard_pg_conn(conn).await;
                     Err(ConnError::Timeout {
@@ -1838,6 +2168,7 @@ struct ExportFinalizeArgs {
     fetch_res: Result<Vec<()>, sqlx::Error>,
     decode_err: Option<ConnError>,
     columns: Option<Vec<QueryColumn>>,
+    pending_batches: Vec<DbExportBatch>,
     batch_rows: Vec<Vec<Value>>,
     batch_index: usize,
     total_rows: usize,
@@ -1846,34 +2177,55 @@ struct ExportFinalizeArgs {
     deadline: Instant,
 }
 
-fn finalize_export_batches(
+async fn finalize_export_batches(
     args: ExportFinalizeArgs,
-    tx: &mpsc::UnboundedSender<Result<DbExportBatch, ConnError>>,
+    tx: &mpsc::Sender<Result<DbExportBatch, ConnError>>,
 ) -> Result<(), ConnError> {
     match args.fetch_res {
         Ok(_) => {
-            let _ = tx.send(Ok(DbExportBatch {
-                engine: args.engine,
-                batch_index: args.batch_index,
-                columns: args.columns.unwrap_or_default(),
-                rows: args.batch_rows,
-                total_rows_so_far: args.total_rows,
-                is_final: true,
-                truncated: args.truncated,
-            }));
+            for batch in args.pending_batches {
+                if tx.send(Ok(batch)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = tx
+                .send(Ok(DbExportBatch {
+                    engine: args.engine,
+                    batch_index: args.batch_index,
+                    columns: args.columns.unwrap_or_default(),
+                    rows: args.batch_rows,
+                    total_rows_so_far: args.total_rows,
+                    is_final: true,
+                    truncated: args.truncated,
+                }))
+                .await;
             Ok(())
         }
         Err(err) if is_cancel_stop(&err) => Ok(()),
+        Err(err) if is_backpressure_stop(&err) => Err(ConnError::QueryFailed {
+            engine: args.engine,
+            code: None,
+            detail: format!(
+                "流式导出消费速率过慢，待消费缓冲超过安全上限（{MAX_PENDING_EXPORT_ROWS} 行），已中止以防内存堆积"
+            ),
+        }),
         Err(err) if is_limit_stop(&err) => {
-            let _ = tx.send(Ok(DbExportBatch {
-                engine: args.engine,
-                batch_index: args.batch_index,
-                columns: args.columns.unwrap_or_default(),
-                rows: args.batch_rows,
-                total_rows_so_far: args.total_rows,
-                is_final: true,
-                truncated: true,
-            }));
+            for batch in args.pending_batches {
+                if tx.send(Ok(batch)).await.is_err() {
+                    return Ok(());
+                }
+            }
+            let _ = tx
+                .send(Ok(DbExportBatch {
+                    engine: args.engine,
+                    batch_index: args.batch_index,
+                    columns: args.columns.unwrap_or_default(),
+                    rows: args.batch_rows,
+                    total_rows_so_far: args.total_rows,
+                    is_final: true,
+                    truncated: true,
+                }))
+                .await;
             Ok(())
         }
         Err(err) if is_decode_stop(&err) => Err(args.decode_err.unwrap_or_else(|| {
