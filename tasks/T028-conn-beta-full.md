@@ -1,8 +1,8 @@
 ---
 id: T028
 title: "opskeel-conn 连接层全量补齐（DB写与事务会话/Redis/SSH跳板MFA/SFTP/PTY/端口转发）"
-owner:
-status: todo
+owner: antigravity
+status: review
 write_scope:
   - crates/opskeel-conn/
   - outputs/T028/
@@ -48,11 +48,11 @@ reviewer:
    - 基于 `russh::server` 在本机 `127.0.0.1` 启动**真实内存嵌入式 SSH/SFTP 测试服务器**，端到端实测 `known_hosts` 校验、`ssh_exec`、PTY 双向交互、SFTP 读写、本地端口转发绑定 `127.0.0.1` 与关闭回收、凭据零泄露（全在 CI 零外部依赖直接运行通过！）。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] SQLite 实测通过 `execute_write`、`DbSession` 事务/SAVEPOINT/Drop 自动回滚与 `preview_dml_in_tx` 零副作用
-- [ ] Redis 连接层、`decode_value`（JSON/Gzip/Base64）与错误零凭据泄露单测通过（另附 `127.0.0.1` 沙箱集成测试）
-- [ ] 本机 `127.0.0.1` 嵌入式 `russh` 服务器端到端实测通过：`known_hosts` 拒绝未知/篡改密钥、`ssh_exec`、PTY 交互、SFTP 列表/读写、本地端口转发仅绑 `127.0.0.1` 与断线确定性清理
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T028/acceptance-run.txt`
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] SQLite 实测通过 `execute_write`、`DbSession` 事务/SAVEPOINT/Drop 自动回滚与 `preview_dml_in_tx` 零副作用
+- [x] Redis 连接层、`decode_value`（JSON/Gzip/Base64）与错误零凭据泄露单测通过（另附 `127.0.0.1` 沙箱集成测试）
+- [x] 本机 `127.0.0.1` 嵌入式 `russh` 服务器端到端实测通过：`known_hosts` 拒绝未知/篡改密钥、`ssh_exec`、PTY 交互、SFTP 列表/读写、本地端口转发仅绑 `127.0.0.1` 与断线确定性清理
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T028/acceptance-run.txt`
 - [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
@@ -63,3 +63,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-1（首轮退回 #90 → 复审通过 #92）｜首轮拦截 `known_hosts` `@revoked` 绕过与 `|1|...` 降级、`DbSessionHandle` 脏连接回池及远端 SSH 断线未自动回收本地端口 3 项阻塞问题；Author 于 `c0359f6e` 全部修复并补齐 RFC 2202 HMAC-SHA1/通配否定、物理连接销毁及直连/跳板断线自动回收 E2E 回归，同时关闭 2 项非阻塞建议。复审独立核验 `write_scope`、三端跨平台条件编译、`russh 0.66.2` `ring` 后端、0 `unsafe`/0 `#[allow]` 及全仓 `fmt`/`clippy -D warnings`/`cargo test --workspace`（330 passed / 3 ignored）/`xtask check-deps` 全绿。代码已合入 `main`（`8103149`），待批次收口同步 `HANDOFF.md` 后置 `done`。
