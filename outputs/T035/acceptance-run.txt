@@ -1,0 +1,121 @@
+# T035 首次开源合规核查、GitHub 四平台打包验收与更新 README — 验收实跑记录
+
+- 执行日期：2026-12-22
+- 开发分支：`agent/antigravity/T035`
+- 主干基线 Commit：`1de7e30ceecb197ffe30fbe33f0fc3ba9a93c174`（已推送至 `origin/main` 并触发云端四平台打包全绿）
+- 任务卡：`tasks/T035-oss-release-pack-readme.md`
+
+---
+
+## 一、首次开源合规、许可与本地全量门禁核查（2026-12-22 实测）
+
+1. **敏感信息与个人路径扫描**
+   - 范围：仓库全部受跟踪文件与 Git 提交历史。
+   - 结果：`PASS`（0 真实密钥 / Token / 私钥、0 个人本地路径泄露；GitHub Push Protection 校验通过，`origin/main` 正常 fast-forward 推送成功）。
+
+2. **Rust 依赖许可审计（`cargo metadata --locked`）**
+   - 检查对象：全 workspace 锁定依赖树（共 `680` 个包）。
+   - 结果：`PASS`（`copyleft_bad = 0`、`unknown = 0`，无 GPL / AGPL / SSPL 许可污染，全部兼容项目 `Apache-2.0` 协议）。
+
+3. **npm 依赖许可与官方源审计（`app/package-lock.json`）**
+   - 检查对象：前端锁定依赖（共 `87` 个包）。
+   - 结果：`PASS`（`copyleft_bad = 0`，`resolved_count = 87`，`non_official = 0`，100% 指向官方源 `https://registry.npmjs.org/`）。
+
+4. **RepoKeel 规范与规格严格校验**
+   - `validate.py . --strict`：`PASS`（`0 warnings, 0 errors`）。
+   - `spec.py check . docs/specs/20261221-desktop-updater`：`PASS`（指纹 `cc15226b7da47882`）。
+
+5. **本地全量构建与测试门禁**
+   - `cargo fmt --all --check`：`PASS`
+   - `cargo clippy --locked --workspace --all-targets -- -D warnings`：`PASS`
+   - `cargo test --locked --workspace`：`PASS`（`457 passed / 0 failed / 3 ignored`）
+   - `cargo run --locked -p xtask -- check-deps`：`PASS`（15 个 workspace 成员依赖方向全通过）
+   - `npm --prefix app run typecheck`：`PASS`
+   - `npm --prefix app run test:updater`：`PASS`（`10 passed`）
+   - 前端 `shell` / `bridge` / `t034` 单测与性能基准：`PASS`（`31 passed`）
+   - `npm --prefix app run build`（Vite 构建）：`PASS`
+   - 无签名私钥 `tauri build --debug --no-bundle`：`PASS`
+
+---
+
+## 二、GitHub Actions `Desktop` 云端四平台打包验收（2026-12-22 实测）
+
+- **Workflow**：`Desktop`（`.github/workflows/desktop.yml`）
+- **Run ID**：`50961581751`
+- **URL**：`https://github.com/tokgolich/OpsKeel/actions/runs/50961581751`
+- **Head SHA**：`1de7e30ceecb197ffe30fbe33f0fc3ba9a93c174`
+- **总体结论**：`conclusion: success`（全部 5 项作业一次绿灯通过）
+
+### 1. 作业明细（5/5 PASS）
+
+| 作业名 | 运行器 | 安装包格式 / 职责 | 结论 | 耗时 | Job ID |
+| --- | --- | --- | --- | --- | --- |
+| `checks` | `ubuntu-24.04` | 前端 typecheck/build + Rust fmt/clippy/test + xtask check-deps | `PASS` | `15m49s` | `157325043952` |
+| `macos-arm64` | `macos-15` | `.dmg`（Apple Silicon） | `PASS` | `7m33s` | `157325044403` |
+| `linux-x64` | `ubuntu-24.04` | `.deb` + `.AppImage` | `PASS` | `10m34s` | `157325044445` |
+| `windows-x64` | `windows-2022` | `.exe`（NSIS）+ `.msi` | `PASS` | `11m08s` | `157325044300` |
+| `macos-x64` | `macos-15-intel` | `.dmg`（Intel） | `PASS` | `17m35s` | `157325044230` |
+
+### 2. 四平台云端安装包 Artifact 核验（4/4 已完整上传，均为 `expired: false`）
+
+| Artifact 名称 | Artifact ID | 大小（Bytes） | 约合（MiB） | 状态 |
+| --- | --- | ---: | ---: | --- |
+| `OpsKeel-macos-arm64` | `17506981833` | `19,222,006` | `18.33 MiB` | `expired: false` |
+| `OpsKeel-macos-x64` | `17508400040` | `20,180,299` | `19.25 MiB` | `expired: false` |
+| `OpsKeel-windows-x64` | `17507975586` | `31,436,446` | `29.98 MiB` | `expired: false` |
+| `OpsKeel-linux-x64` | `17505969592` | `121,690,786` | `116.05 MiB` | `expired: false` |
+
+---
+
+## 三、根目录 `README.md` 重写与自动化链接/安全校验（2026-12-22 实测）
+
+### 1. 内容真实性与覆盖核对
+- 顶部状态已替换过时的「设计阶段，尚无代码」，如实反映 `v0.1.0` 完整开源 MVP 落地状态（四平台桌面端 + `opskeel` CLI + MCP Server）。
+- 如实标注未上线/规划模块：明确说明 `crates/opskeel-acp` 当前为工程骨架预留（`v1` 规划），API 调试、Docker / Kubernetes、对象存储（S3/OSS）与 MCP Client 属 `v0.2+` 规划，商业版专属能力不在本仓（链接 `OSS-PLAN.md`）。
+- 完整覆盖核心架构与安全红线、15 项已实现能力（数据库/Redis、SSH/PTY/SFTP/端口转发/日志、内置 BYOK Agent、MCP Server 10 只读 + 5 写执行单连接授权与永久屏蔽面、`opskeel` CLI 6 领域与 0/2/3/4 退出码、5 类老工具导入、SHA-256 哈希链审计与外部锚点、Tauri 2 应用内更新）、四平台安装包下载与本地源码构建命令（与 `AGENTS.md` §3.1 100% 一致）、目录树与全量文档导航、2026-12-13 跨 Agent 协作速查及 Apache-2.0 / 商标声明。
+
+### 2. Python 相对链接与敏感/过时表述自动扫描实测
+- 扫描汇总：`TOTAL_LINKS=33`、`RELATIVE_LINKS=33`、`BROKEN=0`、`LEAK_MATCHES=0`、`STALE_HITS=[]`。
+- 全部 33 条相对链接逐条核验清单（100% 指向真实存在文件）：
+  - `01. [OK] (LICENSE) <- Apache-2.0`
+  - `02. [OK] (docs/product-roadmap.md) <- 产品规划与优先级`
+  - `03. [OK] (OSS-PLAN.md) <- 开源规划`
+  - `04. [OK] (OSS-PLAN.md) <- OSS-PLAN.md`
+  - `05. [OK] (.github/workflows/desktop.yml) <- Desktop 工作流`
+  - `06. [OK] (docs/desktop-release.md) <- 桌面端签包发布手册 §9`
+  - `07. [OK] (docs/desktop-release.md) <- docs/desktop-release.md`
+  - `08. [OK] (docs/desktop-ci.md) <- docs/desktop-ci.md`
+  - `09. [OK] (rust-toolchain.toml) <- rust-toolchain.toml`
+  - `10. [OK] (docs/desktop-ci.md) <- 桌面端持续集成`
+  - `11. [OK] (dev/README.md) <- dev/README.md`
+  - `12. [OK] (docs/design.md) <- 产品设计`
+  - `13. [OK] (OSS-PLAN.md) <- 开源规划`
+  - `14. [OK] (docs/20261212-capability-policy-contract.md) <- 能力与策略契约`
+  - `15. [OK] (docs/20261216-adr-001-safety-rules-and-preview.md) <- ADR-001：安全规则与写前预览`
+  - `16. [OK] (docs/20261216-adr-002-session-model-and-terminal-boundary.md) <- ADR-002：会话模型与终端边界`
+  - `17. [OK] (docs/20261221-risk-adr001-regression.md) <- ADR-001 风险回归对比报告`
+  - `18. [OK] (docs/product-roadmap.md) <- 产品规划与优先级`
+  - `19. [OK] (docs/ui-design.md) <- 桌面 UI 基线`
+  - `20. [OK] (docs/frontend-shell.md) <- 桌面前端框架详细设计`
+  - `21. [OK] (docs/desktop-ci.md) <- 桌面端持续集成`
+  - `22. [OK] (docs/desktop-release.md) <- 桌面端签包发布手册`
+  - `23. [OK] (docs/specs/20261221-desktop-updater/spec.md) <- 桌面端更新器规格`
+  - `24. [OK] (docs/specs/20261221-desktop-updater/design.md) <- 技术设计`
+  - `25. [OK] (docs/20261212-oss-landscape.md) <- 开源生态与依赖调研`
+  - `26. [OK] (dev/README.md) <- 本地测试沙箱说明`
+  - `27. [OK] (AGENTS.md) <- 总控规范`
+  - `28. [OK] (docs/AGENT-PROTOCOL.md) <- 多 Agent 协作协议`
+  - `29. [OK] (HANDOFF.md) <- 状态看板`
+  - `30. [OK] (AGENTS.md) <- AGENTS.md`
+  - `31. [OK] (docs/AGENT-PROTOCOL.md) <- docs/AGENT-PROTOCOL.md`
+  - `32. [OK] (LICENSE) <- Apache License 2.0`
+  - `33. [OK] (NOTICE) <- NOTICE`
+
+---
+
+## 四、写入边界与复查准备核验
+- 改动文件严格限定于：
+  1. `README.md`（重写更新）
+  2. `outputs/T035/acceptance-run.txt`（新建本验收报告）
+  3. `tasks/T035-oss-release-pack-readme.md`（仅追加进度记录，未勾选任何验收复选框）
+- 仓库工作区洁净，无临时文件残留、无个人路径或敏感信息泄露，待 Reviewer 独立复查。

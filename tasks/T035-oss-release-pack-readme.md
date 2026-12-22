@@ -38,6 +38,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜基于 `main`（`1de7e30`）在分支 `agent/antigravity/T035` 完成首次开源合规/许可核查与 GitHub Actions `Desktop` Run `#50961581751`（`checks` + 4 平台安装包全绿、4 份 Artifact 完整上传）的验收报告落盘（`outputs/T035/acceptance-run.txt`），并重写根目录 `README.md`；Python 相对链接扫描 33/33 全部有效（0 断链、0 个人路径或敏感信息泄露、0 过时表述），提交交 `@reviewer-1` 独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
