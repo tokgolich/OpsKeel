@@ -1,31 +1,58 @@
 import { useEffect, useRef } from "react";
-import type { PageId } from "../bridge";
+import type {
+  AgentRunDetail,
+  AgentRunEventPayload,
+  AgentRunSummary,
+  ModelProviderView,
+  PageId,
+  RuntimeKind,
+} from "../bridge";
 import { Icon, OpsKeelLogo } from "./Icons";
 import type { AiPanelMode } from "./layout";
 import { getPageLabel } from "./navigation";
 
 export interface AiSidePanelProps {
   mode: AiPanelMode;
+  runtime?: RuntimeKind;
   currentPage: PageId;
   contextLabel: string;
   draft: string;
   showStatusBar: boolean;
+  activeProvider?: ModelProviderView | null;
+  activeRun?: AgentRunSummary | null;
+  activeRunDetail?: AgentRunDetail | null;
+  activeRunEvents?: AgentRunEventPayload[];
+  capturedExcerpt?: { text: string; source: string } | null;
   onDraftChange: (value: string) => void;
+  onSendQuick?: () => void;
+  onStopRun?: (runId: string) => void;
+  onClearCapturedExcerpt?: () => void;
   onClose: () => void;
   onExpandFullPage: () => void;
   onOpenModelSettings: () => void;
+  onOpenApprovals?: () => void;
 }
 
 export function AiSidePanel({
   mode,
+  runtime = "browser",
   currentPage,
   contextLabel,
   draft,
   showStatusBar,
+  activeProvider = null,
+  activeRun = null,
+  activeRunDetail = null,
+  activeRunEvents = [],
+  capturedExcerpt = null,
   onDraftChange,
+  onSendQuick,
+  onStopRun,
+  onClearCapturedExcerpt,
   onClose,
   onExpandFullPage,
   onOpenModelSettings,
+  onOpenApprovals,
 }: AiSidePanelProps) {
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
@@ -41,6 +68,13 @@ export function AiSidePanel({
 
   const isOverlay = mode === "overlay";
   const pageTitle = getPageLabel(currentPage);
+  const isDesktop = runtime === "desktop";
+  const canSend =
+    isDesktop &&
+    Boolean(activeProvider) &&
+    Boolean(onSendQuick) &&
+    draft.trim().length > 0 &&
+    activeRun?.status !== "running";
 
   return (
     <>
@@ -100,38 +134,133 @@ export function AiSidePanel({
             <span>上下文 · {contextLabel || pageTitle}</span>
           </div>
 
-          <div className="ok-row">
-            <OpsKeelLogo size={24} />
-            <strong>OpsKeel AI 助手</strong>
-          </div>
-
-          <div className="ok-note ok-note--blue">
-            <Icon name="Info" size={15} />
-            <div>
-              <strong>模型与 Agent 尚未接入</strong>
-              <p>
-                展开或关闭 AI 侧栏不会触发任何网络或模型请求。接入本地模型（Ollama）或
-                BYOK 兼容接口后，可在此对当前页面上下文发起只读分析。
-              </p>
+          {capturedExcerpt && (
+            <div className="ok-inset ok-small">
+              <div className="ok-between">
+                <strong>脱敏摘录 · {capturedExcerpt.source}</strong>
+                {onClearCapturedExcerpt && (
+                  <button
+                    type="button"
+                    className="ok-link-btn"
+                    onClick={onClearCapturedExcerpt}
+                  >
+                    清除
+                  </button>
+                )}
+              </div>
+              <pre className="ok-license-pre ok-max-h-120 ok-mt-4">
+                {capturedExcerpt.text.slice(0, 600)}
+              </pre>
             </div>
-          </div>
+          )}
+
+          {activeRun ? (
+            <div className="ok-stack-sm">
+              <div className="ok-between">
+                <span className="ok-small">
+                  <strong>任务 #{activeRun.runId.slice(0, 8)}</strong>
+                </span>
+                <div className="ok-tools">
+                  <span
+                    className={`ok-tag ok-tag--${
+                      activeRun.status === "completed"
+                        ? "green"
+                        : activeRun.status === "running"
+                          ? "blue"
+                          : "amber"
+                    }`}
+                  >
+                    {activeRun.status}
+                  </span>
+                  {activeRun.status === "running" && onStopRun && (
+                    <button
+                      type="button"
+                      className="ok-btn ok-btn--danger ok-btn--sm"
+                      onClick={() => onStopRun(activeRun.runId)}
+                    >
+                      停止
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {activeRunEvents.slice(-6).map((payload, idx) => {
+                const ev = payload.event;
+                const label =
+                  "capability_id" in ev ? ev.capability_id : ev.type;
+                const summary =
+                  ev.type === "tool_call_succeeded"
+                    ? ev.output_preview
+                    : ev.type === "tool_call_denied"
+                      ? ev.reason
+                      : ev.type === "tool_call_failed"
+                        ? ev.error
+                        : ev.type === "plan_updated"
+                          ? ev.content
+                          : null;
+                return (
+                  <div key={idx} className="ok-inset ok-small">
+                    <div className="ok-between">
+                      <strong>{label}</strong>
+                      {ev.type === "tool_call_awaiting_approval" &&
+                        onOpenApprovals && (
+                          <button
+                            type="button"
+                            className="ok-link-btn"
+                            onClick={onOpenApprovals}
+                          >
+                            去审批
+                          </button>
+                        )}
+                    </div>
+                    {summary && (
+                      <p className="ok-muted ok-clip">{summary.slice(0, 140)}</p>
+                    )}
+                  </div>
+                );
+              })}
+
+              {activeRunDetail?.finalAnswer && (
+                <div className="ok-inset ok-small">
+                  <strong>分析结论</strong>
+                  <pre className="ok-license-pre ok-max-h-220 ok-mt-4 ok-whitespace-pre-wrap">
+                    {activeRunDetail.finalAnswer}
+                  </pre>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="ok-row">
+                <OpsKeelLogo size={24} />
+                <strong>OpsKeel 内置 Agent</strong>
+              </div>
+
+              <div className="ok-note ok-note--blue">
+                <Icon name="ShieldCheck" size={15} />
+                <div>
+                  <strong>安全隔离与按需触发</strong>
+                  <p>
+                    展开或收起侧栏不触发任何网络请求；发送前自动经脱敏裁剪，AI
+                    永远拿不到连接明文凭据，也无权向 PTY 直接输入。
+                  </p>
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="ok-ai-side__meta">
-            <div className="ok-kv-compact">
-              <span>共享位置</span>
-              <span>与「AI 助手」主页面共享草稿与上下文</span>
-              <span>凭据隔离</span>
-              <span>仅传连接引用，敏感输出先经后端脱敏</span>
-              <span>操作授权</span>
-              <span>工具调用保留自动主体，受策略与审批约束</span>
-            </div>
             <button
               type="button"
               className="ok-btn ok-btn--secondary ok-btn--sm"
               onClick={onOpenModelSettings}
             >
               <Icon name="SlidersHorizontal" size={14} />
-              <span>查看 AI 与模型设置</span>
+              <span>
+                {activeProvider
+                  ? `模型：${activeProvider.name} (${activeProvider.model})`
+                  : "配置 BYOK / 本地 Ollama 模型"}
+              </span>
             </button>
           </div>
         </div>
@@ -141,18 +270,35 @@ export function AiSidePanel({
             <textarea
               value={draft}
               onChange={(event) => onDraftChange(event.target.value)}
-              placeholder="在此编写问题草稿（模型接入前不会发送）…"
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canSend) {
+                  e.preventDefault();
+                  onSendQuick?.();
+                }
+              }}
+              placeholder={
+                activeProvider
+                  ? "输入排查问题（按 Cmd/Ctrl + Enter 发送）…"
+                  : "请先在模型设置配置 Ollama 或 BYOK 接口…"
+              }
               aria-label="AI 助手草稿输入"
               rows={3}
             />
             <div className="ok-between">
-              <span className="ok-muted ok-small">模型：未配置</span>
+              <span className="ok-muted ok-small ok-clip">
+                {activeProvider ? activeProvider.model : "模型：未配置"}
+              </span>
               <button
                 type="button"
                 className="ok-btn ok-btn--primary ok-btn--icon-sm"
-                disabled
-                aria-label="发送（模型尚未接入）"
-                title="AI 模型尚未接入，暂不可发送"
+                disabled={!canSend}
+                aria-label="发送给内置 Agent"
+                title={
+                  canSend
+                    ? "发送到内置 Agent"
+                    : "需先在桌面端配置模型提供方并输入内容"
+                }
+                onClick={() => onSendQuick?.()}
               >
                 <Icon name="ArrowUp" size={14} />
               </button>

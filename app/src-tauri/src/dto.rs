@@ -10,17 +10,26 @@
 
 use std::fmt;
 
+use opskeel_agent::{
+    AgentEvent, AgentStepRecord, ProviderProtocol, StopReason, TerminalCommandSuggestion,
+    TerminalDeliveryMode, TokenUsage,
+};
 use opskeel_core::{
     CapabilitySpec, Domain, Effect, Environment, Output, Preview, ResultKind, RiskLevel,
     RiskReason, Value,
 };
 use opskeel_dispatch::{
-    ApprovalKind, ApprovalRequest, AuditDecision, AuditDecisionFilter, AuditRecordView, BreakKind,
-    ChainVerification, ConnectionKind, ConnectionRecord, EnvironmentRule, McpGrantSummary,
-    RedactionStats, SecretKind, SshConfigEntry, SshImportPreviewItem, SshOptions,
-    TruncationSummary, encode_hex32, format_ts,
+    Anchor, ApprovalKind, ApprovalRequest, AuditDecision, AuditDecisionFilter, AuditRecordView,
+    BreakKind, ChainVerification, ConnectionKind, ConnectionRecord, DbSessionMode,
+    EnvironmentChangePlan, EnvironmentRule, EnvironmentTagRule, LegacyImportFormat,
+    LegacyImportSelection, LegacySecretHintItem, McpGrantSummary, QueryResult, RecordingSummary,
+    RedactionStats, RollbackSqlDraft, SecretKind, SessionIntegrity, SessionIntegrityEntry,
+    SessionType, SshConfigEntry, SshImportPreviewItem, SshOptions, StreamEvent, TruncationSummary,
+    WriteResult, encode_hex32, format_ts,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
 
 /// 审批变化轻量通知事件（只携带编号与版本号，绝不携带原文或凭据）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +75,30 @@ impl From<CapabilitySpec> for CapabilityDescriptorDto {
     }
 }
 
+/// 桌面端活跃工作负载汇总（供 `useUpdater.canRestart` 防误重启与工作台状态栏展示）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWorkloadDto {
+    /// 当前待审批条数。
+    pub pending_approval_count: usize,
+    /// 当前活跃 SQL 事务会话总数。
+    pub active_db_session_count: usize,
+    /// 当前处于未提交显式事务中的 SQL 会话数。
+    pub active_db_transaction_count: usize,
+    /// 当前活跃 PTY 交互终端会话数。
+    pub active_pty_session_count: usize,
+    /// 当前活跃 SSH 端口转发隧道数。
+    pub active_tunnel_count: usize,
+    /// 当前活跃实时日志流会话数。
+    pub active_stream_count: usize,
+    /// 当前运行中的内置 Agent 任务数。
+    pub active_agent_run_count: usize,
+    /// 阻断自动重启的总项数（任一活跃事务/PTY/隧道/日志流/Agent/待审批均计入）。
+    pub total_blocking_count: usize,
+    /// 人类可读的阻断原因列表（为空表示当前可安全重启）。
+    pub blocking_reasons: Vec<String>,
+}
+
 /// 桌面运行时状态快照。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -80,6 +113,8 @@ pub struct RuntimeStatusDto {
     pub secret_storage_mode: String,
     /// 已注册能力目录。
     pub capabilities: Vec<CapabilityDescriptorDto>,
+    /// 活跃工作负载快照（供更新器防误重启）。
+    pub active_workload: ActiveWorkloadDto,
 }
 
 /// 统一能力调用入参：严禁前端指定环境或主体。
@@ -181,11 +216,11 @@ pub struct ConnectionDetailDto {
 impl From<ConnectionRecord> for ConnectionDetailDto {
     fn from(record: ConnectionRecord) -> Self {
         let summary = record.to_summary();
-        let permission = match record.kind {
-            ConnectionKind::Sqlite | ConnectionKind::Mysql | ConnectionKind::Postgres => {
-                ConnectionPermissionDto::Readonly
+        let permission = match summary.effective_environment {
+            Environment::Prod | Environment::Unknown => ConnectionPermissionDto::Readonly,
+            Environment::Dev | Environment::Test | Environment::Staging => {
+                ConnectionPermissionDto::Readwrite
             }
-            ConnectionKind::Redis | ConnectionKind::Ssh => ConnectionPermissionDto::Unknown,
         };
         let created_at = format_ts(record.created_at)
             .unwrap_or_else(|_| record.created_at.unix_timestamp().to_string());
@@ -681,6 +716,54 @@ pub struct GrantMcpReadOnlyInput {
     pub note: Option<String>,
 }
 
+/// MCP 全量能力目录条目（区分默认只读、需单连接显式写授权与永久禁止项）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCapabilityCatalogItemDto {
+    /// 能力 ID（如 `db.query`、`sftp.write`）。
+    pub id: String,
+    /// 对外 MCP 工具名（`.` 映射为 `_`）。
+    pub tool_name: String,
+    /// 中文标题。
+    pub title: String,
+    /// 用途说明。
+    pub description: String,
+    /// 所属域。
+    pub domain: Domain,
+    /// 静态最大副作用。
+    pub effect: Effect,
+    /// 默认是否对只读 MCP 客户端可见。
+    pub default_read_only: bool,
+    /// 是否需要按「客户端 × 单一连接」显式授予写/执行权限。
+    pub requires_write_grant: bool,
+    /// 是否永久禁止向 MCP 暴露（`meta.*` / `session.*` / `ssh.tunnel_*` / `pty.*`）。
+    pub permanently_forbidden: bool,
+    /// 是否支持写前预览。
+    pub supports_preview: bool,
+}
+
+/// MCP 单连接显式能力/写授权入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GrantMcpCapabilityInput {
+    /// 外部 MCP 客户端名。
+    pub client: String,
+    /// 目标连接 UUID（非只读或 `writeMode = true` 时必填，严禁跨连接通配）。
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    /// 目标能力 ID（如 `db.edit_rows`、`sftp.write`、`db.query`）。
+    pub capability_id: String,
+    /// 是否按写/高危执行模式授予（适用于动态升档读写能力，如 `db.query` / `redis.command`）。
+    #[serde(default)]
+    pub write_mode: bool,
+    /// 可选有效期（分钟）。
+    #[serde(default)]
+    pub expires_in_minutes: Option<u64>,
+    /// 可选备注（不含凭据）。
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
 /// MCP 管理页总览数据。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +772,691 @@ pub struct McpOverviewDto {
     pub grants: Vec<McpGrantSummary>,
     /// 对外部 MCP 客户端默认可见的只读能力目录（不含 `meta.audit_search`、`ssh.tunnel_*`、`session.*`）。
     pub visible_capabilities: Vec<CapabilityDescriptorDto>,
+    /// 全部 15 项 MVP 能力及永禁项安全标注目录。
+    pub all_capabilities: Vec<McpCapabilityCatalogItemDto>,
     /// 桌面端审批队列是否在线。
     pub desktop_approver_online: bool,
+}
+
+// ------------------------------------------------------------------ DbSession 受控 SQL 事务会话 DTO
+
+/// 打开 SQL 事务会话入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenDbSessionInput {
+    /// 目标数据库连接 UUID。
+    pub connection_id: String,
+    /// 会话读写模式（默认 `read_write`；生产/未标注仍受策略审批保护）。
+    #[serde(default)]
+    pub mode: Option<DbSessionMode>,
+    /// 可选空闲超时（毫秒）。
+    #[serde(default)]
+    pub idle_timeout_ms: Option<u64>,
+}
+
+/// SQL 会话保存点入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DbSessionSavepointInput {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// 保存点名称。
+    pub name: String,
+}
+
+/// SQL 会话 DML 写前预览入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DbSessionPreviewInput {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// 待预览的单条 SQL。
+    pub sql: String,
+}
+
+/// SQL 会话 DML 写前预览响应（含无副作用预览与回滚 SQL 草稿）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSessionPreviewResponseDto {
+    /// 会话 ID。
+    pub session_id: String,
+    /// 评估风险等级。
+    pub risk_level: RiskLevel,
+    /// 风险理由列表。
+    pub risk_reasons: Vec<RiskReason>,
+    /// 预览内容（非生产为 SAVEPOINT 试跑抽样，生产为只读 EXPLAIN 估算）。
+    pub preview: Option<Preview>,
+    /// 非生产试跑是否使用了 SAVEPOINT 保护已开事务。
+    pub used_savepoint: bool,
+    /// 是否仅为生产/未标注只读 EXPLAIN 估算。
+    pub readonly_explain_only: bool,
+    /// 附带的回滚 SQL 草稿（或不可自动生成原因；绝不自动执行）。
+    pub rollback_draft: RollbackSqlDraft,
+}
+
+/// SQL 会话查询入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DbSessionQueryInput {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// SQL 查询原文。
+    pub sql: String,
+    /// 可选超时（毫秒）。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// 可选最大返回行数。
+    #[serde(default)]
+    pub max_rows: Option<usize>,
+}
+
+/// SQL 会话查询响应。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSessionQueryResponseDto {
+    /// 调用编号（与主审计一致）。
+    pub invocation_id: String,
+    /// 会话 ID。
+    pub session_id: String,
+    /// 查询结果集。
+    pub result: QueryResult,
+    /// 主审计记录行号。
+    pub audit_seq: i64,
+    /// 策略附加提醒。
+    pub notice: Option<String>,
+    /// 最终审计判定。
+    pub decision: AuditDecision,
+    /// 生效风险等级。
+    pub risk_level: RiskLevel,
+    /// 风险理由。
+    pub risk_reasons: Vec<RiskReason>,
+}
+
+/// SQL 会话写执行入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DbSessionExecuteInput {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// SQL 写语句原文。
+    pub sql: String,
+    /// 可选超时（毫秒）。
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// SQL 会话写执行响应（同时透出写前预览与回滚 SQL 草稿）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbSessionExecuteResponseDto {
+    /// 调用编号。
+    pub invocation_id: String,
+    /// 会话 ID。
+    pub session_id: String,
+    /// 写执行结果。
+    pub result: WriteResult,
+    /// 主审计记录行号。
+    pub audit_seq: i64,
+    /// 策略附加提醒。
+    pub notice: Option<String>,
+    /// MySQL DDL 隐式提交显式提醒。
+    pub ddl_implicit_commit_notice: Option<String>,
+    /// 最终审计判定。
+    pub decision: AuditDecision,
+    /// 生效风险等级。
+    pub risk_level: RiskLevel,
+    /// 风险理由。
+    pub risk_reasons: Vec<RiskReason>,
+    /// 执行前捕获的预览摘要。
+    pub preview: Option<Preview>,
+    /// 是否使用了 SAVEPOINT 保护试跑预览。
+    pub used_savepoint: bool,
+    /// 是否仅走了生产只读 EXPLAIN 估算。
+    pub readonly_explain_only: bool,
+    /// 回滚 SQL 草稿（或不可自动生成原因；绝不自动执行）。
+    pub rollback_draft: RollbackSqlDraft,
+}
+
+// ------------------------------------------------------------------ PtySession 受控交互终端 DTO
+
+/// 打开受控 SSH PTY 交互终端入参（仅限人工 GUI）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenPtySessionInput {
+    /// 目标 SSH 连接 UUID。
+    pub connection_id: String,
+    /// 终端列数（默认 100）。
+    #[serde(default)]
+    pub cols: Option<u32>,
+    /// 终端行数（默认 30）。
+    #[serde(default)]
+    pub rows: Option<u32>,
+    /// 终端类型（默认 `xterm-256color`）。
+    #[serde(default)]
+    pub term: Option<String>,
+    /// 预发/生产/未标注环境准入确认标识。
+    #[serde(default)]
+    pub admission_confirmed: bool,
+    /// 生产/未标注环境手输的连接名确认。
+    #[serde(default)]
+    pub confirmed_connection_name: Option<String>,
+    /// 是否显式开启 stdin 按键录制（默认 `false`）。
+    #[serde(default)]
+    pub record_stdin: bool,
+    /// 开启 stdin 录制时人工对风险警告的显式确认。
+    #[serde(default)]
+    pub stdin_risk_acknowledged: bool,
+}
+
+/// 向受控 PTY 终端写入人工键盘输入入参（绝不暴露给 AI/Agent）。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WritePtySessionInput {
+    /// PTY 会话 UUID。
+    pub session_id: String,
+    /// UTF-8 文本输入（与 `dataBase64` 二选一）。
+    #[serde(default)]
+    pub text: Option<String>,
+    /// Base64 编码的原始字节输入（支持任意控制键序列）。
+    #[serde(default)]
+    pub data_base64: Option<String>,
+}
+
+impl fmt::Debug for WritePtySessionInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WritePtySessionInput")
+            .field("session_id", &self.session_id)
+            .field("text", &self.text.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "data_base64",
+                &self.data_base64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// 调整 PTY 终端尺寸入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ResizePtySessionInput {
+    /// PTY 会话 UUID。
+    pub session_id: String,
+    /// 列数。
+    pub cols: u32,
+    /// 行数。
+    pub rows: u32,
+}
+
+/// 单向脱敏截屏送 AI 入参（ADR-002 §2.2）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CaptureTerminalForAiInput {
+    /// 来源 PTY 会话 UUID。
+    pub session_id: String,
+    /// 终端屏幕截取片段原文（经后端强制脱敏、裁剪并写审计）。
+    pub raw_snippet: String,
+}
+
+/// PTY 实时推送事件载荷（经 Tauri Event `opskeel://pty-event` 下发）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyEventPayloadDto {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// 事件类别（`output` / `extended_data` / `exit_status` / `recording_frozen` / `closed`）。
+    pub kind: String,
+    /// Base64 编码的终端字节块（`output` / `extended_data`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+    /// 扩展通道编号（`extended_data`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ext: Option<u32>,
+    /// 远端 Shell 退出码（`exit_status`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_status: Option<u32>,
+    /// 冻结或关闭说明（`recording_frozen` / `closed`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// 正常封口后的录像摘要（`closed`）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recording_summary: Option<RecordingSummary>,
+}
+
+/// 受信任录像回放读取响应（仅按 `SessionAuditStore` 已登记路径读取，防路径穿越）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyRecordingContentDto {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// 已校验归属录像目录的登记路径展示。
+    pub recording_path: String,
+    /// `asciicast` v2 文本内容。
+    pub content: String,
+    /// 审计库登记的录像 SHA-256。
+    pub recording_sha256: Option<String>,
+    /// 会话完整性校验状态（`intact` / `incomplete_gap` / `recording_tampered`）。
+    pub integrity: SessionIntegrity,
+    /// 是否因超过安全上限而截断。
+    pub truncated: bool,
+}
+
+// ------------------------------------------------------------------ TunnelSession / StreamSession DTO
+
+/// 打开受控 SSH 本地端口转发入参（默认强制 `127.0.0.1`）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenTunnelSessionInput {
+    /// 目标 SSH 连接 UUID。
+    pub connection_id: String,
+    /// 本地绑定地址（省略时强制默认 `127.0.0.1`）。
+    #[serde(default)]
+    pub bind_host: Option<String>,
+    /// 本地监听端口（0 表示系统自动分配可用端口）。
+    pub local_port: u16,
+    /// 远端转发目标主机。
+    pub remote_host: String,
+    /// 远端转发目标端口。
+    pub remote_port: u16,
+    /// 是否显式允许非环回绑定（默认 `false`）。
+    #[serde(default)]
+    pub allow_non_loopback: bool,
+}
+
+/// 打开人工实时日志流会话入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OpenStreamSessionInput {
+    /// 目标 SSH 连接 UUID。
+    pub connection_id: String,
+    /// 远端日志路径。
+    pub path: String,
+    /// 初始拉取尾部行数。
+    #[serde(default)]
+    pub initial_lines: Option<usize>,
+    /// 可选固定子串过滤关键字。
+    #[serde(default)]
+    pub grep: Option<String>,
+    /// 可选轮询间隔（毫秒）。
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+}
+
+/// 日志流实时推送事件载荷（经 Tauri Event `opskeel://stream-event` 下发）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEventPayloadDto {
+    /// 会话 UUID。
+    pub session_id: String,
+    /// 日志流事件本体。
+    pub event: StreamEvent,
+}
+
+// ------------------------------------------------------------------ 内置 Agent 与 BYOK DTO
+
+/// 模型提供方安全视图（绝不回显明文 API Key）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProviderViewDto {
+    /// 配置 ID（UUID v7）。
+    pub id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 模型协议类型（`openai_compatible` / `anthropic` / `ollama`）。
+    pub protocol: ProviderProtocol,
+    /// 服务端基础地址。
+    pub base_url: String,
+    /// 默认模型标识。
+    pub model: String,
+    /// Anthropic API 版本头。
+    pub anthropic_version: String,
+    /// 默认最大输出 token 数。
+    pub default_max_tokens: u32,
+    /// 单次请求超时（毫秒）。
+    pub request_timeout_ms: u64,
+    /// 最大瞬态重试次数（≤ 2）。
+    pub max_retries: u8,
+    /// 是否已在安全存储中保存 API Key（仅布尔状态）。
+    pub has_api_key: bool,
+    /// 脱敏提示标签（如 `sk-••••1234`），绝不含明文。
+    pub api_key_hint: Option<String>,
+    /// 是否为当前激活的模型提供方。
+    pub is_active: bool,
+    /// 最近更新时间（UTC RFC 3339）。
+    pub updated_at: String,
+}
+
+/// 保存/更新 BYOK 模型提供方入参（手动实现 `Debug` 遮蔽 `api_key`）。
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveModelProviderInput {
+    /// 可选既有配置 ID（留空则新建）。
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 显示名称。
+    pub name: String,
+    /// 协议类型。
+    pub protocol: ProviderProtocol,
+    /// 服务端根地址。
+    pub base_url: String,
+    /// 模型名。
+    pub model: String,
+    /// 可选明文 API Key（留空表示保留原钥匙串凭据；传入则覆写安全凭据存储）。
+    #[serde(default)]
+    pub api_key: Option<String>,
+    /// 是否显式清除已保存的 API Key。
+    #[serde(default)]
+    pub clear_api_key: bool,
+    /// 可选 Anthropic 版本头。
+    #[serde(default)]
+    pub anthropic_version: Option<String>,
+    /// 可选默认最大 token 数。
+    #[serde(default)]
+    pub default_max_tokens: Option<u32>,
+    /// 可选单次请求超时（毫秒）。
+    #[serde(default)]
+    pub request_timeout_ms: Option<u64>,
+    /// 可选瞬态重试次数（硬上限 2）。
+    #[serde(default)]
+    pub max_retries: Option<u8>,
+    /// 保存后是否设为当前激活提供方。
+    #[serde(default)]
+    pub set_active: bool,
+}
+
+impl fmt::Debug for SaveModelProviderInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SaveModelProviderInput")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("protocol", &self.protocol)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("clear_api_key", &self.clear_api_key)
+            .field("set_active", &self.set_active)
+            .finish()
+    }
+}
+
+/// 启动内置 Agent 任务入参（固定 `Principal::BuiltinAgent`，支持非生产可选 `unattended` 校验）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartAgentRunInput {
+    /// 任务目标描述。
+    pub goal: String,
+    /// 可选模型提供方 ID（为空使用当前激活提供方）。
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    /// 可选默认目标连接 UUID。
+    #[serde(default)]
+    pub default_target_id: Option<String>,
+    /// 可选附加系统上下文（例如经脱敏的终端片段）。
+    #[serde(default)]
+    pub system_prompt_extra: Option<String>,
+    /// 是否申请非生产单连接无人值守模式（由 `Dispatcher` 权威核验，生产/未标注/L4 必拒）。
+    #[serde(default)]
+    pub unattended: bool,
+    /// 申请无人值守时的最高免审批风险等级（上限 L3）。
+    #[serde(default)]
+    pub unattended_max_risk: Option<RiskLevel>,
+    /// 可选收紧的最大步数上限（1..=30）。
+    #[serde(default)]
+    pub max_steps: Option<usize>,
+    /// 可选收紧的总时长上限（毫秒，≤ 600_000）。
+    #[serde(default)]
+    pub max_duration_ms: Option<u64>,
+    /// 可选 token 预算上限。
+    #[serde(default)]
+    pub token_budget: Option<u64>,
+}
+
+/// 启动内置 Agent 任务回执。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunStartedDto {
+    /// 桌面运行 ID。
+    pub run_id: String,
+    /// Agent 会话 ID（与审计 `session_id` 一致）。
+    pub session_id: String,
+    /// 使用的模型提供方 ID。
+    pub provider_id: String,
+    /// 模型名。
+    pub model: String,
+}
+
+/// 停止或人工接管 Agent 任务入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StopAgentRunInput {
+    /// 运行 ID。
+    pub run_id: String,
+    /// 是否为人工接管（`false` 为一键停止，`true` 为人工接管）。
+    #[serde(default)]
+    pub takeover: bool,
+    /// 可选原因说明。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Agent 任务状态枚举。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRunStatusDto {
+    Running,
+    Completed,
+    Stopped,
+    LimitReached,
+    Failed,
+}
+
+/// Agent 任务列表摘要。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunSummaryDto {
+    pub run_id: String,
+    pub session_id: String,
+    pub provider_id: String,
+    pub model: String,
+    pub goal: String,
+    pub target_id: Option<String>,
+    pub unattended: bool,
+    pub status: AgentRunStatusDto,
+    pub stop_reason: Option<StopReason>,
+    pub steps_executed: usize,
+    pub usage: TokenUsage,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+    pub error: Option<AppError>,
+}
+
+/// Agent 任务完整详情（含步骤记录、实时事件与安全终端建议）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunDetailDto {
+    #[serde(flatten)]
+    pub summary: AgentRunSummaryDto,
+    pub final_answer: Option<String>,
+    pub steps: Vec<AgentStepRecord>,
+    pub events: Vec<AgentEvent>,
+    pub terminal_suggestions: Vec<TerminalCommandSuggestion>,
+    pub elapsed_ms: Option<u64>,
+}
+
+/// Agent 实时进度事件包装（经 `opskeel://agent-event` 推送）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunEventDto {
+    pub run_id: String,
+    pub event: AgentEvent,
+}
+
+/// Agent 任务完成事件包装（经 `opskeel://agent-finished` 推送）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentRunFinishedDto {
+    pub run_id: String,
+    pub detail: AgentRunDetailDto,
+}
+
+/// 构造受 ADR-002 §2.2 保护的终端命令建议草稿入参（绝不自动回车直发 PTY）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuildTerminalSuggestionInput {
+    pub raw_command: String,
+    #[serde(default)]
+    pub target_id: Option<String>,
+    pub rationale: String,
+    pub delivery_mode: TerminalDeliveryMode,
+}
+
+// ------------------------------------------------------------------ 老工具连接导入 DTO
+
+/// 老工具连接导入预览入参（支持直接传入文本内容或本地配置文件路径，绝不回显凭据）。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PreviewLegacyImportInput {
+    /// 老工具格式（`navicat_ncx` / `dbeaver_json` / `xshell_xsh` / `secure_crt_ini` / `termius_json`）。
+    pub format: LegacyImportFormat,
+    /// 可选直接粘贴的配置文件原文（与 `filePath` 二选一）。
+    #[serde(default)]
+    pub content: Option<String>,
+    /// 可选磁盘导出文件路径（与 `content` 二选一）。
+    #[serde(default)]
+    pub file_path: Option<String>,
+    /// 可选环境预标规则（未命中默认 `unknown` 按生产保护）。
+    #[serde(default)]
+    pub rules: Vec<EnvironmentTagRule>,
+}
+
+/// 正式执行老工具导入入参。
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ImportLegacyConnectionsInput {
+    /// 经人工核对勾选的导入条目与目标环境列表。
+    pub selections: Vec<LegacyImportSelection>,
+}
+
+/// 老工具导入完成响应（不含任何明文凭据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyImportResponseDto {
+    /// 已导入连接的非敏感详情列表。
+    pub imported: Vec<ConnectionDetailDto>,
+    /// 导入时的完整环境变更明细清单。
+    pub environment_changes: EnvironmentChangePlan,
+    /// 源配置检测到凭据提示、需人工后续补录至钥匙串的连接清单。
+    pub pending_secret_hints: Vec<LegacySecretHintItem>,
+}
+
+// ------------------------------------------------------------------ 审计锚点与会话完整性 DTO
+
+/// 导出审计外部锚点入参。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportAuditAnchorInput {
+    /// 可选独立锚点文件保存路径（传入时原子写入磁盘）。
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// 审计外部锚点导出响应。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditAnchorExportDto {
+    /// 链头外部锚点结构。
+    pub anchor: Anchor,
+    /// 若写入磁盘，返回实际保存路径。
+    pub saved_path: Option<String>,
+}
+
+/// 校验审计外部锚点入参（支持直接传入 JSON 锚点或从独立文件读取）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct VerifyAuditAnchorInput {
+    /// 直接传入的锚点对象（与 `path` 二选一）。
+    #[serde(default)]
+    pub anchor: Option<Anchor>,
+    /// 外部锚点文件路径（与 `anchor` 二选一）。
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// 审计外部锚点校验结果（清晰区分完整、链尾截断、哈希不匹配、链断裂与非法锚点）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum AuditAnchorVerifyDto {
+    /// 校验通过，未发生链尾截断或篡改。
+    Intact {
+        #[serde(rename = "anchorSeq")]
+        anchor_seq: i64,
+        #[serde(rename = "currentSeq")]
+        current_seq: i64,
+        #[serde(rename = "anchorRows")]
+        anchor_rows: u64,
+        #[serde(rename = "currentRows")]
+        current_rows: u64,
+        #[serde(rename = "appendedRows")]
+        appended_rows: u64,
+        #[serde(rename = "currentHeadHash")]
+        current_head_hash: String,
+    },
+    /// 检测到链尾截断。
+    Truncated {
+        #[serde(rename = "anchorSeq")]
+        anchor_seq: i64,
+        #[serde(rename = "actualSeq")]
+        actual_seq: i64,
+        #[serde(rename = "missingStart")]
+        missing_start: i64,
+        #[serde(rename = "missingEnd")]
+        missing_end: i64,
+        detail: String,
+    },
+    /// 锚点所在行哈希不匹配（疑似截断后伪造或整链替换）。
+    HashMismatch {
+        seq: i64,
+        expected: String,
+        actual: String,
+        detail: String,
+    },
+    /// 审计库自身哈希链已断裂。
+    ChainBroken { seq: i64, detail: String },
+    /// 锚点格式或内容非法。
+    Invalid { detail: String },
+}
+
+/// 会话审计查询入参。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionAuditSearchInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub session_type: Option<SessionType>,
+    #[serde(default)]
+    pub principal_kind: Option<String>,
+    #[serde(default)]
+    pub connection_id: Option<String>,
+    #[serde(default)]
+    pub environment: Option<Environment>,
+    #[serde(default)]
+    pub only_incomplete: bool,
+    #[serde(default)]
+    pub limit: Option<u32>,
+}
+
+/// 全库会话生命周期与录像完整性校验报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionIntegrityReportDto {
+    /// 会话只追加哈希链校验结果。
+    pub chain: AuditChainStatusDto,
+    /// 各会话配对与录像 SHA-256 校验明细。
+    pub sessions: Vec<SessionIntegrityEntry>,
+    /// 是否全部完好可信。
+    pub all_intact: bool,
+    /// 存在审计缺口（`IncompleteGap`）的会话数。
+    pub incomplete_gap_count: usize,
+    /// 录像被篡改/哈希不符（`RecordingTampered`）的会话数。
+    pub tampered_count: usize,
 }

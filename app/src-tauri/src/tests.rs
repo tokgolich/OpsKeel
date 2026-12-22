@@ -7,24 +7,34 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use opskeel_agent::{ProviderProtocol, TerminalDeliveryMode};
 use opskeel_core::{
     ConnectionRef, Environment, InvokeRequest, OutputBody, Principal, RiskLevel, Uuid,
 };
 use opskeel_dispatch::{
-    AuditDecision, CAP_DB_EXPLAIN, CAP_DB_QUERY, CAP_DB_SCHEMA, ConnectionKind, DispatchError,
-    DispatcherConfig, EnvironmentRule, EnvironmentRuleMatcher, SecretKind,
+    Anchor, AuditDecision, CAP_DB_EDIT_ROWS, CAP_DB_EXPLAIN, CAP_DB_EXPORT, CAP_DB_IMPORT,
+    CAP_DB_QUERY, CAP_DB_SCHEMA, ConnectionKind, DbSessionMode, DispatchError, DispatcherConfig,
+    EnvironmentRule, EnvironmentRuleMatcher, LegacyImportFormat, LegacyImportSelection, SecretKind,
+    SessionIntegrity,
 };
 use serde_json::json;
 use sqlx::{Connection, SqliteConnection};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
-use crate::backend::{ApprovalEventSink, DesktopBackend};
+use crate::backend::{ApprovalEventSink, DesktopBackend, DesktopEventSinks};
 use crate::dto::{
-    ApprovalChangedEvent, ApprovalDecisionInput, AuditChainStatusDto, AuditSearchInput,
-    BatchSetEnvironmentInput, CreateConnectionInput, DeleteConnectionSecretInput,
-    EnvironmentUpdateEntry, GrantMcpReadOnlyInput, ImportSshEntriesInput, InvokeCapabilityInput,
-    ListMcpGrantsInput, PreviewEnvironmentChangesInput, ResolveApprovalInput,
-    SetConnectionEnvironmentInput, SetConnectionSecretInput, SshConfigPreviewInput,
-    UpdateConnectionInput,
+    AgentRunEventDto, AgentRunFinishedDto, AgentRunStatusDto, ApprovalChangedEvent,
+    ApprovalDecisionInput, AuditAnchorVerifyDto, AuditChainStatusDto, AuditSearchInput,
+    BatchSetEnvironmentInput, BuildTerminalSuggestionInput, CreateConnectionInput,
+    DbSessionExecuteInput, DbSessionPreviewInput, DbSessionQueryInput, DbSessionSavepointInput,
+    DeleteConnectionSecretInput, EnvironmentUpdateEntry, ExportAuditAnchorInput,
+    GrantMcpCapabilityInput, GrantMcpReadOnlyInput, ImportLegacyConnectionsInput,
+    ImportSshEntriesInput, InvokeCapabilityInput, ListMcpGrantsInput, OpenDbSessionInput,
+    OpenPtySessionInput, PreviewEnvironmentChangesInput, PreviewLegacyImportInput,
+    ResolveApprovalInput, SaveModelProviderInput, SetConnectionEnvironmentInput,
+    SetConnectionSecretInput, SshConfigPreviewInput, StartAgentRunInput, UpdateConnectionInput,
+    VerifyAuditAnchorInput,
 };
 use crate::error::AUDIT_WRITE_FAILED_MESSAGE;
 
@@ -119,10 +129,15 @@ async fn wait_for_pending_approval(
 }
 
 #[test]
-fn depends_only_on_core_and_dispatch() {
+fn depends_only_on_allowed_desktop_host_crates() {
     assert_eq!(
         crate::internal_crates(),
-        ["opskeel-core", "opskeel-dispatch"]
+        [
+            "opskeel-core",
+            "opskeel-dispatch",
+            "opskeel-agent",
+            "opskeel-mcp"
+        ]
     );
 }
 
@@ -1008,6 +1023,959 @@ async fn update_connection_double_option_clears_explicit_null_and_preserves_omit
         updated.username.as_deref(),
         Some("readonly_user"),
         "省略的 username 应保持原值"
+    );
+
+    backend.shutdown().await;
+}
+
+/// T034 端到端测试 1：DbSession 事务 / SAVEPOINT / 写前预览与回滚 SQL 草稿 / 活跃负载防重启，
+/// 以及全量 MVP 能力 `db.edit_rows` / `db.export`（敏感列脱敏）/ `db.import`。
+#[tokio::test]
+async fn e2e_t034_db_session_tx_savepoint_rollback_draft_and_mvp_db_caps() {
+    let sandbox = TempSandbox::new();
+    let sample_db = sandbox.path("dev-orders.sqlite");
+    seed_orders_sqlite(&sample_db, 10).await;
+
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-db",
+            DispatcherConfig::default(),
+            None,
+        )
+        .await
+        .expect("初始化 DesktopBackend 失败"),
+    );
+
+    let conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "dev-orders-sandbox".to_owned(),
+            kind: ConnectionKind::Sqlite,
+            host: None,
+            port: None,
+            database: None,
+            username: None,
+            file_path: Some(sample_db.to_string_lossy().into_owned()),
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .expect("创建 SQLite 沙箱连接失败");
+
+    // 显式人工标注为 Dev 环境，开启读写与 SAVEPOINT 预览测试
+    backend
+        .set_connection_environment(SetConnectionEnvironmentInput {
+            connection_id: conn.connection_ref.clone(),
+            target: Environment::Dev,
+        })
+        .await
+        .expect("切换为 Dev 环境失败");
+
+    // 1. 打开 DbSession 并显式 BEGIN
+    let session = backend
+        .open_db_session(OpenDbSessionInput {
+            connection_id: conn.connection_ref.clone(),
+            mode: Some(DbSessionMode::ReadWrite),
+            idle_timeout_ms: None,
+        })
+        .await
+        .expect("打开 DbSession 失败");
+    let sid = session.session_id.to_string();
+    assert!(!session.in_transaction);
+
+    let began = backend
+        .db_session_begin_tx(&sid)
+        .await
+        .expect("开启事务失败");
+    assert!(began.in_transaction);
+
+    // 活跃事务必须进入 active_workload_status 阻断更新器自动重启
+    let workload = backend.active_workload_status().await;
+    assert_eq!(workload.active_db_session_count, 1);
+    assert_eq!(workload.active_db_transaction_count, 1);
+    assert!(workload.total_blocking_count >= 1);
+
+    // 2. SAVEPOINT 无副作用写前预览 + 生成回滚 SQL 草稿
+    let preview = backend
+        .db_session_preview_dml(DbSessionPreviewInput {
+            session_id: sid.clone(),
+            sql: "UPDATE orders SET amount = 999 WHERE id = 1".to_owned(),
+        })
+        .await
+        .expect("DbSession DML 预览失败");
+    assert!(preview.used_savepoint, "已开事务内预览必须使用 SAVEPOINT");
+    assert!(!preview.readonly_explain_only);
+    assert!(
+        preview.rollback_draft.available,
+        "单表小批量 UPDATE 应生成回滚草稿"
+    );
+    assert!(preview.rollback_draft.notice.contains("绝不自动执行"));
+    assert!(
+        preview
+            .rollback_draft
+            .statements
+            .iter()
+            .any(|s| s.contains("UPDATE") && s.contains("10"))
+    );
+
+    // 3. 创建 SAVEPOINT -> 执行写操作（透出预览与回滚草稿）-> 回滚到 SAVEPOINT 验证原值不变
+    backend
+        .db_session_savepoint(DbSessionSavepointInput {
+            session_id: sid.clone(),
+            name: "sp_check".to_owned(),
+        })
+        .await
+        .expect("创建 SAVEPOINT 失败");
+
+    let exec_res = backend
+        .db_session_execute(DbSessionExecuteInput {
+            session_id: sid.clone(),
+            sql: "UPDATE orders SET amount = 888 WHERE id = 1".to_owned(),
+            timeout_ms: None,
+        })
+        .await
+        .expect("事务内执行 UPDATE 失败");
+    assert_eq!(exec_res.result.rows_affected, 1);
+    assert!(exec_res.rollback_draft.available);
+
+    let after_update = backend
+        .db_session_query(DbSessionQueryInput {
+            session_id: sid.clone(),
+            sql: "SELECT amount FROM orders WHERE id = 1".to_owned(),
+            timeout_ms: None,
+            max_rows: Some(10),
+        })
+        .await
+        .expect("事务内查询失败");
+    assert_eq!(after_update.result.rows[0][0], json!(888));
+
+    backend
+        .db_session_rollback_to_savepoint(DbSessionSavepointInput {
+            session_id: sid.clone(),
+            name: "sp_check".to_owned(),
+        })
+        .await
+        .expect("回滚到 SAVEPOINT 失败");
+
+    let after_sp_rollback = backend
+        .db_session_query(DbSessionQueryInput {
+            session_id: sid.clone(),
+            sql: "SELECT amount FROM orders WHERE id = 1".to_owned(),
+            timeout_ms: None,
+            max_rows: Some(10),
+        })
+        .await
+        .expect("回滚 SAVEPOINT 后查询失败");
+    assert_eq!(after_sp_rollback.result.rows[0][0], json!(10));
+
+    let rolled = backend
+        .db_session_rollback_tx(&sid)
+        .await
+        .expect("回滚事务失败");
+    assert!(!rolled.in_transaction);
+
+    backend
+        .close_db_session(&sid)
+        .await
+        .expect("关闭 DbSession 失败");
+    let workload_after = backend.active_workload_status().await;
+    assert_eq!(workload_after.active_db_session_count, 0);
+    assert_eq!(workload_after.active_db_transaction_count, 0);
+
+    // 4. 离散全量能力联调：db.edit_rows（带回滚草稿）、db.export（敏感列脱敏）与 db.import
+    let edit_out = backend
+        .invoke_capability(InvokeCapabilityInput {
+            capability_id: CAP_DB_EDIT_ROWS.to_owned(),
+            target_id: Some(conn.connection_ref.clone()),
+            params: json!({
+                "table": "orders",
+                "edits": [
+                    {
+                        "op": "update",
+                        "primary_key": { "id": 2 },
+                        "values": { "status": "refunded" }
+                    }
+                ]
+            }),
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect("db.edit_rows 应成功");
+    let OutputBody::Json { value: edit_json } = edit_out.output.body else {
+        panic!("db.edit_rows 应返回 Json 输出");
+    };
+    assert_eq!(edit_json["rollback_draft"]["available"], json!(true));
+
+    let export_out = backend
+        .invoke_capability(InvokeCapabilityInput {
+            capability_id: CAP_DB_EXPORT.to_owned(),
+            target_id: Some(conn.connection_ref.clone()),
+            params: json!({
+                "sql": "SELECT id, username, password, email FROM users ORDER BY id",
+                "format": "csv",
+                "redact_sensitive": true
+            }),
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect("db.export 应成功");
+    let OutputBody::Text { text: csv_text, .. } = export_out.output.body else {
+        panic!("db.export 应返回 Text 输出");
+    };
+    assert!(
+        !csv_text.contains("PlainSecretPass_Alice!42"),
+        "开启脱敏导出时 password 列不得出现明文"
+    );
+
+    let import_out = backend
+        .invoke_capability(InvokeCapabilityInput {
+            capability_id: CAP_DB_IMPORT.to_owned(),
+            target_id: Some(conn.connection_ref.clone()),
+            params: json!({
+                "format": "json",
+                "table": "orders",
+                "content": "[{\"id\": 99, \"user_id\": 1, \"amount\": 500, \"status\": \"pending\"}]"
+            }),
+            timeout_ms: Some(10_000),
+        })
+        .await
+        .expect("db.import 应成功");
+    let OutputBody::Json { value: import_json } = import_out.output.body else {
+        panic!("db.import 应返回 Json");
+    };
+    assert_eq!(import_json["rows_affected"], json!(1));
+
+    backend.shutdown().await;
+}
+
+/// T034 端到端测试 2：PTY 准入拦截、录像防路径穿越读取与篡改检测，以及终端建议命令安全边界。
+#[tokio::test]
+async fn e2e_t034_pty_admission_guard_recording_traversal_protection_and_suggestion_boundary() {
+    let sandbox = TempSandbox::new();
+    let rec_dir = sandbox.path("recordings");
+    std::fs::create_dir_all(&rec_dir).expect("创建录像目录失败");
+
+    let cfg = DispatcherConfig {
+        recordings_dir: Some(rec_dir.clone()),
+        ..DispatcherConfig::default()
+    };
+
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-pty",
+            cfg,
+            None,
+        )
+        .await
+        .expect("初始化 DesktopBackend 失败"),
+    );
+
+    // 1. 生产/未标注 SSH 连接打开 PTY 未完成准入或连接名不匹配：必须硬拒绝
+    let ssh_conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "prod-bastion-sandbox".to_owned(),
+            kind: ConnectionKind::Ssh,
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(22222),
+            database: None,
+            username: Some("ops".to_owned()),
+            file_path: None,
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .expect("创建测试 SSH 连接失败");
+
+    let no_admit = backend
+        .open_pty_session(OpenPtySessionInput {
+            connection_id: ssh_conn.connection_ref.clone(),
+            cols: Some(80),
+            rows: Some(24),
+            term: None,
+            admission_confirmed: false,
+            confirmed_connection_name: None,
+            record_stdin: false,
+            stdin_risk_acknowledged: false,
+        })
+        .await
+        .expect_err("未标注/生产环境缺少准入确认必须拒绝打开 PTY");
+    assert_eq!(no_admit.code, "PTY_ADMISSION_REQUIRED");
+
+    let wrong_name = backend
+        .open_pty_session(OpenPtySessionInput {
+            connection_id: ssh_conn.connection_ref.clone(),
+            cols: Some(80),
+            rows: Some(24),
+            term: None,
+            admission_confirmed: true,
+            confirmed_connection_name: Some("wrong-name".to_owned()),
+            record_stdin: false,
+            stdin_risk_acknowledged: false,
+        })
+        .await
+        .expect_err("生产/未标注环境连接名手输不一致必须拒绝打开 PTY");
+    assert_eq!(wrong_name.code, "PTY_ADMISSION_REQUIRED");
+
+    // 2. read_pty_recording 防路径穿越测试：非法路径字符被 UUID 校验拦截
+    let bad_id = backend
+        .read_pty_recording("../../etc/passwd")
+        .await
+        .expect_err("非法路径串必须被拒绝");
+    assert_eq!(bad_id.code, "INVALID_INPUT");
+
+    // 向同一 audit.sqlite 登记一个越界路径会话与一个合法录像会话，核验双重防线
+    let audit_db_path = sandbox.path("audit.sqlite");
+    let session_store = opskeel_dispatch::SessionAuditStore::open(&audit_db_path)
+        .await
+        .expect("打开会话审计库失败");
+
+    // 2a. 构造录像目录之外的敏感测试文件并恶意登记其路径 -> 必须被 PATH_TRAVERSAL_BLOCKED 拦截
+    let outside_secret = sandbox.path("outside-secret.txt");
+    std::fs::write(&outside_secret, "TOP_SECRET_OUTSIDE_RECORDINGS_DIR").unwrap();
+    let escaped_sid = Uuid::now_v7();
+    let started_ev = opskeel_dispatch::SessionStartedEvent::new(
+        escaped_sid,
+        opskeel_dispatch::SessionType::Pty,
+        &backend.human_principal(),
+        None,
+        Environment::Prod,
+    )
+    .with_recording(outside_secret.clone(), false);
+    session_store
+        .record_session_started(&started_ev)
+        .await
+        .unwrap();
+
+    let traversal_err = backend
+        .read_pty_recording(&escaped_sid.to_string())
+        .await
+        .expect_err("目录外登记路径必须被 PATH_TRAVERSAL_BLOCKED 拦截");
+    assert_eq!(traversal_err.code, "PATH_TRAVERSAL_BLOCKED");
+
+    // 2b. 构造合法录像目录内文件（通过真实 AsciicastRecorder 或匹配哈希登记）并验证完整读取 + 篡改识别
+    let valid_sid = Uuid::now_v7();
+    let valid_cast = rec_dir.join(format!("{valid_sid}.cast"));
+    let cast_body =
+        "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hello opskeel\\r\\n\"]\n";
+    std::fs::write(&valid_cast, cast_body).unwrap();
+    // 使用 SessionAuditStore 的完整性报告确认缺失关闭与正常闭合差异
+    let started_valid = opskeel_dispatch::SessionStartedEvent::new(
+        valid_sid,
+        opskeel_dispatch::SessionType::Pty,
+        &backend.human_principal(),
+        None,
+        Environment::Dev,
+    )
+    .with_recording(valid_cast.clone(), false);
+    session_store
+        .record_session_started(&started_valid)
+        .await
+        .unwrap();
+
+    let read_ok = backend
+        .read_pty_recording(&valid_sid.to_string())
+        .await
+        .expect("受信任录像目录内的合法录像应可读取");
+    assert!(read_ok.content.contains("hello opskeel"));
+    assert!(
+        matches!(read_ok.integrity, SessionIntegrity::IncompleteGap { .. }),
+        "缺少 session_closed 时必须诚实标注 IncompleteGap，不得显示完整可信"
+    );
+
+    // 追加伪造错误哈希的 session_closed 后，核验 check_session_integrity 标出 RecordingTampered
+    let fake_hash = "0".repeat(64);
+    let closed_tampered = opskeel_dispatch::SessionClosedEvent::new(
+        valid_sid,
+        opskeel_dispatch::SessionType::Pty,
+        &backend.human_principal(),
+        None,
+        Environment::Dev,
+        1200,
+        "user_closed",
+    )
+    .with_recording(valid_cast.clone(), fake_hash, false);
+    session_store
+        .record_session_closed(&closed_tampered)
+        .await
+        .unwrap();
+    session_store.close().await;
+
+    let integrity_report = backend
+        .check_session_integrity()
+        .await
+        .expect("检查会话完整性失败");
+    assert!(!integrity_report.all_intact);
+    assert_eq!(integrity_report.tampered_count, 1);
+    assert!(integrity_report.incomplete_gap_count >= 1);
+
+    // 3. ADR-002 §2.2 终端建议命令交界：无换行草稿拒绝内嵌换行，且 auto_execute_in_pty 恒为 false
+    let multiline_err = backend
+        .build_terminal_suggestion(BuildTerminalSuggestionInput {
+            raw_command: "ls -la\nrm -rf /tmp/x".to_owned(),
+            target_id: Some(ssh_conn.connection_ref.clone()),
+            rationale: "检查目录".to_owned(),
+            delivery_mode: TerminalDeliveryMode::DraftPasteWithoutNewline,
+        })
+        .expect_err("无换行草稿粘贴模式必须拒绝包含内嵌换行符的命令");
+    assert_eq!(multiline_err.code, "INVALID_INPUT");
+
+    let safe_suggestion = backend
+        .build_terminal_suggestion(BuildTerminalSuggestionInput {
+            raw_command: "systemctl status nginx\r\n".to_owned(),
+            target_id: Some(ssh_conn.connection_ref.clone()),
+            rationale: "只读查看服务状态".to_owned(),
+            delivery_mode: TerminalDeliveryMode::DraftPasteWithoutNewline,
+        })
+        .expect("单行建议命令应成功构造");
+    assert_eq!(safe_suggestion.command_draft(), "systemctl status nginx");
+    assert!(!safe_suggestion.auto_execute_in_pty());
+
+    backend.shutdown().await;
+}
+
+/// 启动仅监听 `127.0.0.1` 的本机 Mock OpenAI HTTP 服务（两轮：首轮工具调用，次轮最终回答；零外部付费请求）。
+async fn spawn_mock_openai_server(captured_bodies: Arc<Mutex<Vec<String>>>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定本机 Mock HTTP 端口失败");
+    let addr = listener.local_addr().expect("读取本机地址失败");
+
+    tokio::spawn(async move {
+        let mut turn = 0usize;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            turn += 1;
+            let mut raw = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut content_len: Option<usize> = None;
+            let mut header_end: Option<usize> = None;
+
+            loop {
+                let n = match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                raw.extend_from_slice(&buf[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let headers_text = String::from_utf8_lossy(&raw[..pos]);
+                    for line in headers_text.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().ok();
+                        }
+                    }
+                }
+                if let Some(hend) = header_end {
+                    let needed = content_len.unwrap_or(0);
+                    if raw.len() >= hend + needed {
+                        break;
+                    }
+                }
+            }
+
+            let body_text = header_end
+                .map(|hend| String::from_utf8_lossy(&raw[hend..]).into_owned())
+                .unwrap_or_default();
+            captured_bodies.lock().unwrap().push(body_text);
+
+            let resp_json = if turn == 1 {
+                json!({
+                    "id": "chatcmpl-mock-1",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": "先查询 users 表只读样本。",
+                            "tool_calls": [{
+                                "id": "call_mock_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "db_query",
+                                    "arguments": "{\"sql\":\"SELECT id, username, password FROM users ORDER BY id LIMIT 2\"}"
+                                }
+                            }]
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 40, "completion_tokens": 20, "total_tokens": 60 }
+                })
+            } else {
+                json!({
+                    "id": "chatcmpl-mock-2",
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "已完成 users 表只读排查，共检测到 2 条用户记录（敏感密码列已脱敏）。"
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 80, "completion_tokens": 30, "total_tokens": 110 }
+                })
+            };
+
+            let body = resp_json.to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+            if turn >= 2 {
+                break;
+            }
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+/// T034 端到端测试 3：内置 Agent 本机 `127.0.0.1` Mock HTTP 闭环、BYOK 凭据零回显与生产无人值守拦截。
+#[tokio::test]
+async fn e2e_t034_builtin_agent_local_mock_http_and_byok_zero_secret_leak() {
+    let sandbox = TempSandbox::new();
+    let sample_db = sandbox.path("agent-orders.sqlite");
+    seed_orders_sqlite(&sample_db, 5).await;
+
+    let captured_http_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mock_url = spawn_mock_openai_server(Arc::clone(&captured_http_bodies)).await;
+
+    let agent_events = Arc::new(Mutex::new(Vec::<AgentRunEventDto>::new()));
+    let agent_finished = Arc::new(Mutex::new(Vec::<AgentRunFinishedDto>::new()));
+    let ev_clone = Arc::clone(&agent_events);
+    let fin_clone = Arc::clone(&agent_finished);
+
+    let sinks = DesktopEventSinks {
+        agent_event: Some(Arc::new(move |ev| {
+            ev_clone.lock().unwrap().push(ev);
+        })),
+        agent_finished: Some(Arc::new(move |fin| {
+            fin_clone.lock().unwrap().push(fin);
+        })),
+        ..DesktopEventSinks::default()
+    };
+
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets_and_sinks(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-agent",
+            DispatcherConfig::default(),
+            sinks,
+        )
+        .await
+        .expect("初始化带事件回调的 DesktopBackend 失败"),
+    );
+
+    let sentinel_api_key = "sk-OPSKEEL-BYOK-SENTINEL-NEVER-ECHO-884422";
+    let saved_provider = backend
+        .save_model_provider(SaveModelProviderInput {
+            id: None,
+            name: "Local Mock OpenAI".to_owned(),
+            protocol: ProviderProtocol::OpenAiCompatible,
+            base_url: mock_url,
+            model: "mock-gpt-opskeel".to_owned(),
+            api_key: Some(sentinel_api_key.to_owned()),
+            clear_api_key: false,
+            anthropic_version: None,
+            default_max_tokens: Some(1024),
+            request_timeout_ms: Some(10_000),
+            max_retries: Some(1),
+            set_active: true,
+        })
+        .expect("保存 BYOK 提供方失败");
+
+    assert!(saved_provider.has_api_key);
+    assert!(saved_provider.is_active);
+    let provider_json = serde_json::to_string(&backend.list_model_providers()).unwrap();
+    assert!(
+        !provider_json.contains(sentinel_api_key),
+        "前端提供方视图绝不可回显明文 API Key"
+    );
+    let persisted_file =
+        std::fs::read_to_string(sandbox.path("agent-providers.json")).unwrap_or_default();
+    assert!(
+        !persisted_file.contains(sentinel_api_key),
+        "磁盘非敏感 JSON 配置文件绝不可写入明文 API Key"
+    );
+
+    // 建库连接并设为 Dev（便于内置 Agent 只读工具无需额外审批即可跑通自动闭环），另建一个 Prod 连接测试无人值守拦截
+    let dev_conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "dev-agent-sqlite".to_owned(),
+            kind: ConnectionKind::Sqlite,
+            host: None,
+            port: None,
+            database: None,
+            username: None,
+            file_path: Some(sample_db.to_string_lossy().into_owned()),
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .unwrap();
+    backend
+        .set_connection_environment(SetConnectionEnvironmentInput {
+            connection_id: dev_conn.connection_ref.clone(),
+            target: Environment::Dev,
+        })
+        .await
+        .unwrap();
+
+    let prod_conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "prod-agent-blocked".to_owned(),
+            kind: ConnectionKind::Sqlite,
+            host: None,
+            port: None,
+            database: None,
+            username: None,
+            file_path: Some(sample_db.to_string_lossy().into_owned()),
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .unwrap();
+
+    // 生产/未标注环境严禁开启无人值守免审批模式
+    let unattended_prod_err = backend
+        .start_agent_run(StartAgentRunInput {
+            goal: "检查生产库".to_owned(),
+            provider_id: Some(saved_provider.id.clone()),
+            default_target_id: Some(prod_conn.connection_ref.clone()),
+            system_prompt_extra: None,
+            unattended: true,
+            unattended_max_risk: Some(RiskLevel::L2),
+            max_steps: Some(5),
+            max_duration_ms: Some(15_000),
+            token_budget: None,
+        })
+        .await
+        .expect_err("生产/未标注连接开启无人值守必须硬拒绝");
+    assert_eq!(unattended_prod_err.code, "POLICY_DENIED");
+
+    // 启动正常只读排查任务
+    let started = backend
+        .start_agent_run(StartAgentRunInput {
+            goal: "查询 users 表样本并总结".to_owned(),
+            provider_id: Some(saved_provider.id.clone()),
+            default_target_id: Some(dev_conn.connection_ref.clone()),
+            system_prompt_extra: None,
+            unattended: false,
+            unattended_max_risk: None,
+            max_steps: Some(5),
+            max_duration_ms: Some(15_000),
+            token_budget: Some(10_000),
+        })
+        .await
+        .expect("启动内置 Agent 失败");
+
+    // 等待任务完成
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let done = agent_finished.lock().unwrap().len();
+        if done > 0 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "等待内置 Agent Mock HTTP 完成超时"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let detail = backend
+        .get_agent_run(&started.run_id)
+        .expect("查询 Agent 运行详情失败");
+    assert_eq!(detail.summary.status, AgentRunStatusDto::Completed);
+    assert_eq!(detail.steps.len(), 1);
+    assert!(
+        detail
+            .final_answer
+            .as_deref()
+            .unwrap_or_default()
+            .contains("只读排查")
+    );
+    assert!(!agent_events.lock().unwrap().is_empty());
+
+    // 校验发给模型 HTTP 请求体绝不含明文用户密码（已由 Dispatcher 脱敏层处理）
+    let all_http = captured_http_bodies.lock().unwrap().join("\n");
+    assert!(
+        !all_http.contains("PlainSecretPass_Alice!42"),
+        "发给模型的工具结果必须已脱敏，严禁发送数据库明文密码"
+    );
+
+    // 校验审计库已记录 Principal::BuiltinAgent 调用
+    let audit_page = backend
+        .search_audit(AuditSearchInput {
+            principal_kind: Some("builtin_agent".to_owned()),
+            limit: Some(20),
+            ..AuditSearchInput::default()
+        })
+        .await
+        .expect("检索内置 Agent 审计失败");
+    assert!(
+        audit_page
+            .records
+            .iter()
+            .any(|r| r.capability == CAP_DB_QUERY && r.principal_kind == "builtin_agent")
+    );
+
+    backend.shutdown().await;
+}
+
+/// T034 端到端测试 4：5 类老工具导入零凭据回显、审计外部锚点导出校验、MCP 单连接写授权与永禁项拦截。
+#[tokio::test]
+async fn e2e_t034_legacy_importers_audit_anchor_and_mcp_write_grants() {
+    let sandbox = TempSandbox::new();
+    let sample_db = sandbox.path("mcp-write.sqlite");
+    seed_orders_sqlite(&sample_db, 5).await;
+
+    let backend = Arc::new(
+        DesktopBackend::open_with_memory_secrets(
+            sandbox.path("vault.sqlite"),
+            sandbox.path("audit.sqlite"),
+            "desktop-t034-full",
+            DispatcherConfig::default(),
+            None,
+        )
+        .await
+        .expect("初始化 DesktopBackend 失败"),
+    );
+
+    let secret_pw = "LEGACY_PLAINTEXT_SENTINEL_776655!";
+    let cases: &[(LegacyImportFormat, String)] = &[
+        (
+            LegacyImportFormat::NavicatNcx,
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<Connections Ver="1.1">
+  <Connection ConnectionName="nav-mysql-dev" ConnType="MYSQL" Host="127.0.0.1" Port="3306" UserName="dev" Password="{secret_pw}" />
+</Connections>"#
+            ),
+        ),
+        (
+            LegacyImportFormat::DbeaverJson,
+            format!(
+                r#"{{
+  "connections": {{
+    "pg-1": {{
+      "provider": "postgresql",
+      "driver": "postgres-jdbc",
+      "name": "dbeaver-pg-test",
+      "configuration": {{
+        "host": "127.0.0.1",
+        "port": "5432",
+        "database": "appdb",
+        "user": "tester",
+        "password": "{secret_pw}"
+      }}
+    }}
+  }}
+}}"#
+            ),
+        ),
+        (
+            LegacyImportFormat::XshellXsh,
+            format!(
+                "[CONNECTION]\nProtocol=SSH\nHost=127.0.0.1\nPort=2222\n[CONNECTION:AUTHENTICATION]\nUserName=ops\nPassword={secret_pw}\n"
+            ),
+        ),
+        (
+            LegacyImportFormat::SecureCrtIni,
+            format!(
+                "S:\"Protocol Name\"=SSH2\nS:\"Hostname\"=127.0.0.2\nD:\"Port\"=000008ae\nS:\"Username\"=ops\nS:\"Password V2\"={secret_pw}\n"
+            ),
+        ),
+        (
+            LegacyImportFormat::TermiusJson,
+            format!(
+                r#"{{"hosts":[{{"label":"termius-prod-ssh","address":"127.0.0.1","port":22,"username":"ops","password":"{secret_pw}"}}]}}"#
+            ),
+        ),
+    ];
+
+    let mut all_selections = Vec::new();
+    for (fmt, content) in cases {
+        let preview = backend
+            .preview_legacy_import(PreviewLegacyImportInput {
+                format: *fmt,
+                content: Some(content.clone()),
+                file_path: None,
+                rules: Vec::new(),
+            })
+            .expect("解析老工具配置失败");
+        assert!(
+            !preview.items.is_empty(),
+            "{fmt} 应至少解析出 1 条非敏感连接"
+        );
+        let preview_json = serde_json::to_string(&preview).unwrap();
+        assert!(
+            !preview_json.contains(secret_pw),
+            "{fmt} 预览绝不得回显明文密码"
+        );
+        for item in &preview.items {
+            assert!(item.entry.has_imported_secret_hint);
+            all_selections.push(LegacyImportSelection::from_entry(item.entry.clone()));
+        }
+    }
+
+    let import_resp = backend
+        .import_legacy_connections(ImportLegacyConnectionsInput {
+            selections: all_selections,
+        })
+        .await
+        .expect("批量导入 5 类老工具连接失败");
+    assert_eq!(import_resp.imported.len(), 5);
+    assert_eq!(import_resp.pending_secret_hints.len(), 5);
+    let import_json = serde_json::to_string(&import_resp).unwrap();
+    assert!(!import_json.contains(secret_pw));
+
+    // 2. 审计外部锚点导出、追加新事件后校验通过，以及伪造截断锚点识别
+    let anchor_file = sandbox.path("audit-anchor.json");
+    let exported = backend
+        .export_audit_anchor(ExportAuditAnchorInput {
+            path: Some(anchor_file.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("导出外部锚点失败");
+    assert!(anchor_file.exists());
+    assert!(exported.anchor.seq >= 1);
+
+    // 触发一次新的审计记录
+    let _ = backend
+        .search_audit(AuditSearchInput::default())
+        .await
+        .unwrap();
+
+    let verified = backend
+        .verify_audit_anchor(VerifyAuditAnchorInput {
+            anchor: None,
+            path: Some(anchor_file.to_string_lossy().into_owned()),
+        })
+        .await
+        .expect("从外部文件校验锚点失败");
+    match verified {
+        AuditAnchorVerifyDto::Intact {
+            appended_rows,
+            current_seq,
+            anchor_seq,
+            ..
+        } => {
+            assert!(current_seq > anchor_seq);
+            assert!(appended_rows >= 1);
+        }
+        other => panic!("正常追加后的锚点校验应为 Intact，实际：{other:?}"),
+    }
+
+    // 构造 seq 超前的假锚点模拟链尾截断检测
+    let future_anchor = Anchor {
+        seq: exported.anchor.seq + 50,
+        rows: (exported.anchor.seq + 50) as u64,
+        hash: "a".repeat(64),
+        created_at: exported.anchor.created_at,
+    };
+    let truncated_verify = backend
+        .verify_audit_anchor(VerifyAuditAnchorInput {
+            anchor: Some(future_anchor),
+            path: None,
+        })
+        .await
+        .expect("截断锚点校验应返回结构化 Truncated 状态");
+    assert!(matches!(
+        truncated_verify,
+        AuditAnchorVerifyDto::Truncated { .. }
+    ));
+
+    // 3. MCP 单连接写授权、永禁项拦截与即时撤销
+    let db_conn = backend
+        .create_connection(CreateConnectionInput {
+            name: "dev-mcp-write-db".to_owned(),
+            kind: ConnectionKind::Sqlite,
+            host: None,
+            port: None,
+            database: None,
+            username: None,
+            file_path: Some(sample_db.to_string_lossy().into_owned()),
+            ssh_options: None,
+            password: None,
+        })
+        .await
+        .unwrap();
+
+    for forbidden in [
+        "meta.audit_search",
+        "ssh.tunnel_open",
+        "session.open",
+        "pty.write",
+    ] {
+        let err = backend
+            .grant_mcp_capability(GrantMcpCapabilityInput {
+                client: "cursor".to_owned(),
+                connection_id: Some(db_conn.connection_ref.clone()),
+                capability_id: forbidden.to_owned(),
+                write_mode: true,
+                expires_in_minutes: Some(30),
+                note: None,
+            })
+            .await
+            .expect_err("MCP 永禁能力必须被严格拒绝授权");
+        assert_eq!(err.code, "MCP_CAPABILITY_FORBIDDEN");
+    }
+
+    let missing_conn_err = backend
+        .grant_mcp_capability(GrantMcpCapabilityInput {
+            client: "cursor".to_owned(),
+            connection_id: None,
+            capability_id: CAP_DB_EDIT_ROWS.to_owned(),
+            write_mode: true,
+            expires_in_minutes: Some(30),
+            note: None,
+        })
+        .await
+        .expect_err("写授权未绑定单一连接必须被拒绝");
+    assert_eq!(missing_conn_err.code, "INVALID_INPUT");
+
+    let write_grant = backend
+        .grant_mcp_capability(GrantMcpCapabilityInput {
+            client: "cursor".to_owned(),
+            connection_id: Some(db_conn.connection_ref.clone()),
+            capability_id: CAP_DB_EDIT_ROWS.to_owned(),
+            write_mode: true,
+            expires_in_minutes: Some(30),
+            note: Some("沙箱临时行编辑".to_owned()),
+        })
+        .await
+        .expect("单连接 MCP 写授权应成功");
+    assert!(write_grant.includes_non_read);
+    assert!(write_grant.active);
+
+    let overview = backend.list_mcp_grants(ListMcpGrantsInput::default());
+    assert!(overview.visible_capabilities.len() >= 10);
+    assert!(
+        overview
+            .all_capabilities
+            .iter()
+            .any(|c| c.id == CAP_DB_EDIT_ROWS && c.requires_write_grant)
+    );
+    assert!(
+        overview
+            .all_capabilities
+            .iter()
+            .any(|c| c.id == "meta.audit_search" && c.permanently_forbidden)
+    );
+
+    assert!(
+        backend
+            .revoke_mcp_grant(&write_grant.id.to_string())
+            .unwrap()
     );
 
     backend.shutdown().await;

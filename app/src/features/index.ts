@@ -8,6 +8,8 @@ export { ServiceStatusCard } from "./common/ServiceStatusCard";
 export type { ServiceStatusCardProps } from "./common/ServiceStatusCard";
 export { ConnectionsPage } from "./connections/ConnectionsPage";
 export type { ConnectionsPageProps } from "./connections/ConnectionsPage";
+export { LegacyImportModal } from "./connections/LegacyImportModal";
+export type { LegacyImportModalProps } from "./connections/LegacyImportModal";
 export { NewConnectionModal } from "./connections/NewConnectionModal";
 export type { NewConnectionModalProps } from "./connections/NewConnectionModal";
 export { SshImportModal } from "./connections/SshImportModal";
@@ -20,13 +22,34 @@ export type {
 } from "./database/DatabasePage";
 export { McpGrantModal, McpPage } from "./mcp/McpPage";
 export type { McpGrantModalProps, McpPageProps } from "./mcp/McpPage";
+export { AsciicastPlayerModal } from "./server/AsciicastPlayerModal";
+export type { AsciicastPlayerModalProps } from "./server/AsciicastPlayerModal";
 export { PortForwardModal, ServerPage } from "./server/ServerPage";
-export type { ServerPageProps } from "./server/ServerPage";
+export type { PortForwardModalProps, ServerPageProps } from "./server/ServerPage";
 export {
   IconLicenseModal,
   ModelConfigModal,
   SettingsPage,
 } from "./settings/SettingsPage";
-export type { SettingsPageProps } from "./settings/SettingsPage";
+export type {
+  ModelConfigModalProps,
+  SettingsPageProps,
+} from "./settings/SettingsPage";
 export { WorkbenchPage } from "./workbench/WorkbenchPage";
 export type { WorkbenchPageProps } from "./workbench/WorkbenchPage";
+export {
+  addNewTab,
+  closeTab,
+  createInitialSplitState,
+  getFocusedTab,
+  openConnectionTab,
+  patchTab,
+  selectTab,
+  setTabConnection,
+  syncTabsWithConnections,
+  toggleSplitMode,
+  type SplitPaneSide,
+  type SplitWorkspaceState,
+  type WorkspaceTab,
+  type WorkspaceTabKind,
+} from "./workspace/workspaceTabs";

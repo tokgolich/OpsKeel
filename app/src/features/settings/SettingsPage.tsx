@@ -1,7 +1,11 @@
 import { useState } from "react";
 import {
+  desktopClient,
   SECURITY_BASELINE_RULES,
+  type ActiveWorkload,
+  type ModelProviderView,
   type PageId,
+  type ProviderProtocol,
   type Resource,
   type RuntimeKind,
   type SettingsSectionId,
@@ -31,12 +35,16 @@ export interface SettingsPageProps {
   versionResource: Resource<string>;
   updater: UpdaterControllerApi;
   isMac: boolean;
+  providers: ModelProviderView[];
+  activeWorkload: ActiveWorkload | null;
+  restartBlockingReasons: string[];
+  onRefreshProviders: () => void;
   onSelectSection: (section: SettingsSectionId) => void;
   onUpdatePreferences: (patch: Partial<PreferencesV1>) => void;
   onResetPreferences: () => void;
   onDismissPreferencesWarning: () => void;
   onNavigatePage: (page: PageId) => void;
-  onOpenModelConfig: () => void;
+  onOpenModelConfig: (editing?: ModelProviderView | null) => void;
   onOpenIconLicense: () => void;
 }
 
@@ -97,6 +105,10 @@ export function SettingsPage({
   versionResource,
   updater,
   isMac,
+  providers,
+  activeWorkload,
+  restartBlockingReasons,
+  onRefreshProviders,
   onSelectSection,
   onUpdatePreferences,
   onResetPreferences,
@@ -105,6 +117,8 @@ export function SettingsPage({
   onOpenModelConfig,
   onOpenIconLicense,
 }: SettingsPageProps) {
+  const [providerBusyId, setProviderBusyId] = useState<string | null>(null);
+  const [providerMsg, setProviderMsg] = useState<string | null>(null);
   const mod = isMac ? "⌘" : "Ctrl";
   const shift = isMac ? "⇧" : "Shift+";
 
@@ -448,75 +462,152 @@ export function SettingsPage({
 
           {section === "ai" && (
             <div className="ok-stack">
-              <div>
-                <h1>AI 与模型</h1>
-                <p className="ok-muted">
-                  配置本地模型或 BYOK 兼容接口；凭据仅经系统钥匙串保存，未接入前不保存任何密钥。
-                </p>
+              <div className="ok-between ok-wrap-gap">
+                <div>
+                  <h1>AI 与模型（BYOK / 本地 Ollama）</h1>
+                  <p className="ok-muted">
+                    API Key 仅写入系统钥匙串，配置列表与磁盘均不回显明文；模型只拿到脱敏后的连接引用。
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  className="ok-btn ok-btn--primary ok-btn--sm"
+                  onClick={() => onOpenModelConfig(null)}
+                >
+                  <Icon name="Plus" size={14} />
+                  <span>新增模型提供方</span>
+                </button>
               </div>
 
+              {providerMsg && (
+                <div className="ok-note ok-note--blue" role="status">
+                  <Icon name="Info" size={15} />
+                  <span>{providerMsg}</span>
+                </div>
+              )}
+
               <section>
-                <h2 className="ok-settings__heading">模型提供方</h2>
+                <h2 className="ok-settings__heading">
+                  已配置模型提供方 ({providers.length})
+                </h2>
                 <div className="ok-card ok-card--flush">
-                  <div className="ok-setrow">
-                    <div>
-                      <strong>本地模型（Ollama）</strong>
-                      <small className="ok-muted">
-                        离线优先推理，支持本机回环地址连接。
-                      </small>
+                  {providers.length === 0 ? (
+                    <div className="ok-pad ok-muted ok-small">
+                      尚未配置模型提供方。点击「新增模型提供方」可配置 OpenAI 兼容接口、Anthropic 或本机 Ollama。
                     </div>
-                    <div className="ok-tools">
-                      <span className="ok-tag ok-tag--muted">尚未接入</span>
-                      <button
-                        type="button"
-                        className="ok-btn ok-btn--secondary ok-btn--sm"
-                        onClick={onOpenModelConfig}
-                      >
-                        查看配置项
-                      </button>
-                    </div>
-                  </div>
-                  <div className="ok-setrow">
-                    <div>
-                      <strong>兼容接口（BYOK · OpenAI / Anthropic）</strong>
-                      <small className="ok-muted">
-                        使用自有 API Key，经系统钥匙串隔离存储。
-                      </small>
-                    </div>
-                    <div className="ok-tools">
-                      <span className="ok-tag ok-tag--muted">尚未接入</span>
-                      <button
-                        type="button"
-                        className="ok-btn ok-btn--secondary ok-btn--sm"
-                        onClick={onOpenModelConfig}
-                      >
-                        查看配置项
-                      </button>
-                    </div>
-                  </div>
+                  ) : (
+                    providers.map((p) => (
+                      <div key={p.id} className="ok-setrow">
+                        <div className="ok-min-w-0">
+                          <div className="ok-row ok-wrap-gap">
+                            <strong>{p.name}</strong>
+                            <span className="ok-tag ok-tag--muted">
+                              {p.protocol}
+                            </span>
+                            {p.isActive && (
+                              <span className="ok-tag ok-tag--green">
+                                默认提供方
+                              </span>
+                            )}
+                            <span
+                              className={
+                                p.hasApiKey
+                                  ? "ok-tag ok-tag--blue"
+                                  : "ok-tag ok-tag--muted"
+                              }
+                            >
+                              {p.hasApiKey
+                                ? `API Key 已存钥匙串 (${p.apiKeyHint ?? "已脱敏"})`
+                                : p.protocol === "ollama"
+                                  ? "本机免 Key"
+                                  : "未配置 Key"}
+                            </span>
+                          </div>
+                          <small className="ok-muted ok-mono">
+                            {p.model} · {p.baseUrl} · 超时 {p.requestTimeoutMs}ms
+                          </small>
+                        </div>
+                        <div className="ok-tools">
+                          {!p.isActive && runtime === "desktop" && (
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn--secondary ok-btn--sm"
+                              disabled={providerBusyId === p.id}
+                              onClick={async () => {
+                                setProviderBusyId(p.id);
+                                const res =
+                                  await desktopClient.setActiveModelProvider(
+                                    p.id,
+                                  );
+                                setProviderBusyId(null);
+                                if (res.ok) {
+                                  setProviderMsg(`已将「${p.name}」设为默认提供方。`);
+                                  onRefreshProviders();
+                                } else {
+                                  setProviderMsg(
+                                    res.unavailable
+                                      ? res.reason
+                                      : res.error.message,
+                                  );
+                                }
+                              }}
+                            >
+                              设为默认
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="ok-btn ok-btn--secondary ok-btn--sm"
+                            onClick={() => onOpenModelConfig(p)}
+                          >
+                            编辑
+                          </button>
+                          {runtime === "desktop" && (
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn--danger ok-btn--sm"
+                              disabled={providerBusyId === p.id}
+                              onClick={async () => {
+                                setProviderBusyId(p.id);
+                                const res =
+                                  await desktopClient.deleteModelProvider(p.id);
+                                setProviderBusyId(null);
+                                if (res.ok) {
+                                  setProviderMsg(`已删除模型提供方「${p.name}」并清理钥匙串凭据。`);
+                                  onRefreshProviders();
+                                }
+                              }}
+                            >
+                              删除
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))
+                  )}
                 </div>
               </section>
 
               <section>
-                <h2 className="ok-settings__heading">Agent 执行预算（契约基线）</h2>
+                <h2 className="ok-settings__heading">Agent 执行预算与安全红线</h2>
                 <div className="ok-card ok-card--flush">
                   <div className="ok-setrow">
                     <div>
-                      <strong>最大步数上限</strong>
+                      <strong>最大步数、超时与最大重试上限</strong>
                       <small className="ok-muted">
-                        达到上限后暂停并等待人工接管，禁止无界循环。
+                        由 Rust 端 AgentLoop 统一强制执行（禁止无界递归或重试），随时可人工一键停止接管。
                       </small>
                     </div>
-                    <span className="ok-tag ok-tag--muted">待运行时接入</span>
+                    <span className="ok-tag ok-tag--green">后端强制生效</span>
                   </div>
                   <div className="ok-setrow">
                     <div>
-                      <strong>单次超时与最大重试</strong>
+                      <strong>PTY 零直写边界</strong>
                       <small className="ok-muted">
-                        由后端 Dispatcher 与 Agent 循环统一强制执行。
+                        内置 Agent 永远无法直接向交互终端 PTY 写入任何字节或回车；建议命令仅可经离散 ssh.exec 审批或无换行草稿粘贴。
                       </small>
                     </div>
-                    <span className="ok-tag ok-tag--muted">待运行时接入</span>
+                    <span className="ok-tag ok-tag--green">硬隔离已启用</span>
                   </div>
                 </div>
               </section>
@@ -735,9 +826,39 @@ export function SettingsPage({
               </section>
 
               <section>
-                <h2 className="ok-settings__heading">应用更新</h2>
-                <div className="ok-card">
+                <h2 className="ok-settings__heading">应用更新与活跃任务防误重启</h2>
+                <div className="ok-card ok-stack">
                   <UpdateCheckControl updater={updater} />
+                  {activeWorkload && (
+                    <div className="ok-inset ok-small">
+                      <div className="ok-between ok-wrap-gap">
+                        <strong>更新重启保护（useUpdater.canRestart）</strong>
+                        <span
+                          className={
+                            restartBlockingReasons.length > 0
+                              ? "ok-tag ok-tag--amber"
+                              : "ok-tag ok-tag--green"
+                          }
+                        >
+                          {restartBlockingReasons.length > 0
+                            ? "活跃工作进行中 · 禁止静默重启"
+                            : "无活跃阻断项 · 允许重启"}
+                        </span>
+                      </div>
+                      <p className="ok-muted ok-mt-4">
+                        活跃 SQL 事务：{activeWorkload.activeDbTransactionCount} · PTY 会话：
+                        {activeWorkload.activePtySessionCount} · 端口转发：
+                        {activeWorkload.activeTunnelCount} · 实时日志流：
+                        {activeWorkload.activeStreamCount} · 运行中 Agent：
+                        {activeWorkload.activeAgentRunCount}
+                      </p>
+                      {restartBlockingReasons.length > 0 && (
+                        <p className="ok-amber-text ok-mt-4">
+                          当前暂缓重启原因：{restartBlockingReasons.join("、")}
+                        </p>
+                      )}
+                    </div>
+                  )}
                 </div>
               </section>
 
@@ -778,15 +899,88 @@ export function SettingsPage({
   );
 }
 
-export function ModelConfigModal({ onClose }: { onClose: () => void }) {
-  const [provider, setProvider] = useState("ollama");
-  const [endpoint, setEndpoint] = useState("http://127.0.0.1:11434");
-  const [modelName, setModelName] = useState("");
+export interface ModelConfigModalProps {
+  runtime: RuntimeKind;
+  editing?: ModelProviderView | null;
+  onSaved: () => void;
+  onClose: () => void;
+}
+
+export function ModelConfigModal({
+  runtime,
+  editing = null,
+  onSaved,
+  onClose,
+}: ModelConfigModalProps) {
+  const [name, setName] = useState(editing?.name ?? "");
+  const [protocol, setProtocol] = useState<ProviderProtocol>(
+    editing?.protocol ?? "ollama",
+  );
+  const [baseUrl, setBaseUrl] = useState(
+    editing?.baseUrl ?? "http://127.0.0.1:11434",
+  );
+  const [modelName, setModelName] = useState(editing?.model ?? "");
+  const [apiKeyInput, setApiKeyInput] = useState("");
+  const [clearApiKey, setClearApiKey] = useState(false);
+  const [timeoutMs, setTimeoutMs] = useState(
+    String(editing?.requestTimeoutMs ?? 60_000),
+  );
+  const [setActive, setSetActive] = useState(editing ? editing.isActive : true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const isDesktop = runtime === "desktop";
+
+  function handleProtocolChange(nextProto: ProviderProtocol) {
+    setProtocol(nextProto);
+    if (!editing) {
+      if (nextProto === "ollama") {
+        setBaseUrl("http://127.0.0.1:11434");
+      } else if (nextProto === "openai_compatible") {
+        setBaseUrl("https://api.openai.com");
+      } else {
+        setBaseUrl("https://api.anthropic.com");
+      }
+    }
+  }
+
+  async function handleSave() {
+    if (!isDesktop || saving) {
+      return;
+    }
+    if (!name.trim() || !modelName.trim()) {
+      setError("请填写配置名称与模型名称。");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    const res = await desktopClient.saveModelProvider({
+      id: editing?.id ?? null,
+      name: name.trim(),
+      protocol,
+      baseUrl: baseUrl.trim() || "http://127.0.0.1:11434",
+      model: modelName.trim(),
+      apiKey: apiKeyInput.trim() ? apiKeyInput : null,
+      clearApiKey,
+      requestTimeoutMs: Math.max(1000, Number(timeoutMs) || 60_000),
+      setActive,
+    });
+    // 无论成败立即清理前端内存中的明文 API Key 输入
+    setApiKeyInput("");
+    setSaving(false);
+
+    if (!res.ok) {
+      setError(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    onSaved();
+    onClose();
+  }
 
   return (
     <FocusTrapDialog
-      title="模型提供方配置"
-      subtitle="配置项预览 · 实际保存与凭据写入需等待模型运行时与钥匙串契约接入"
+      title={editing ? `编辑模型提供方 · ${editing.name}` : "新增模型提供方 (BYOK / Ollama)"}
+      subtitle="API Key 只写入系统钥匙串，绝不回显明文、绝不写入明文配置或浏览器存储"
       onClose={onClose}
       footer={
         <div className="ok-tools ok-tools--end">
@@ -795,62 +989,138 @@ export function ModelConfigModal({ onClose }: { onClose: () => void }) {
             className="ok-btn ok-btn--secondary"
             onClick={onClose}
           >
-            关闭
+            取消
           </button>
           <button
             type="button"
             className="ok-btn ok-btn--primary"
-            disabled
-            title="模型配置持久化与系统钥匙串尚未接入"
+            disabled={!isDesktop || saving}
+            onClick={() => void handleSave()}
           >
-            保存配置（未接入）
+            {saving ? "保存中…" : "保存提供方配置"}
           </button>
         </div>
       }
     >
       <div className="ok-stack">
         <label className="ok-field">
-          <span>提供方类型</span>
-          <select
-            value={provider}
-            onChange={(event) => setProvider(event.target.value)}
-          >
-            <option value="ollama">本地模型（Ollama）</option>
-            <option value="openai">OpenAI 兼容接口（BYOK）</option>
-            <option value="anthropic">Anthropic 兼容接口（BYOK）</option>
-          </select>
-        </label>
-        <label className="ok-field">
-          <span>服务端点</span>
+          <span>配置名称 *</span>
           <input
             type="text"
-            value={endpoint}
-            onChange={(event) => setEndpoint(event.target.value)}
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="例如：本机 Qwen / OpenAI 主账号"
           />
         </label>
-        <label className="ok-field">
-          <span>模型名称</span>
-          <input
-            type="text"
-            value={modelName}
-            onChange={(event) => setModelName(event.target.value)}
-            placeholder="例如 qwen2.5-coder:7b"
-          />
-        </label>
-        {provider !== "ollama" && (
+
+        <div className="ok-fields-grid">
           <label className="ok-field">
-            <span>API Key</span>
+            <span>提供方协议</span>
+            <select
+              value={protocol}
+              onChange={(e) =>
+                handleProtocolChange(e.target.value as ProviderProtocol)
+              }
+            >
+              <option value="ollama">本地模型（Ollama）</option>
+              <option value="openai_compatible">OpenAI 兼容接口（BYOK）</option>
+              <option value="anthropic">Anthropic 兼容接口（BYOK）</option>
+            </select>
+          </label>
+          <label className="ok-field">
+            <span>单次请求超时 (ms)</span>
             <input
-              type="password"
-              value=""
-              disabled
-              placeholder="系统钥匙串尚未接入，当前禁止录入明文 API Key"
+              type="number"
+              min={1000}
+              max={300000}
+              value={timeoutMs}
+              onChange={(e) => setTimeoutMs(e.target.value)}
             />
           </label>
+        </div>
+
+        <label className="ok-field">
+          <span>服务端点 Base URL</span>
+          <input
+            type="text"
+            className="ok-mono"
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            placeholder="http://127.0.0.1:11434"
+          />
+        </label>
+
+        <label className="ok-field">
+          <span>模型名称 *</span>
+          <input
+            type="text"
+            className="ok-mono"
+            value={modelName}
+            onChange={(e) => setModelName(e.target.value)}
+            placeholder="例如 qwen2.5-coder:7b / gpt-4o-mini / claude-sonnet-4-20250514"
+          />
+        </label>
+
+        {protocol !== "ollama" && (
+          <div className="ok-stack-sm">
+            <label className="ok-field">
+              <span>
+                API Key（只写不回显
+                {editing?.hasApiKey
+                  ? ` · 当前已存钥匙串 ${editing.apiKeyHint ?? ""}，留空保留原值`
+                  : ""}
+                ）
+              </span>
+              <input
+                type="password"
+                value={apiKeyInput}
+                disabled={!isDesktop || clearApiKey}
+                onChange={(e) => setApiKeyInput(e.target.value)}
+                placeholder={
+                  editing?.hasApiKey
+                    ? "留空保持已存密钥不变，输入新值则覆盖"
+                    : "输入 API Key，提交后直接写入系统钥匙串"
+                }
+                autoComplete="new-password"
+              />
+            </label>
+            {editing?.hasApiKey && (
+              <label className="ok-row ok-small">
+                <input
+                  type="checkbox"
+                  checked={clearApiKey}
+                  onChange={(e) => {
+                    setClearApiKey(e.target.checked);
+                    if (e.target.checked) setApiKeyInput("");
+                  }}
+                />
+                <span>从系统钥匙串清除已存 API Key</span>
+              </label>
+            )}
+          </div>
         )}
+
+        <label className="ok-row ok-small">
+          <input
+            type="checkbox"
+            checked={setActive}
+            onChange={(e) => setSetActive(e.target.checked)}
+          />
+          <span>设为默认模型提供方</span>
+        </label>
+
+        {error && (
+          <div className="ok-note ok-note--red" role="alert">
+            <Icon name="TriangleAlert" size={15} />
+            <span>{error}</span>
+          </div>
+        )}
+
         <div className="ok-note ok-note--blue">
           <Icon name="LockKeyhole" size={15} />
-          <span>当前不会发出任何模型网络请求，也不会将密钥写入浏览器存储。</span>
+          <span>
+            凭据仅存系统钥匙串（测试态走内存安全存储），表单关闭或提交后立即清零内存明文。
+          </span>
         </div>
       </div>
     </FocusTrapDialog>

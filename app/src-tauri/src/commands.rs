@@ -1,25 +1,40 @@
-//! Tauri 2 命令注册层：将 [`DesktopBackend`] 安全暴露给桌面端 WebView。
+//! Tauri 2 命令注册层：将 [`DesktopBackend`] 全部受控能力、会话、Agent 与审计安全暴露给 WebView。
 //!
 //! 全部命令均转发至托管的 `Arc<DesktopBackend>`：
-//! - 主体固定为 `Principal::Human { device }`，不接收前端自报身份或环境；
+//! - 人工操作固定注入 `Principal::Human { device }`，内置 Agent 固定 `Principal::BuiltinAgent`；
+//! - 严禁暴露任何让 AI/Agent 直接向 PTY 写入的命令或内部通道；
 //! - 错误统一序列化为不含凭据的 [`AppError`]；
 //! - 审批变更事件仅广播编号与版本，不推送原文。
 
 use std::sync::Arc;
 
-use opskeel_dispatch::{EnvironmentChangeItem, EnvironmentChangePlan, McpGrantSummary};
+use opskeel_agent::TerminalCommandSuggestion;
+use opskeel_dispatch::{
+    DbSessionInfo, EnvironmentChangeItem, EnvironmentChangePlan, LegacyImportPreview,
+    McpGrantSummary, PtySessionInfo, RecordingSummary, SessionSummary, StreamSessionInfo,
+    TerminalCaptureForAi, TunnelSessionInfo,
+};
 use tauri::State;
 
 use crate::backend::DesktopBackend;
 use crate::dto::{
-    ApprovalDetailDto, AuditChainStatusDto, AuditSearchInput, AuditSearchResponseDto,
-    BatchSetEnvironmentInput, ConnectionDetailDto, CreateConnectionInput,
-    DeleteConnectionSecretInput, GrantMcpReadOnlyInput, ImportSshEntriesInput,
-    InvokeCapabilityInput, InvokeCapabilityResponse, ListMcpGrantsInput, McpOverviewDto,
-    PendingApprovalsSnapshotDto, PreviewEnvironmentChangesInput, ResolveApprovalInput,
-    ResolvedApprovalRecordDto, RuntimeStatusDto, SetConnectionEnvironmentInput,
-    SetConnectionSecretInput, SshConfigPreviewInput, SshConfigPreviewResponse,
-    UpdateConnectionInput,
+    ActiveWorkloadDto, AgentRunDetailDto, AgentRunStartedDto, AgentRunSummaryDto,
+    ApprovalDetailDto, AuditAnchorExportDto, AuditAnchorVerifyDto, AuditChainStatusDto,
+    AuditSearchInput, AuditSearchResponseDto, BatchSetEnvironmentInput,
+    BuildTerminalSuggestionInput, CaptureTerminalForAiInput, ConnectionDetailDto,
+    CreateConnectionInput, DbSessionExecuteInput, DbSessionExecuteResponseDto,
+    DbSessionPreviewInput, DbSessionPreviewResponseDto, DbSessionQueryInput,
+    DbSessionQueryResponseDto, DbSessionSavepointInput, DeleteConnectionSecretInput,
+    ExportAuditAnchorInput, GrantMcpCapabilityInput, GrantMcpReadOnlyInput,
+    ImportLegacyConnectionsInput, ImportSshEntriesInput, InvokeCapabilityInput,
+    InvokeCapabilityResponse, LegacyImportResponseDto, ListMcpGrantsInput, McpOverviewDto,
+    ModelProviderViewDto, OpenDbSessionInput, OpenPtySessionInput, OpenStreamSessionInput,
+    OpenTunnelSessionInput, PendingApprovalsSnapshotDto, PreviewEnvironmentChangesInput,
+    PreviewLegacyImportInput, PtyRecordingContentDto, ResizePtySessionInput, ResolveApprovalInput,
+    ResolvedApprovalRecordDto, RuntimeStatusDto, SaveModelProviderInput, SessionAuditSearchInput,
+    SessionIntegrityReportDto, SetConnectionEnvironmentInput, SetConnectionSecretInput,
+    SshConfigPreviewInput, SshConfigPreviewResponse, StartAgentRunInput, StopAgentRunInput,
+    UpdateConnectionInput, VerifyAuditAnchorInput, WritePtySessionInput,
 };
 use crate::error::AppError;
 
@@ -42,10 +57,29 @@ impl AppState {
 
 /// 轻量审批队列变更事件名（仅携带 `invocationId` 与 `version`，不含原文）。
 pub const EVENT_APPROVAL_CHANGED: &str = "opskeel://approval-changed";
+/// PTY 交互终端实时输出/冻结/关闭事件名。
+pub const EVENT_PTY_EVENT: &str = "opskeel://pty-event";
+/// 实时日志流事件名。
+pub const EVENT_STREAM_EVENT: &str = "opskeel://stream-event";
+/// 受控会话全局安全告警事件名（如 PTY 录像写入故障冻结）。
+pub const EVENT_SESSION_ALERT: &str = "opskeel://session-alert";
+/// 内置 Agent 实时步骤进度事件名。
+pub const EVENT_AGENT_EVENT: &str = "opskeel://agent-event";
+/// 内置 Agent 任务完成/中止事件名。
+pub const EVENT_AGENT_FINISHED: &str = "opskeel://agent-finished";
+
+// ------------------------------------------------------------------ 运行时与离散能力调用
 
 #[tauri::command]
 pub fn get_runtime_status(state: State<'_, AppState>) -> RuntimeStatusDto {
     state.backend().runtime_status()
+}
+
+#[tauri::command]
+pub async fn get_active_workload_status(
+    state: State<'_, AppState>,
+) -> Result<ActiveWorkloadDto, AppError> {
+    Ok(state.backend().active_workload_status().await)
 }
 
 #[tauri::command]
@@ -55,6 +89,8 @@ pub async fn invoke_capability(
 ) -> Result<InvokeCapabilityResponse, AppError> {
     state.backend().invoke_capability(input).await
 }
+
+// ------------------------------------------------------------------ 连接、凭据与导入管理
 
 #[tauri::command]
 pub async fn list_connections(
@@ -157,6 +193,308 @@ pub async fn import_ssh_entries(
 }
 
 #[tauri::command]
+pub fn preview_legacy_import(
+    state: State<'_, AppState>,
+    input: PreviewLegacyImportInput,
+) -> Result<LegacyImportPreview, AppError> {
+    state.backend().preview_legacy_import(input)
+}
+
+#[tauri::command]
+pub async fn import_legacy_connections(
+    state: State<'_, AppState>,
+    input: ImportLegacyConnectionsInput,
+) -> Result<LegacyImportResponseDto, AppError> {
+    state.backend().import_legacy_connections(input).await
+}
+
+// ------------------------------------------------------------------ 受控 SQL 事务会话（DbSession）
+
+#[tauri::command]
+pub async fn open_db_session(
+    state: State<'_, AppState>,
+    input: OpenDbSessionInput,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().open_db_session(input).await
+}
+
+#[tauri::command]
+pub async fn list_db_sessions(state: State<'_, AppState>) -> Result<Vec<DbSessionInfo>, AppError> {
+    state.backend().list_db_sessions().await
+}
+
+#[tauri::command]
+pub async fn db_session_begin_tx(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().db_session_begin_tx(&session_id).await
+}
+
+#[tauri::command]
+pub async fn db_session_savepoint(
+    state: State<'_, AppState>,
+    input: DbSessionSavepointInput,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().db_session_savepoint(input).await
+}
+
+#[tauri::command]
+pub async fn db_session_rollback_to_savepoint(
+    state: State<'_, AppState>,
+    input: DbSessionSavepointInput,
+) -> Result<DbSessionInfo, AppError> {
+    state
+        .backend()
+        .db_session_rollback_to_savepoint(input)
+        .await
+}
+
+#[tauri::command]
+pub async fn db_session_release_savepoint(
+    state: State<'_, AppState>,
+    input: DbSessionSavepointInput,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().db_session_release_savepoint(input).await
+}
+
+#[tauri::command]
+pub async fn db_session_preview_dml(
+    state: State<'_, AppState>,
+    input: DbSessionPreviewInput,
+) -> Result<DbSessionPreviewResponseDto, AppError> {
+    state.backend().db_session_preview_dml(input).await
+}
+
+#[tauri::command]
+pub async fn db_session_query(
+    state: State<'_, AppState>,
+    input: DbSessionQueryInput,
+) -> Result<DbSessionQueryResponseDto, AppError> {
+    state.backend().db_session_query(input).await
+}
+
+#[tauri::command]
+pub async fn db_session_execute(
+    state: State<'_, AppState>,
+    input: DbSessionExecuteInput,
+) -> Result<DbSessionExecuteResponseDto, AppError> {
+    state.backend().db_session_execute(input).await
+}
+
+#[tauri::command]
+pub async fn db_session_commit_tx(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().db_session_commit_tx(&session_id).await
+}
+
+#[tauri::command]
+pub async fn db_session_rollback_tx(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<DbSessionInfo, AppError> {
+    state.backend().db_session_rollback_tx(&session_id).await
+}
+
+#[tauri::command]
+pub async fn db_session_cancel_query(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    state.backend().db_session_cancel_query(&session_id).await
+}
+
+#[tauri::command]
+pub async fn close_db_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    state.backend().close_db_session(&session_id).await
+}
+
+// ------------------------------------------------------------------ 受控 SSH 交互终端（PtySession，仅人工）
+
+#[tauri::command]
+pub async fn open_pty_session(
+    state: State<'_, AppState>,
+    input: OpenPtySessionInput,
+) -> Result<PtySessionInfo, AppError> {
+    state.backend().open_pty_session(input).await
+}
+
+#[tauri::command]
+pub async fn write_pty_session(
+    state: State<'_, AppState>,
+    input: WritePtySessionInput,
+) -> Result<(), AppError> {
+    state.backend().write_pty_session(input).await
+}
+
+#[tauri::command]
+pub async fn resize_pty_session(
+    state: State<'_, AppState>,
+    input: ResizePtySessionInput,
+) -> Result<(), AppError> {
+    state.backend().resize_pty_session(input).await
+}
+
+#[tauri::command]
+pub async fn close_pty_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<Option<RecordingSummary>, AppError> {
+    state.backend().close_pty_session(&session_id).await
+}
+
+#[tauri::command]
+pub async fn list_pty_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<PtySessionInfo>, AppError> {
+    state.backend().list_pty_sessions().await
+}
+
+#[tauri::command]
+pub async fn capture_terminal_for_ai(
+    state: State<'_, AppState>,
+    input: CaptureTerminalForAiInput,
+) -> Result<TerminalCaptureForAi, AppError> {
+    state.backend().capture_terminal_for_ai(input).await
+}
+
+#[tauri::command]
+pub async fn read_pty_recording(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<PtyRecordingContentDto, AppError> {
+    state.backend().read_pty_recording(&session_id).await
+}
+
+// ------------------------------------------------------------------ 受控端口转发与实时日志流
+
+#[tauri::command]
+pub async fn open_tunnel_session(
+    state: State<'_, AppState>,
+    input: OpenTunnelSessionInput,
+) -> Result<TunnelSessionInfo, AppError> {
+    state.backend().open_tunnel_session(input).await
+}
+
+#[tauri::command]
+pub async fn list_tunnel_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<TunnelSessionInfo>, AppError> {
+    state.backend().list_tunnel_sessions().await
+}
+
+#[tauri::command]
+pub async fn close_tunnel_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    state.backend().close_tunnel_session(&session_id).await
+}
+
+#[tauri::command]
+pub async fn close_all_tunnel_sessions(state: State<'_, AppState>) -> Result<usize, AppError> {
+    state.backend().close_all_tunnel_sessions().await
+}
+
+#[tauri::command]
+pub async fn open_stream_session(
+    state: State<'_, AppState>,
+    input: OpenStreamSessionInput,
+) -> Result<StreamSessionInfo, AppError> {
+    state.backend().open_stream_session(input).await
+}
+
+#[tauri::command]
+pub async fn list_stream_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<StreamSessionInfo>, AppError> {
+    state.backend().list_stream_sessions().await
+}
+
+#[tauri::command]
+pub async fn close_stream_session(
+    state: State<'_, AppState>,
+    session_id: String,
+) -> Result<(), AppError> {
+    state.backend().close_stream_session(&session_id).await
+}
+
+// ------------------------------------------------------------------ 内置 Agent 与 BYOK 模型配置
+
+#[tauri::command]
+pub fn list_model_providers(state: State<'_, AppState>) -> Vec<ModelProviderViewDto> {
+    state.backend().list_model_providers()
+}
+
+#[tauri::command]
+pub fn save_model_provider(
+    state: State<'_, AppState>,
+    input: SaveModelProviderInput,
+) -> Result<ModelProviderViewDto, AppError> {
+    state.backend().save_model_provider(input)
+}
+
+#[tauri::command]
+pub fn delete_model_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<bool, AppError> {
+    state.backend().delete_model_provider(&provider_id)
+}
+
+#[tauri::command]
+pub fn set_active_model_provider(
+    state: State<'_, AppState>,
+    provider_id: String,
+) -> Result<ModelProviderViewDto, AppError> {
+    state.backend().set_active_model_provider(&provider_id)
+}
+
+#[tauri::command]
+pub async fn start_agent_run(
+    state: State<'_, AppState>,
+    input: StartAgentRunInput,
+) -> Result<AgentRunStartedDto, AppError> {
+    state.backend().start_agent_run(input).await
+}
+
+#[tauri::command]
+pub fn stop_agent_run(
+    state: State<'_, AppState>,
+    input: StopAgentRunInput,
+) -> Result<bool, AppError> {
+    state.backend().stop_agent_run(input)
+}
+
+#[tauri::command]
+pub fn list_agent_runs(state: State<'_, AppState>) -> Vec<AgentRunSummaryDto> {
+    state.backend().list_agent_runs()
+}
+
+#[tauri::command]
+pub fn get_agent_run(
+    state: State<'_, AppState>,
+    run_id: String,
+) -> Result<AgentRunDetailDto, AppError> {
+    state.backend().get_agent_run(&run_id)
+}
+
+#[tauri::command]
+pub fn build_terminal_suggestion(
+    state: State<'_, AppState>,
+    input: BuildTerminalSuggestionInput,
+) -> Result<TerminalCommandSuggestion, AppError> {
+    state.backend().build_terminal_suggestion(input)
+}
+
+// ------------------------------------------------------------------ 审批队列
+
+#[tauri::command]
 pub fn list_pending_approvals(state: State<'_, AppState>) -> PendingApprovalsSnapshotDto {
     state.backend().list_pending_approvals()
 }
@@ -182,6 +520,8 @@ pub fn list_resolved_approvals(state: State<'_, AppState>) -> Vec<ResolvedApprov
     state.backend().list_resolved_approvals()
 }
 
+// ------------------------------------------------------------------ 审计日志、外部锚点与会话完整性
+
 #[tauri::command]
 pub async fn search_audit(
     state: State<'_, AppState>,
@@ -201,6 +541,45 @@ pub async fn verify_audit_chain(
 }
 
 #[tauri::command]
+pub async fn export_audit_anchor(
+    state: State<'_, AppState>,
+    input: Option<ExportAuditAnchorInput>,
+) -> Result<AuditAnchorExportDto, AppError> {
+    state
+        .backend()
+        .export_audit_anchor(input.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn verify_audit_anchor(
+    state: State<'_, AppState>,
+    input: VerifyAuditAnchorInput,
+) -> Result<AuditAnchorVerifyDto, AppError> {
+    state.backend().verify_audit_anchor(input).await
+}
+
+#[tauri::command]
+pub async fn search_session_audit(
+    state: State<'_, AppState>,
+    input: Option<SessionAuditSearchInput>,
+) -> Result<Vec<SessionSummary>, AppError> {
+    state
+        .backend()
+        .search_session_audit(input.unwrap_or_default())
+        .await
+}
+
+#[tauri::command]
+pub async fn check_session_integrity(
+    state: State<'_, AppState>,
+) -> Result<SessionIntegrityReportDto, AppError> {
+    state.backend().check_session_integrity().await
+}
+
+// ------------------------------------------------------------------ MCP 授权管理
+
+#[tauri::command]
 pub fn list_mcp_grants(
     state: State<'_, AppState>,
     input: Option<ListMcpGrantsInput>,
@@ -214,6 +593,14 @@ pub async fn grant_mcp_read_only(
     input: GrantMcpReadOnlyInput,
 ) -> Result<McpGrantSummary, AppError> {
     state.backend().grant_mcp_read_only(input).await
+}
+
+#[tauri::command]
+pub async fn grant_mcp_capability(
+    state: State<'_, AppState>,
+    input: GrantMcpCapabilityInput,
+) -> Result<McpGrantSummary, AppError> {
+    state.backend().grant_mcp_capability(input).await
 }
 
 #[tauri::command]

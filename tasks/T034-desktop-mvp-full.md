@@ -49,6 +49,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜在独立分支 `agent/antigravity/T034` 完成桌面端 v0.1-beta/v0.1.x 全量 9 入口真实联调（Rust 受控会话/内置 Agent/BYOK/老工具导入/审计外部锚点与缺口检查/MCP 单连接写授权、前端跨连接多标签与左右分屏/SQL 事务与回滚草稿/10 万行虚拟表与行编辑/Redis 全功能/xterm.js 交互终端与录像回放/SFTP 写前 Diff/端口转发/实时日志流/AI 助手与侧栏/活跃会话防误重启），全套 10 项交付门禁与性能基准全绿，详见 `outputs/T034/acceptance-run.txt`，待 Reviewer 复核。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

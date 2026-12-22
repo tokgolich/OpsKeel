@@ -24,6 +24,7 @@ export interface ConnectionsPageProps {
   onRefresh: () => void;
   onOpenNewConnection: (initialKind?: ConnectionKind) => void;
   onOpenSshImport: () => void;
+  onOpenLegacyImport: () => void;
   onOpenSecuritySettings: () => void;
   onOpenInDatabase: (conn: ConnectionDetail) => void;
   onUpdateConnection: (
@@ -61,8 +62,24 @@ function isDatabaseKind(kind: ConnectionKind): boolean {
   );
 }
 
-function isSqlCapableKind(kind: ConnectionKind): boolean {
-  return kind === "postgresql" || kind === "mysql" || kind === "sqlite";
+function workspaceActionLabel(kind: ConnectionKind): string {
+  if (kind === "ssh") {
+    return "打开终端";
+  }
+  if (kind === "redis") {
+    return "打开 Redis";
+  }
+  return "查库";
+}
+
+function permissionBadgeLabel(permission: ConnectionDetail["permission"]): string {
+  if (permission === "readwrite") {
+    return "受控读写";
+  }
+  if (permission === "readonly") {
+    return "默认只读";
+  }
+  return "权限未知";
 }
 
 function iconForKind(kind: ConnectionKind): string {
@@ -85,6 +102,7 @@ export function ConnectionsPage({
   onRefresh,
   onOpenNewConnection,
   onOpenSshImport,
+  onOpenLegacyImport,
   onOpenSecuritySettings,
   onOpenInDatabase,
   onUpdateConnection,
@@ -367,6 +385,14 @@ export function ConnectionsPage({
                 <button
                   type="button"
                   className="ok-btn ok-btn--secondary"
+                  onClick={onOpenLegacyImport}
+                >
+                  <Icon name="Upload" size={14} />
+                  <span>导入老工具连接</span>
+                </button>
+                <button
+                  type="button"
+                  className="ok-btn ok-btn--secondary"
                   onClick={onOpenSshImport}
                 >
                   <Icon name="Upload" size={14} />
@@ -561,13 +587,22 @@ export function ConnectionsPage({
                     新建连接
                   </button>
                   {runtime === "desktop" && (
-                    <button
-                      type="button"
-                      className="ok-btn ok-btn--secondary ok-btn--sm"
-                      onClick={onOpenSshImport}
-                    >
-                      导入 ~/.ssh/config
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn--secondary ok-btn--sm"
+                        onClick={onOpenLegacyImport}
+                      >
+                        导入老工具连接
+                      </button>
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn--secondary ok-btn--sm"
+                        onClick={onOpenSshImport}
+                      >
+                        导入 ~/.ssh/config
+                      </button>
+                    </>
                   )}
                   <button
                     type="button"
@@ -653,22 +688,18 @@ export function ConnectionsPage({
                         {conn.hasSecret ? "凭据已配置" : "未配置凭据"}
                       </span>
                       <span className="ok-tag ok-tag--muted">
-                        {conn.permission === "readonly"
-                          ? "只读可用"
-                          : "待接入"}
+                        {permissionBadgeLabel(conn.permission)}
                       </span>
                     </div>
 
                     <div className="ok-tools">
-                      {isSqlCapableKind(conn.kind) && (
-                        <button
-                          type="button"
-                          className="ok-btn ok-btn--secondary ok-btn--sm"
-                          onClick={() => onOpenInDatabase(conn)}
-                        >
-                          查库
-                        </button>
-                      )}
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn--secondary ok-btn--sm"
+                        onClick={() => onOpenInDatabase(conn)}
+                      >
+                        {workspaceActionLabel(conn.kind)}
+                      </button>
                       <button
                         type="button"
                         className="ok-btn ok-btn--ghost ok-btn--sm"
@@ -733,15 +764,13 @@ export function ConnectionsPage({
                       </td>
                       <td>
                         <div className="ok-tools">
-                          {isSqlCapableKind(conn.kind) && (
-                            <button
-                              type="button"
-                              className="ok-btn ok-btn--secondary ok-btn--sm"
-                              onClick={() => onOpenInDatabase(conn)}
-                            >
-                              打开数据库
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            className="ok-btn ok-btn--secondary ok-btn--sm"
+                            onClick={() => onOpenInDatabase(conn)}
+                          >
+                            {workspaceActionLabel(conn.kind)}
+                          </button>
                           <button
                             type="button"
                             className="ok-btn ok-btn--ghost ok-btn--sm"

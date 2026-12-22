@@ -197,12 +197,25 @@ export interface CapabilityDescriptor {
   supportsPreview: boolean;
 }
 
+export interface ActiveWorkload {
+  pendingApprovalCount: number;
+  activeDbSessionCount: number;
+  activeDbTransactionCount: number;
+  activePtySessionCount: number;
+  activeTunnelCount: number;
+  activeStreamCount: number;
+  activeAgentRunCount: number;
+  totalBlockingCount: number;
+  blockingReasons: string[];
+}
+
 export interface RuntimeStatus {
   deviceId: string;
   desktopApproverOnline: boolean;
   pendingApprovalCount: number;
   secretStorageMode: string;
   capabilities: CapabilityDescriptor[];
+  activeWorkload?: ActiveWorkload;
 }
 
 export interface Workspace {
@@ -502,10 +515,571 @@ export interface McpGrantSummary {
   note: string | null;
 }
 
+export interface McpCapabilityCatalogItem {
+  id: string;
+  toolName: string;
+  title: string;
+  description: string;
+  domain: string;
+  effect: string;
+  defaultReadOnly: boolean;
+  requiresWriteGrant: boolean;
+  permanentlyForbidden: boolean;
+  supportsPreview: boolean;
+}
+
 export interface McpOverview {
   grants: McpGrantSummary[];
   visibleCapabilities: CapabilityDescriptor[];
+  allCapabilities?: McpCapabilityCatalogItem[];
   desktopApproverOnline: boolean;
+}
+
+export type DbSessionMode = "read_only" | "read_write";
+
+export interface DbSessionInfo {
+  session_id: string;
+  connection_ref: { id: string };
+  connection_name: string;
+  engine: "sqlite" | "mysql" | "postgres";
+  environment: BackendEnvironment;
+  mode: DbSessionMode;
+  in_transaction: boolean;
+  savepoints: string[];
+  created_at: string;
+  last_active_at: string;
+}
+
+export interface RollbackSqlDraft {
+  available: boolean;
+  message: string;
+  statements: string[];
+  notice: string;
+}
+
+export interface DbSessionPreviewResponse {
+  sessionId: string;
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
+  preview: PreviewPayload | null;
+  usedSavepoint: boolean;
+  readonlyExplainOnly: boolean;
+  rollbackDraft: RollbackSqlDraft;
+}
+
+export interface QueryColumn {
+  name: string;
+  type_name: string | null;
+}
+
+export interface QueryResult {
+  engine: "sqlite" | "mysql" | "postgres";
+  columns: QueryColumn[];
+  rows: unknown[][];
+  truncated: boolean;
+  duration_ms: number;
+}
+
+export interface WriteResult {
+  engine: "sqlite" | "mysql" | "postgres";
+  rows_affected: number;
+  duration_ms: number;
+}
+
+export interface DbSessionQueryResponse {
+  invocationId: string;
+  sessionId: string;
+  result: QueryResult;
+  auditSeq: number;
+  notice: string | null;
+  decision: AuditDecision;
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
+}
+
+export interface DbSessionExecuteResponse {
+  invocationId: string;
+  sessionId: string;
+  result: WriteResult;
+  auditSeq: number;
+  notice: string | null;
+  ddlImplicitCommitNotice: string | null;
+  decision: AuditDecision;
+  riskLevel: RiskLevel;
+  riskReasons: RiskReason[];
+  preview: PreviewPayload | null;
+  usedSavepoint: boolean;
+  readonlyExplainOnly: boolean;
+  rollbackDraft: RollbackSqlDraft;
+}
+
+export interface PtySessionInfo {
+  session_id: string;
+  connection_ref: { id: string };
+  connection_name: string;
+  environment: BackendEnvironment;
+  recording_path: string;
+  record_stdin: boolean;
+  frozen: boolean;
+  frozen_reason: string | null;
+  closed: boolean;
+  created_at: string;
+  security_note: string;
+}
+
+export interface RecordingSummary {
+  recording_path: string;
+  sha256_hex: string;
+  duration_ms: number;
+  bytes_written: number;
+  event_count: number;
+  record_stdin: boolean;
+}
+
+export interface PtyEventPayload {
+  sessionId: string;
+  kind: "output" | "extended_data" | "exit_status" | "recording_frozen" | "closed";
+  dataBase64?: string;
+  ext?: number;
+  exitStatus?: number;
+  reason?: string;
+  recordingSummary?: RecordingSummary;
+}
+
+export interface TerminalCaptureForAi {
+  session_id: string;
+  connection_ref: { id: string };
+  redacted_text: string;
+  truncated: boolean;
+  truncation_summary: TruncationSummary | null;
+  redaction_stats: RedactionStats;
+  audit_seq: number;
+}
+
+export type SessionType = "db" | "pty" | "tunnel" | "stream";
+
+export type SessionIntegrity =
+  | { status: "intact" }
+  | { status: "incomplete_gap"; reason: string; detail: string }
+  | {
+      status: "recording_tampered";
+      recording_path: string;
+      expected_sha256: string;
+      actual_sha256: string;
+    };
+
+export interface PtyRecordingContent {
+  sessionId: string;
+  recordingPath: string;
+  content: string;
+  recordingSha256: string | null;
+  integrity: SessionIntegrity;
+  truncated: boolean;
+}
+
+export interface TunnelSessionInfo {
+  session_id: string;
+  connection_ref: { id: string };
+  connection_name: string;
+  environment: BackendEnvironment;
+  local_addr: string;
+  remote_host: string;
+  remote_port: number;
+  allow_non_loopback: boolean;
+  active: boolean;
+  created_at: string;
+  security_note: string;
+}
+
+export interface StreamSessionInfo {
+  session_id: string;
+  connection_ref: { id: string };
+  connection_name: string;
+  environment: BackendEnvironment;
+  path: string;
+  grep: string | null;
+  principal_kind: string;
+  principal_label: string;
+  bounded_automated: boolean;
+  max_duration_ms: number | null;
+  max_lines: number | null;
+  max_bytes: number | null;
+  created_at: string;
+}
+
+export type StreamEvent =
+  | {
+      kind: "lines";
+      lines: string[];
+      truncated: boolean;
+      redaction_stats: RedactionStats;
+    }
+  | { kind: "error"; detail: string }
+  | {
+      kind: "closed";
+      reason: string;
+      total_lines: number;
+      total_bytes: number;
+      truncated: boolean;
+    };
+
+export interface StreamEventPayload {
+  sessionId: string;
+  event: StreamEvent;
+}
+
+export type SessionAlert =
+  | {
+      kind: "pty_recording_frozen";
+      session_id: string;
+      connection_ref: { id: string };
+      connection_name: string;
+      reason: string;
+    }
+  | {
+      kind: "session_audit_write_failed";
+      session_id: string;
+      session_type: SessionType;
+      detail: string;
+    };
+
+export type ProviderProtocol = "openai_compatible" | "anthropic" | "ollama";
+
+export interface ModelProviderView {
+  id: string;
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  model: string;
+  anthropicVersion: string;
+  defaultMaxTokens: number;
+  requestTimeoutMs: number;
+  maxRetries: number;
+  hasApiKey: boolean;
+  apiKeyHint: string | null;
+  isActive: boolean;
+  updatedAt: string;
+}
+
+export interface SaveModelProviderPayload {
+  id?: string | null;
+  name: string;
+  protocol: ProviderProtocol;
+  baseUrl: string;
+  model: string;
+  apiKey?: string | null;
+  clearApiKey?: boolean;
+  anthropicVersion?: string | null;
+  defaultMaxTokens?: number | null;
+  requestTimeoutMs?: number | null;
+  maxRetries?: number | null;
+  setActive?: boolean;
+}
+
+export interface TokenUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
+export type StopReason =
+  | { kind: "completed" }
+  | { kind: "max_steps_reached"; executed: number; limit: number }
+  | { kind: "consecutive_tool_failures"; tool: string; failures: number; limit: number }
+  | { kind: "duration_limit_exceeded"; elapsed_ms: number; limit_ms: number }
+  | { kind: "token_budget_exceeded"; used_tokens: number; budget: number }
+  | { kind: "stopped"; reason: string | null }
+  | { kind: "human_takeover"; reason: string | null };
+
+export type TerminalDeliveryMode =
+  | "discrete_ssh_exec"
+  | "draft_paste_without_newline";
+
+export interface TerminalCommandSuggestion {
+  command_draft: string;
+  target: { id: string } | null;
+  rationale: string;
+  delivery_mode: TerminalDeliveryMode;
+  auto_execute_in_pty: false;
+  risk_assessment: {
+    level: RiskLevel;
+    reasons: RiskReason[];
+    parsed: string;
+    estimated_rows: number | null;
+  };
+}
+
+export type AgentEvent =
+  | {
+      type: "run_started";
+      session_id: string;
+      model: string;
+      available_tools: number;
+      unattended_active: boolean;
+    }
+  | { type: "plan_updated"; turn: number; content: string; usage: TokenUsage }
+  | {
+      type: "tool_call_started";
+      step: number;
+      call_id: string;
+      tool_name: string;
+      capability_id: string;
+      target: { id: string } | null;
+      arguments_redacted: string;
+    }
+  | {
+      type: "tool_call_awaiting_approval";
+      step: number;
+      call_id: string;
+      capability_id: string;
+      invocation_id: string;
+      connection_name: string;
+      risk_level: RiskLevel;
+    }
+  | {
+      type: "tool_call_succeeded";
+      step: number;
+      call_id: string;
+      capability_id: string;
+      audit_seq: number;
+      decision: AuditDecision;
+      risk_level: RiskLevel;
+      truncated: boolean;
+      duration_ms: number;
+      output_preview: string;
+    }
+  | {
+      type: "tool_call_denied";
+      step: number;
+      call_id: string;
+      capability_id: string;
+      reason: string;
+      consecutive_failures: number;
+      duration_ms: number;
+    }
+  | {
+      type: "tool_call_failed";
+      step: number;
+      call_id: string;
+      capability_id: string;
+      error: string;
+      consecutive_failures: number;
+      duration_ms: number;
+    }
+  | {
+      type: "terminal_suggestion_issued";
+      suggestion: TerminalCommandSuggestion;
+    }
+  | {
+      type: "run_stopped";
+      reason: StopReason;
+      steps_executed: number;
+      total_usage: TokenUsage;
+    }
+  | {
+      type: "final_answer";
+      answer: string;
+      stop_reason: StopReason;
+      steps_executed: number;
+      total_usage: TokenUsage;
+    };
+
+export interface AgentStepRecord {
+  step: number;
+  call_id: string;
+  tool_name: string;
+  capability_id: string;
+  target: { id: string } | null;
+  arguments_redacted: string;
+  status: "succeeded" | "denied" | "failed";
+  audit_seq: number | null;
+  decision: AuditDecision | null;
+  risk_level: RiskLevel | null;
+  truncated: boolean;
+  summary: string;
+  duration_ms: number;
+}
+
+export type AgentRunStatus =
+  | "running"
+  | "completed"
+  | "stopped"
+  | "limit_reached"
+  | "failed";
+
+export interface AgentRunSummary {
+  runId: string;
+  sessionId: string;
+  providerId: string;
+  model: string;
+  goal: string;
+  targetId: string | null;
+  unattended: boolean;
+  status: AgentRunStatus;
+  stopReason: StopReason | null;
+  stepsExecuted: number;
+  usage: TokenUsage;
+  startedAt: string;
+  finishedAt: string | null;
+  error: BridgeError | null;
+}
+
+export interface AgentRunDetail extends AgentRunSummary {
+  finalAnswer: string | null;
+  steps: AgentStepRecord[];
+  events: AgentEvent[];
+  terminalSuggestions: TerminalCommandSuggestion[];
+  elapsedMs: number | null;
+}
+
+export interface AgentRunStarted {
+  runId: string;
+  sessionId: string;
+  providerId: string;
+  model: string;
+}
+
+export interface AgentRunEventPayload {
+  runId: string;
+  event: AgentEvent;
+}
+
+export interface AgentRunFinishedPayload {
+  runId: string;
+  detail: AgentRunDetail;
+}
+
+export type LegacyImportFormat =
+  | "navicat_ncx"
+  | "dbeaver_json"
+  | "xshell_xsh"
+  | "secure_crt_ini"
+  | "termius_json";
+
+export interface LegacyImportEntry {
+  source_format: LegacyImportFormat;
+  source_group?: string | null;
+  name: string;
+  kind: BackendConnectionKind;
+  host?: string | null;
+  port?: number | null;
+  database?: string | null;
+  username?: string | null;
+  file_path?: string | null;
+  ssh_jump?: string | null;
+  identity_file?: string | null;
+  has_imported_secret_hint: boolean;
+  default_environment: BackendEnvironment;
+}
+
+export interface LegacyImportPreviewItem {
+  entry: LegacyImportEntry;
+  default_environment: BackendEnvironment;
+  suggested_environment: BackendEnvironment;
+  matched_rule?: string | null;
+  is_downgrade_from_default: boolean;
+  leaves_prod_protection: boolean;
+}
+
+export interface LegacyImportPreview {
+  format: LegacyImportFormat;
+  items: LegacyImportPreviewItem[];
+  skipped: string[];
+  warnings: string[];
+  tagged_count: number;
+  downgrade_count: number;
+  prod_downgrade_count: number;
+  secret_hint_count: number;
+  requires_confirmation: boolean;
+}
+
+export interface LegacyImportSelection {
+  entry: LegacyImportEntry;
+  target_environment: BackendEnvironment;
+}
+
+export interface LegacySecretHintItem {
+  connection_ref: { id: string };
+  connection_name: string;
+  kind: BackendConnectionKind;
+  source_format: LegacyImportFormat;
+}
+
+export interface LegacyImportResponse {
+  imported: ConnectionDetail[];
+  environmentChanges: EnvironmentChangePlan;
+  pendingSecretHints: LegacySecretHintItem[];
+}
+
+export interface AuditAnchor {
+  seq: number;
+  hash: string;
+  rows: number;
+  created_at: string;
+}
+
+export interface AuditAnchorExport {
+  anchor: AuditAnchor;
+  savedPath: string | null;
+}
+
+export type AuditAnchorVerifyResult =
+  | {
+      status: "intact";
+      anchorSeq: number;
+      currentSeq: number;
+      anchorRows: number;
+      currentRows: number;
+      appendedRows: number;
+      currentHeadHash: string;
+    }
+  | {
+      status: "truncated";
+      anchorSeq: number;
+      actualSeq: number;
+      missingStart: number;
+      missingEnd: number;
+      detail: string;
+    }
+  | {
+      status: "hash_mismatch";
+      seq: number;
+      expected: string;
+      actual: string;
+      detail: string;
+    }
+  | { status: "chain_broken"; seq: number; detail: string }
+  | { status: "invalid"; detail: string };
+
+export interface SessionSummary {
+  session_id: string;
+  session_type: SessionType;
+  principal_kind: string;
+  principal_label: string;
+  connection_id: string | null;
+  environment: BackendEnvironment;
+  started_seq: number | null;
+  started_at: string | null;
+  closed_seq: number | null;
+  closed_at: string | null;
+  duration_ms: number | null;
+  recording_path: string | null;
+  recording_sha256: string | null;
+  record_stdin: boolean;
+  close_reason: string | null;
+}
+
+export interface SessionIntegrityEntry {
+  summary: SessionSummary;
+  integrity: SessionIntegrity;
+}
+
+export interface SessionIntegrityReport {
+  chain: AuditChainStatus;
+  sessions: SessionIntegrityEntry[];
+  allIntact: boolean;
+  incompleteGapCount: number;
+  tamperedCount: number;
 }
 
 export type OverlayState =
@@ -513,6 +1087,8 @@ export type OverlayState =
   | { kind: "quick-access" }
   | { kind: "new-connection"; initialKind?: ConnectionKind }
   | { kind: "ssh-import" }
+  | { kind: "legacy-import" }
+  | { kind: "recording-player"; sessionId: string }
   | { kind: "notifications" }
   | { kind: "port-forward" }
   | { kind: "model-config" }

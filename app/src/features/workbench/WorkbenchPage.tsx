@@ -2,6 +2,7 @@ import {
   backendEnvToTag,
   formatEnvironmentLabel,
   formatEnvironmentTone,
+  type ActiveWorkload,
   type AuditRecordView,
   type ConnectionDetail,
   type PageId,
@@ -19,6 +20,7 @@ export interface WorkbenchPageProps {
   connectionsResource: Resource<ConnectionDetail[]>;
   recentAuditResource: Resource<AuditRecordView[]>;
   pendingApprovalsResource: Resource<PendingApprovalsSnapshot>;
+  activeWorkload?: ActiveWorkload | null;
   onNavigatePage: (page: PageId) => void;
   onNavigateSettings: (section: SettingsSectionId) => void;
   onOpenNewConnection: () => void;
@@ -130,6 +132,7 @@ export function WorkbenchPage({
   connectionsResource,
   recentAuditResource,
   pendingApprovalsResource,
+  activeWorkload = null,
   onNavigatePage,
   onNavigateSettings,
   onOpenNewConnection,
@@ -180,7 +183,7 @@ export function WorkbenchPage({
           <p className="ok-hero__sub">
             {runtime === "browser"
               ? "当前在浏览器中预览离线桌面外壳，未连接后端服务；不展示任何伪造连接、审批或调用统计。"
-              : "欢迎使用 OpsKeel（维卫）。已接通连接管理、只读 SQL / EXPLAIN、操作审批、审计检索与 MCP 授权。"}
+              : "欢迎使用 OpsKeel（维卫）。已全量联调数据库（SQL 事务/Redis）、服务器（xterm PTY/SFTP/端口转发/日志）、内置 Agent、操作审批、防篡改审计与 MCP 访问。"}
           </p>
           <div className="ok-hero__actions">
             <button
@@ -198,6 +201,22 @@ export function WorkbenchPage({
             >
               <Icon name="Database" size={15} />
               <span>数据库工作区</span>
+            </button>
+            <button
+              type="button"
+              className="ok-btn ok-btn--secondary"
+              onClick={() => onNavigatePage("server")}
+            >
+              <Icon name="SquareTerminal" size={15} />
+              <span>服务器终端</span>
+            </button>
+            <button
+              type="button"
+              className="ok-btn ok-btn--secondary"
+              onClick={() => onNavigatePage("ai")}
+            >
+              <Icon name="Sparkles" size={15} />
+              <span>AI 助手</span>
             </button>
             <button
               type="button"
@@ -237,6 +256,46 @@ export function WorkbenchPage({
               </button>
             </div>
           </div>
+        )}
+
+        {runtime === "desktop" && activeWorkload && (
+          <section className="ok-card ok-mt-16" aria-label="实时活跃会话与任务摘要">
+            <div className="ok-between ok-wrap-gap">
+              <div className="ok-row ok-wrap-gap">
+                <strong>实时活跃会话与工作负载</strong>
+                <span className="ok-tag ok-tag--blue">
+                  SQL 会话 {activeWorkload.activeDbSessionCount}（未提交事务{" "}
+                  {activeWorkload.activeDbTransactionCount}）
+                </span>
+                <span className="ok-tag ok-tag--green">
+                  PTY 终端 {activeWorkload.activePtySessionCount}
+                </span>
+                <span className="ok-tag ok-tag--muted">
+                  端口转发 {activeWorkload.activeTunnelCount}
+                </span>
+                <span className="ok-tag ok-tag--muted">
+                  实时日志流 {activeWorkload.activeStreamCount}
+                </span>
+                <span
+                  className={
+                    activeWorkload.activeAgentRunCount > 0
+                      ? "ok-tag ok-tag--amber"
+                      : "ok-tag ok-tag--muted"
+                  }
+                >
+                  运行中 Agent {activeWorkload.activeAgentRunCount}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="ok-link-btn"
+                onClick={() => onNavigateSettings("about")}
+              >
+                <span>更新重启保护</span>
+                <Icon name="ChevronRight" size={14} />
+              </button>
+            </div>
+          </section>
         )}
 
         <section className="ok-section">
@@ -291,9 +350,11 @@ export function WorkbenchPage({
                   </p>
                   <div className="ok-between">
                     <span className="ok-tag ok-tag--muted">
-                      {conn.permission === "readonly"
-                        ? "只读可用"
-                        : "通道待接入"}
+                      {conn.permission === "readwrite"
+                        ? "受控读写"
+                        : conn.permission === "readonly"
+                          ? "默认只读"
+                          : "权限未知"}
                     </span>
                     <span className="ok-muted ok-small">
                       {conn.hasSecret ? "凭据已配置" : "无凭据"}

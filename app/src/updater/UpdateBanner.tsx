@@ -3,6 +3,7 @@ import type { UpdaterControllerApi } from "./types";
 
 export interface UpdateBannerProps {
   updater: UpdaterControllerApi;
+  blockingReasons?: string[];
 }
 
 function formatPublishDate(rawDate?: string): string | null {
@@ -24,7 +25,10 @@ function formatPublishDate(rawDate?: string): string | null {
  * 顶部更新提示条 / 升级交互卡片：
  * 仅在发现新版本、下载中、等待重启或手动检查报错时展示，静默检查失败不打扰用户。
  */
-export function UpdateBanner({ updater }: UpdateBannerProps) {
+export function UpdateBanner({
+  updater,
+  blockingReasons = [],
+}: UpdateBannerProps) {
   const { state, downloadAndInstall, restartNow, dismissForSession, checkNow } =
     updater;
 
@@ -156,6 +160,11 @@ export function UpdateBanner({ updater }: UpdateBannerProps) {
         </div>
         {state.message && (
           <p className="updater-banner__hint">{state.message}</p>
+        )}
+        {blockingReasons.length > 0 && (
+          <p className="updater-banner__hint">
+            当前活跃任务暂缓重启：{blockingReasons.join("、")}
+          </p>
         )}
       </section>
     );

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use opskeel_agent::AgentError;
 use opskeel_core::CapError;
 use opskeel_dispatch::{ApprovalError, DispatchError};
 use serde::{Deserialize, Serialize};
@@ -165,9 +166,66 @@ impl From<DispatchError> for AppError {
             },
             DispatchError::Vault(v_err) => Self::new("VAULT_ERROR", v_err.to_string(), false),
             DispatchError::Audit(a_err) => Self::new("AUDIT_UNAVAILABLE", a_err.to_string(), true),
+            DispatchError::Anchor(a_err) => {
+                Self::new("AUDIT_ANCHOR_ERROR", a_err.to_string(), false)
+            }
             DispatchError::Grant(g_err) => Self::new("MCP_GRANT_ERROR", g_err.to_string(), false),
             DispatchError::Policy(p_err) => Self::new("POLICY_ERROR", p_err.to_string(), false),
+            DispatchError::SessionPrincipalDenied { reason, .. } => {
+                Self::new("SESSION_PRINCIPAL_DENIED", reason, false)
+            }
+            DispatchError::SessionNotFound { session_id } => Self::new(
+                "SESSION_NOT_FOUND",
+                format!("未找到对应的受控会话：{session_id}"),
+                false,
+            ),
+            DispatchError::SessionClosed { reason, .. } => {
+                Self::new("SESSION_CLOSED", format!("受控会话已关闭：{reason}"), false)
+            }
+            DispatchError::SessionState { detail } => {
+                Self::new("SESSION_STATE_ERROR", detail, false)
+            }
+            DispatchError::PtyAdmissionRequired {
+                connection_name,
+                reason,
+                ..
+            } => Self::new(
+                "PTY_ADMISSION_REQUIRED",
+                format!("打开 `{connection_name}` 交互终端前须完成人工准入确认：{reason}"),
+                false,
+            ),
+            DispatchError::PtyRecordingInitFailed { detail } => {
+                Self::new("PTY_RECORDING_INIT_FAILED", detail, false)
+            }
+            DispatchError::PtyRecordingFrozen { reason, .. } => Self::new(
+                "PTY_RECORDING_FROZEN",
+                format!("终端录像写入故障，已冻结输入并终止会话：{reason}"),
+                false,
+            ),
+            DispatchError::TunnelBindRejected { addr, reason } => Self::new(
+                "TUNNEL_BIND_REJECTED",
+                format!("端口转发本地绑定地址 `{addr}` 被拒绝：{reason}"),
+                false,
+            ),
+            DispatchError::Connection(c_err) => {
+                Self::new("CONNECTION_FAILED", c_err.to_string(), true)
+            }
             other => Self::new("DISPATCH_ERROR", other.to_string(), false),
+        }
+    }
+}
+
+impl From<AgentError> for AppError {
+    fn from(err: AgentError) -> Self {
+        match err {
+            AgentError::EmptyGoal => Self::invalid_input("Agent 任务目标不能为空"),
+            AgentError::InvalidConfig(msg) => Self::invalid_input(msg),
+            AgentError::InvalidTerminalSuggestion(msg) => Self::invalid_input(msg),
+            AgentError::Provider(p_err) => {
+                Self::new("AGENT_PROVIDER_ERROR", p_err.to_string(), true)
+            }
+            AgentError::Dispatch(d_err) => Self::from(d_err),
+            other => Self::new("AGENT_ERROR", other.to_string(), false),
         }
     }
 }
