@@ -920,6 +920,7 @@ async fn query_preview_estimates_via_readonly_explain_and_handles_unavailable_or
             default_timeout: Duration::from_secs(30),
             // 超过 5 秒的配置必须被自动钳制到 5 秒
             preview_timeout: Duration::from_secs(60),
+            ..Default::default()
         },
     );
     assert_eq!(cap.config().preview_timeout, MAX_EXPLAIN_TIMEOUT);
@@ -969,7 +970,9 @@ async fn query_preview_estimates_via_readonly_explain_and_handles_unavailable_or
             assert!(reason.contains("无法预览"));
             assert!(!timed_out);
         }
-        QueryPreviewOutcome::Estimated { .. } => panic!("DDL 不应返回估算成功"),
+        QueryPreviewOutcome::Estimated { .. } | QueryPreviewOutcome::Transactional { .. } => {
+            panic!("DDL 不应返回估算或试跑成功")
+        }
     }
 
     // 3. EXPLAIN 执行失败 → 返回「无法预览」
