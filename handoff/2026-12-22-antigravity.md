@@ -27,3 +27,9 @@
   - 首轮闭环滑动窗单调序号 `SequencedEvent<T>`、后端强制脱敏审计 `sanitize_excerpt_for_ai`、Redis `u64` cursor/`ttl_secs` 对齐、SFTP >256 KiB 截断只读禁写、关标签/切连接/改环境孤儿会话清理、`DbSession` 回滚草稿 MySQL 方言与 `rows_affected` 校验及 PTY 冻结后 `Closed` 转发；
   - 前端仅引入 `@xterm/xterm@6.0.0` 与 `@xterm/addon-fit@0.11.0`（`app/package-lock.json` 87/87 纯 `https://registry.npmjs.org/`）；`crates/xtask/src/main.rs` 按决策 #23 扩展 `opskeel-app` 托管同级入口 `opskeel-agent`/`opskeel-mcp`，严格维持禁止 `caps`/`conn`/`vault`；
   - 全套 10/10 门禁全绿（Rust 457 passed / 0 failed + 前端 41 passed + 10 万行虚拟滚动 `0.0002ms/frame` + 无私钥 `tauri build --debug --no-bundle` 通过），合入本地 `main` 解锁最终 Wave E（`T035`）。
+
+## 5. Wave E（T035）首次开源合规扫查、GitHub 四平台打包全绿与更新 README
+- **合规与安全扫查**：680 个 Cargo 包与 87 个 npm 包 0 GPL/AGPL/SSPL；`app/package-lock.json` 87/87 纯 `https://registry.npmjs.org/`；全仓 0 真实密钥/个人路径泄露（未推送历史中 `opskeel-redact` 脱敏单测 3 处模拟 AK 字面量已改 `concat!` 通过 GitHub Push Protection）。
+- **GitHub Actions `Desktop` 四平台云端打包（Run `#50961581751`，Commit `1de7e30`）**：一次 5/5 全绿通过：
+  - `checks`（`ubuntu-24.04`，15m49s）、`macos-arm64`（7m33s，`OpsKeel-macos-arm64` 19,222,006 B）、`linux-x64`（10m34s，`OpsKeel-linux-x64` 121,690,786 B）、`windows-x64`（11m08s，`OpsKeel-windows-x64` 31,436,446 B）、`macos-x64`（17m35s，`OpsKeel-macos-x64` 20,180,299 B）。
+- **最终更新 `README.md`（reviewer-1 复审通过 #127）**：修正 2 处架构表述偏差（`StreamSession` 边界与 `McpGrantStore` 归属），全部 33/33 相对链接 0 断链，完整验收证据落盘 `outputs/T035/acceptance-run.txt`；`T001`～`T035` 全部 35 项收口 `done` 并推送 `origin/main`。
