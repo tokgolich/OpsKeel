@@ -113,9 +113,9 @@
 
 ---
 
-## 四、写入边界与复查准备核验
+## 四、写入边界与复查回归核验
 - 改动文件严格限定于：
-  1. `README.md`（重写更新）
+  1. `README.md`（重写更新；复审按 `#125` 修正 `StreamSession` 边界表述，并将 `McpGrantStore` 归属由 `opskeel-policy/` 移正至 `opskeel-dispatch/`，与 ADR-002 及源码 100% 一致）
   2. `outputs/T035/acceptance-run.txt`（新建本验收报告）
   3. `tasks/T035-oss-release-pack-readme.md`（仅追加进度记录，未勾选任何验收复选框）
-- 仓库工作区洁净，无临时文件残留、无个人路径或敏感信息泄露，待 Reviewer 独立复查。
+- 修订后重跑 Python 相对链接与安全扫描：33/33 相对链接全部有效（0 断链），29/29 目录与命令路径实存，0 个人路径或敏感信息泄露、0 过时表述；工作区洁净，待 Reviewer 复审。

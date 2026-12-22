@@ -39,7 +39,7 @@ OpsKeel 主动引导用户优先在数据库与服务器侧配置只读账号与
 - **环境分级与保守默认**：支持 `dev` / `test` / `staging` / `prod`，**未标注连接默认按生产处理**；生产环境对自动主体默认只读；**环境标签仅人工可在桌面端修改**（禁止自动主体自降级）。非生产环境支持按会话显式开启「无人值守免审批模式」（限 L0–L3、全程审计标 `unattended`、受运行上限与一键中止约束，严禁用于生产/未标注环境或 L4）。
 - **三域精准风险分级（L0–L4）**：基于 `sqlparser`、`tree-sitter-bash` 与 Redis 命令解析进行结构化分级（含 `sudo` / `doas` / `pkexec` / `run0` / `su -c` 等提权包装器的子命令精准分级与清单外严格 `+1` 兜底）；生产与未标注环境的不可逆毁灭级操作（如 `DROP DATABASE`、`rm -rf /`、`FLUSHALL` 等离散 L4 调用）对人工与自动主体**一律硬拒绝**，由 212 条回归样本（`samples/risk/golden.json`）持续守护。
 - **写前预览与回滚 SQL 草稿**：生产环境大表写前默认走 ≤ 5 秒超时的只读 `EXPLAIN` 与估算预览（避免事务试跑持锁或触发副作用）；开发/测试环境支持事务试跑抽样差异并回滚（在已开启的 SQL 事务会话内采用 `SAVEPOINT` 防误回滚）；满足条件的单表有界写可自动生成带并发校验的回滚 SQL 草稿（补偿执行仍须重新审批与审计）。
-- **双通道会话边界（ADR-002）**：人工独占 `DbSession`、`PtySession`、`TunnelSession`、`StreamSession`；**内置 AI、外部 MCP 与 CLI 绝不可向交互终端（PTY）写命令**，AI 建议严禁一键回车发往终端；预发/生产/未标注环境的 PTY 必须经准入确认并默认开启 `asciicast` v2 脱敏录像（仅录 stdout、`0600` 权限、跨分块脱敏，**录像写入故障立即冻结终止会话**并记录审计）。
+- **双通道会话边界（ADR-002）**：人工独占 `DbSession`、`PtySession`、`TunnelSession`（`StreamSession` 同时支持人工持续跟踪与自动主体带持续超时/最大行数/最大字节数上限及强制脱敏的有界日志流）；**内置 AI、外部 MCP 与 CLI 绝不可向交互终端（PTY）写命令**，AI 建议严禁一键回车发往终端；预发/生产/未标注环境的 PTY 必须经准入确认并默认开启 `asciicast` v2 脱敏录像（仅录 stdout、`0600` 权限、跨分块脱敏，**录像写入故障立即冻结终止会话**并记录审计）。
 - **发模必脱敏与防篡改审计**：输出进入模型或外部客户端前经列名、值正则与连接级脱敏并限行截断；所有操作落入本地 SQLite 只追加 SHA-256 哈希链审计（`opskeel-audit`），支持外部锚点导出校验防链尾截断与会话缺口检测，**审计写失败直接阻断结果返回**。
 
 ---
@@ -160,11 +160,11 @@ opskeel/
 │   ├── opskeel-vault/       # 连接元数据 SQLite、系统钥匙串抽象、~/.ssh/config 与 5 类老工具导入
 │   ├── opskeel-conn/        # MySQL/PG/SQLite/Redis/SSH/SFTP、PTY、端口转发与 DB-over-SSH 连接层
 │   ├── opskeel-risk/        # SQL / Shell / Redis 三域风险分级引擎（含 ADR-001 提权分级）
-│   ├── opskeel-policy/      # 策略引擎、审批队列、非生产无人值守与 MCP 单连接授权存储
+│   ├── opskeel-policy/      # 策略引擎、审批队列与非生产无人值守
 │   ├── opskeel-audit/       # 只追加 SHA-256 哈希链审计、外部锚点校验与 asciicast v2 会话录像
 │   ├── opskeel-redact/      # 列名 / 值正则 / 连接级脱敏与输出体量裁剪
 │   ├── opskeel-caps/        # 15 项 MVP 统一能力实现（含回滚 SQL 草稿与 SFTP 统一 Diff）
-│   ├── opskeel-dispatch/    # 唯一统一调度管线与双通道受控会话枢纽
+│   ├── opskeel-dispatch/    # 唯一统一调度管线、双通道受控会话枢纽与 MCP 单连接授权存储（McpGrantStore）
 │   ├── opskeel-agent/       # 内置 BYOK Agent 运行时（OpenAI / Anthropic / Ollama）
 │   ├── opskeel-mcp/         # 基于 rmcp 的对外 MCP Server（默认只读、按连接写授权）
 │   ├── opskeel-acp/         # ACP Client（当前为工程骨架预留，规划于 v1）
