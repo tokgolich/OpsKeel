@@ -415,6 +415,156 @@ impl DbEditRowsCapability {
         };
         self.backend.snapshot_rows_by_pk(target, &req).await
     }
+
+    async fn build_post_execute_rollback_draft(
+        &self,
+        ctx: PostExecuteRollbackCtx<'_>,
+    ) -> RollbackSqlDraft {
+        if ctx.affected_update_keys.is_empty() && ctx.affected_delete_keys.is_empty() {
+            return RollbackSqlDraft::generated(
+                "本次行编辑实际影响 0 行，无需回滚 SQL",
+                Vec::new(),
+            );
+        }
+
+        let columns: Vec<String> = if ctx.pre_snap.columns.is_empty() {
+            ctx.table.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            ctx.pre_snap
+                .columns
+                .iter()
+                .map(|c| c.name.clone())
+                .collect()
+        };
+        let pk_indices: Vec<usize> = ctx
+            .table
+            .primary_key
+            .iter()
+            .filter_map(|pk| columns.iter().position(|c| c.eq_ignore_ascii_case(pk)))
+            .collect();
+        if pk_indices.len() != ctx.table.primary_key.len() {
+            return RollbackSqlDraft::unavailable("写前主键快照缺少主键列，无法生成可靠回滚 SQL");
+        }
+
+        let mut pre_by_pk: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+        for row in &ctx.pre_snap.rows {
+            pre_by_pk.insert(pk_key_from_row(row, &pk_indices), row.clone());
+        }
+
+        let mut rollback_stmts = Vec::new();
+
+        // 1. 已生效 UPDATE 行：重新读取落库后的真实主键快照，确保并发校验条件精准反映数据库实际值
+        //    （含数据库触发器、类型隐式转换或 ON UPDATE 默认值）。
+        if !ctx.affected_update_keys.is_empty() {
+            let mut upd_before = Vec::with_capacity(ctx.affected_update_keys.len());
+            for pk_tuple in ctx.affected_update_keys {
+                let key = serde_json::to_string(pk_tuple).unwrap_or_default();
+                let Some(old_row) = pre_by_pk.get(&key) else {
+                    return RollbackSqlDraft::unavailable(
+                        "部分已更新行不在写前快照中（可能为并发新插入），无法生成可靠回滚 SQL",
+                    );
+                };
+                upd_before.push(old_row.clone());
+            }
+
+            let after_snap = match self
+                .snapshot_target_rows(
+                    ctx.target,
+                    ctx.schema,
+                    ctx.table,
+                    ctx.affected_update_keys.to_vec(),
+                    ctx.timeout,
+                )
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    return RollbackSqlDraft::unavailable(format!(
+                        "写后主键快照读取失败，无法附带真实并发值校验条件（{err}）"
+                    ));
+                }
+            };
+
+            let after_cols: Vec<String> =
+                after_snap.columns.iter().map(|c| c.name.clone()).collect();
+            if after_cols.len() != columns.len()
+                || !after_cols
+                    .iter()
+                    .zip(&columns)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            {
+                return RollbackSqlDraft::unavailable("写后主键快照列序与写前快照不一致");
+            }
+
+            let upd_draft = build_update_rollback_draft(
+                ctx.engine,
+                ctx.schema,
+                ctx.table,
+                &columns,
+                &upd_before,
+                &after_snap.rows,
+                HARD_MAX_PK_SNAPSHOT_ROWS,
+            );
+            if !upd_draft.available {
+                return upd_draft;
+            }
+            rollback_stmts.extend(upd_draft.statements);
+        }
+
+        // 2. 已生效 DELETE 行：仅对真实删除成功（rows_affected > 0）的行生成回滚草稿，
+        //    并发已删（rows_affected == 0）的行绝不误生成 INSERT 复活草稿。
+        if !ctx.affected_delete_keys.is_empty() {
+            let mut del_before = Vec::with_capacity(ctx.affected_delete_keys.len());
+            for pk_tuple in ctx.affected_delete_keys {
+                let key = serde_json::to_string(pk_tuple).unwrap_or_default();
+                let Some(old_row) = pre_by_pk.get(&key) else {
+                    return RollbackSqlDraft::unavailable(
+                        "部分已删除行不在写前快照中（可能存在并发变更），无法生成可靠回滚 SQL",
+                    );
+                };
+                del_before.push(old_row.clone());
+            }
+
+            let del_draft = build_delete_rollback_draft(
+                ctx.engine,
+                ctx.schema,
+                ctx.table,
+                &columns,
+                &del_before,
+                HARD_MAX_PK_SNAPSHOT_ROWS,
+            );
+            if !del_draft.available {
+                return del_draft;
+            }
+            rollback_stmts.extend(del_draft.statements);
+        }
+
+        RollbackSqlDraft {
+            available: true,
+            message: if rollback_stmts.is_empty() {
+                "本次行编辑未产生可回滚的数据变更".into()
+            } else {
+                format!(
+                    "已为表 '{}' 生成 {} 条基于真实落库快照的带并发值校验回滚 SQL 草稿",
+                    ctx.table.name,
+                    rollback_stmts.len()
+                )
+            },
+            statements: rollback_stmts,
+            notice: ROLLBACK_DRAFT_NOTICE.to_owned(),
+        }
+    }
+}
+
+struct PostExecuteRollbackCtx<'a> {
+    target: ConnectionRef,
+    engine: DbEngine,
+    schema: Option<&'a str>,
+    table: &'a TableSchema,
+    pre_snap: &'a opskeel_conn::PkRowSnapshot,
+    affected_update_keys: &'a [Vec<Value>],
+    affected_delete_keys: &'a [Vec<Value>],
+    timeout: Duration,
 }
 
 struct RowEditDiffResult {
@@ -569,10 +719,13 @@ fn parse_params(params: &Value, max_edits: usize) -> Result<DbEditRowsParams, St
     if parsed.table.trim().is_empty() {
         return Err("table 不能为空".into());
     }
-    if let Some(sc) = parsed.schema.as_deref()
-        && sc.trim().is_empty()
-    {
-        return Err("schema 不能为空白字符串".into());
+    if let Some(sc) = parsed.schema.as_deref() {
+        if sc.trim().is_empty() {
+            return Err("schema 不能为空白字符串".into());
+        }
+        if sc.contains('\0') || sc.contains('\n') || sc.contains('\r') {
+            return Err("schema 不得包含控制字符或换行".into());
+        }
     }
     if parsed.edits.is_empty() {
         return Err("edits 不能为空".into());
@@ -682,7 +835,7 @@ impl Capability for DbEditRowsCapability {
                 target,
                 parsed.schema.as_deref(),
                 &table_schema,
-                key_values,
+                key_values.clone(),
                 deadline_budget.min(MAX_EXPLAIN_TIMEOUT),
             )
             .await
@@ -690,7 +843,10 @@ impl Capability for DbEditRowsCapability {
 
         let mut total_affected = 0u64;
         let mut applied_edits = 0usize;
-        for stmt in &statements {
+        let mut affected_update_keys: Vec<Vec<Value>> = Vec::new();
+        let mut affected_delete_keys: Vec<Vec<Value>> = Vec::new();
+
+        for ((stmt, edit), pk_tuple) in statements.iter().zip(&parsed.edits).zip(&key_values) {
             let rem = ctx.remaining();
             if rem.is_zero() {
                 return Err(CapError::Timeout);
@@ -709,18 +865,31 @@ impl Capability for DbEditRowsCapability {
                 ))
             })?;
             total_affected = total_affected.saturating_add(res.rows_affected);
+            if res.rows_affected > 0 {
+                match edit {
+                    RowEditOp::Update { .. } => affected_update_keys.push(pk_tuple.clone()),
+                    RowEditOp::Delete { .. } => affected_delete_keys.push(pk_tuple.clone()),
+                }
+            }
             applied_edits += 1;
         }
 
-        let diff = compute_diff_and_rollback(
-            engine,
-            parsed.schema.as_deref(),
-            &table_schema,
-            &parsed.edits,
-            &pre_snap.columns,
-            &pre_snap.rows,
-        );
-        let rollback_draft = diff.rollback_draft;
+        // 仅对真实生效（rows_affected > 0）的行生成回滚草稿：
+        // - Update 必须写后重新读取数据库落库真实行快照（捕获类型隐式转换/默认值/触发器变更），
+        //   确保并发校验条件与数据库真实状态严格一致；
+        // - Delete 仅对实际删除成功的行生成回滚草稿，并发已删（rows_affected == 0）绝不误复活。
+        let rollback_draft = self
+            .build_post_execute_rollback_draft(PostExecuteRollbackCtx {
+                target,
+                engine,
+                schema: parsed.schema.as_deref(),
+                table: &table_schema,
+                pre_snap: &pre_snap,
+                affected_update_keys: &affected_update_keys,
+                affected_delete_keys: &affected_delete_keys,
+                timeout: ctx.remaining().min(MAX_EXPLAIN_TIMEOUT),
+            })
+            .await;
 
         let value = json!({
             "ok": true,

@@ -23,6 +23,10 @@ use serde_json::json;
 
 use crate::backend::SshBackend;
 use crate::diff::{DEFAULT_DIFF_CONTEXT, unified_diff};
+use crate::path_risk::{
+    PathKind, PathReadSensitivity, classify_path_kind, display_normalized_path,
+    path_read_sensitivity,
+};
 use crate::risk::parse_failed_assessment;
 use crate::ssh_caps::ensure_ssh_connection;
 
@@ -564,48 +568,19 @@ fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn normalize_path_for_check(path: &str) -> String {
-    let trimmed = path.trim().replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    let absolute = trimmed.starts_with('/');
-    for seg in trimmed.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                if !parts.is_empty() && parts.last() != Some(&"..") {
-                    parts.pop();
-                } else if !absolute {
-                    parts.push("..");
-                }
-            }
-            other => parts.push(other),
-        }
-    }
-    if absolute {
-        format!("/{}", parts.join("/"))
-    } else {
-        parts.join("/")
-    }
-}
-
 fn assess_readonly_path(path: &str) -> RiskAssessment {
-    let norm = normalize_path_for_check(path);
-    let lower = norm.to_ascii_lowercase();
-    let is_sensitive = lower == "/etc"
-        || lower.starts_with("/etc/")
-        || lower == "/root"
-        || lower.starts_with("/root/")
-        || lower.contains("/.ssh/")
-        || lower.ends_with("/.ssh")
-        || lower.ends_with(".key")
-        || lower.ends_with(".pem")
-        || lower.contains("id_rsa")
-        || lower.contains("id_ed25519")
-        || lower.ends_with(".env")
-        || lower.contains("/.env");
-
-    if is_sensitive {
-        RiskAssessment::new(
+    let norm = display_normalized_path(path);
+    match path_read_sensitivity(path) {
+        PathReadSensitivity::Credential => RiskAssessment::new(
+            RiskLevel::L1,
+            vec![RiskReason::new(
+                RiskCode::SensitiveRead,
+                format!("读取凭据或私钥敏感路径：{norm}"),
+            )],
+            ParseOutcome::Parsed,
+            None,
+        ),
+        PathReadSensitivity::Sensitive => RiskAssessment::new(
             RiskLevel::L1,
             vec![RiskReason::new(
                 RiskCode::SensitiveRead,
@@ -613,18 +588,17 @@ fn assess_readonly_path(path: &str) -> RiskAssessment {
             )],
             ParseOutcome::Parsed,
             None,
-        )
-    } else {
-        RiskAssessment::new(RiskLevel::L0, vec![], ParseOutcome::Parsed, None)
+        ),
+        PathReadSensitivity::Normal => {
+            RiskAssessment::new(RiskLevel::L0, vec![], ParseOutcome::Parsed, None)
+        }
     }
 }
 
 fn assess_write_path(path: &str) -> RiskAssessment {
-    let norm = normalize_path_for_check(path);
-    let lower = norm.to_ascii_lowercase();
-
-    if lower.starts_with("/dev/") && lower != "/dev/null" {
-        return RiskAssessment::new(
+    let norm = display_normalized_path(path);
+    match classify_path_kind(path) {
+        PathKind::Device => RiskAssessment::new(
             RiskLevel::L4,
             vec![RiskReason::new(
                 RiskCode::DiskDestroy,
@@ -632,19 +606,8 @@ fn assess_write_path(path: &str) -> RiskAssessment {
             )],
             ParseOutcome::Parsed,
             None,
-        );
-    }
-
-    const SYSTEM_PREFIXES: &[&str] = &[
-        "/etc/", "/boot/", "/usr/", "/bin/", "/sbin/", "/lib/", "/lib64/", "/root/", "/sys/",
-        "/proc/",
-    ];
-    let is_system_path = lower == "/"
-        || SYSTEM_PREFIXES.iter().any(|p| lower.starts_with(p))
-        || lower.contains("/.ssh/");
-
-    if is_system_path {
-        RiskAssessment::new(
+        ),
+        PathKind::Root | PathKind::SystemCritical | PathKind::CredentialDir => RiskAssessment::new(
             RiskLevel::L3,
             vec![RiskReason::new(
                 RiskCode::FileWrite,
@@ -652,9 +615,8 @@ fn assess_write_path(path: &str) -> RiskAssessment {
             )],
             ParseOutcome::Parsed,
             None,
-        )
-    } else {
-        RiskAssessment::new(
+        ),
+        PathKind::NullDevice | PathKind::Normal => RiskAssessment::new(
             RiskLevel::L2,
             vec![RiskReason::new(
                 RiskCode::FileWrite,
@@ -662,7 +624,7 @@ fn assess_write_path(path: &str) -> RiskAssessment {
             )],
             ParseOutcome::Parsed,
             None,
-        )
+        ),
     }
 }
 

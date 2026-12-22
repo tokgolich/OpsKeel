@@ -23,6 +23,7 @@ mod explain;
 mod export;
 mod import;
 mod list_connections;
+mod path_risk;
 mod query;
 mod redis_caps;
 mod risk;

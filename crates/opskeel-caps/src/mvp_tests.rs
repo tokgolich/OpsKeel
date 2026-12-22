@@ -144,10 +144,24 @@ fn test_assessors() -> RiskAssessors {
                 ParseOutcome::Parsed,
                 None,
             )
+        } else if lower.contains("rm -rf ") {
+            RiskAssessment::new(
+                RiskLevel::L3,
+                vec![RiskReason::new(RiskCode::RecursiveDelete, "递归删除")],
+                ParseOutcome::Parsed,
+                None,
+            )
         } else if lower.contains("systemctl restart") {
             RiskAssessment::new(
                 RiskLevel::L3,
                 vec![RiskReason::new(RiskCode::ServiceControl, "服务重启")],
+                ParseOutcome::Parsed,
+                None,
+            )
+        } else if lower.contains("cp ") {
+            RiskAssessment::new(
+                RiskLevel::L2,
+                vec![RiskReason::new(RiskCode::FileWrite, "文件复制写")],
                 ParseOutcome::Parsed,
                 None,
             )
@@ -257,7 +271,10 @@ struct StubDbBackend {
     export_cancelled: Arc<AtomicBool>,
     tx_preview_calls: Mutex<usize>,
     explain_calls: Mutex<usize>,
+    readonly_sqls: Mutex<Vec<String>>,
+    readonly_rows: Mutex<Option<Vec<Vec<Value>>>>,
     write_sqls: Mutex<Vec<String>>,
+    write_rows_affected: Mutex<u64>,
 }
 
 impl StubDbBackend {
@@ -308,7 +325,10 @@ impl StubDbBackend {
             export_cancelled: Arc::new(AtomicBool::new(false)),
             tx_preview_calls: Mutex::new(0),
             explain_calls: Mutex::new(0),
+            readonly_sqls: Mutex::new(Vec::new()),
+            readonly_rows: Mutex::new(None),
             write_sqls: Mutex::new(Vec::new()),
+            write_rows_affected: Mutex::new(1),
         }
     }
 }
@@ -334,10 +354,32 @@ impl DbBackend for StubDbBackend {
     async fn query_readonly(
         &self,
         _conn_ref: ConnectionRef,
-        _sql: &str,
+        sql: &str,
         _timeout: Option<Duration>,
         _max_rows: Option<usize>,
     ) -> Result<QueryResult, ConnError> {
+        self.readonly_sqls.lock().unwrap().push(sql.to_owned());
+        if let Some(custom_rows) = self.readonly_rows.lock().unwrap().clone() {
+            let row_count = custom_rows.len();
+            return Ok(QueryResult {
+                engine: DbEngine::Postgres,
+                columns: vec![
+                    QueryColumn {
+                        name: "id".into(),
+                        type_name: "INTEGER".into(),
+                    },
+                    QueryColumn {
+                        name: "name".into(),
+                        type_name: "TEXT".into(),
+                    },
+                ],
+                rows: custom_rows,
+                row_count,
+                truncated: false,
+                max_rows: 100,
+                duration_ms: 1,
+            });
+        }
         Ok(QueryResult {
             engine: DbEngine::Postgres,
             columns: vec![QueryColumn {
@@ -386,9 +428,10 @@ impl DbBackend for StubDbBackend {
         _timeout: Option<Duration>,
     ) -> Result<WriteResult, ConnError> {
         self.write_sqls.lock().unwrap().push(sql.to_owned());
+        let rows_affected = *self.write_rows_affected.lock().unwrap();
         Ok(WriteResult {
             engine: DbEngine::Postgres,
-            rows_affected: 1,
+            rows_affected,
             duration_ms: 2,
         })
     }
@@ -1401,7 +1444,7 @@ async fn ssh_and_sftp_capabilities_cover_preview_safety_and_unified_diff() {
             user,
             workdir,
         } => {
-            assert_eq!(command, "cd -- '/srv/app' && systemctl restart nginx");
+            assert_eq!(command, "cd -- '/srv/app' && {\nsystemctl restart nginx\n}");
             assert_eq!(host, "10.0.1.10:22");
             assert_eq!(user, "deploy");
             assert_eq!(workdir.as_deref(), Some("/srv/app"));
@@ -1751,4 +1794,461 @@ async fn redis_get_gzip_json_cascade_decode_and_diagnostics_only_without_slowlog
     };
     assert_eq!(dv["mode"], "diagnostics_only");
     assert_eq!(dv["diagnostics"]["big_keys"][0]["key"], "queue:jobs");
+}
+
+#[tokio::test]
+async fn regression_ssh_exec_groups_workdir_and_escalates_system_workdir_risk() {
+    let summary = summary_of(
+        "prod-srv",
+        ConnectionKind::Ssh,
+        Environment::Prod,
+        "10.0.1.20:22",
+    );
+    let conn_ref = summary.connection_ref;
+    let ssh_backend = Arc::new(StubSshBackend::new(summary, "ops"));
+    let caps = mvp_capabilities_with_backends(
+        Arc::new(StubDbBackend::new(summary_of(
+            "d",
+            ConnectionKind::Postgres,
+            Environment::Prod,
+            "127.0.0.1:5432",
+        ))),
+        Arc::new(StubRedisBackend::new(summary_of(
+            "r",
+            ConnectionKind::Redis,
+            Environment::Prod,
+            "127.0.0.1:6379",
+        ))),
+        Arc::clone(&ssh_backend) as Arc<dyn SshBackend>,
+        test_assessors(),
+        MvpCapabilitiesConfig::default(),
+    );
+    let exec_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_SSH_EXEC)
+        .unwrap();
+    let ctx = make_ctx(
+        human_principal(),
+        Some(conn_ref),
+        Environment::Prod,
+        Duration::from_secs(10),
+    );
+
+    // 1. 含 `;`、`||` 与尾部注释的命令必须被包裹在 `{ \n...\n }` 分组块中，杜绝 cd 失败后越界执行
+    let compound = json!({
+        "command": "echo a; false || echo b # tail comment",
+        "workdir": "/srv/app"
+    });
+    let prev = exec_cap.preview(&ctx, &compound).await.unwrap();
+    let PreviewDetail::Command { command, .. } = prev.detail else {
+        panic!("expected Command preview");
+    };
+    assert_eq!(
+        command,
+        "cd -- '/srv/app' && {\necho a; false || echo b # tail comment\n}"
+    );
+
+    // 2. workdir 位于 /etc 或 / 时必须抬升风险，绝不被相对路径命令绕过
+    assert!(
+        exec_cap
+            .assess(&ctx, &json!({"command": "cat passwd", "workdir": "/etc"}))
+            .await
+            .level()
+            >= RiskLevel::L1
+    );
+    assert!(
+        exec_cap
+            .assess(
+                &ctx,
+                &json!({"command": "cp nginx.conf nginx.bak", "workdir": "/etc"})
+            )
+            .await
+            .level()
+            >= RiskLevel::L3
+    );
+    assert_eq!(
+        exec_cap
+            .assess(&ctx, &json!({"command": "rm -rf *", "workdir": "/"}))
+            .await
+            .level(),
+        RiskLevel::L4
+    );
+}
+
+#[tokio::test]
+async fn regression_db_export_redacts_embedded_substrings_and_nested_json_values() {
+    let summary = summary_of(
+        "pg-prod",
+        ConnectionKind::Postgres,
+        Environment::Prod,
+        "10.0.0.1:5432",
+    );
+    let conn_ref = summary.connection_ref;
+    let db = Arc::new(StubDbBackend::new(summary));
+    let cols = vec![
+        QueryColumn {
+            name: "id".into(),
+            type_name: "INT".into(),
+        },
+        QueryColumn {
+            name: "log_line".into(),
+            type_name: "TEXT".into(),
+        },
+        QueryColumn {
+            name: "meta".into(),
+            type_name: "JSONB".into(),
+        },
+    ];
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    *db.export_batches.lock().unwrap() = vec![DbExportBatch {
+        engine: DbEngine::Postgres,
+        batch_index: 0,
+        columns: cols,
+        rows: vec![vec![
+            json!(1),
+            json!(format!(
+                "Authorization: Bearer {jwt} AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE ak=LTAI5tAbCdEfGhIjKlMnOpQr url=postgres://app:TopSecretPass@db:5432/prod"
+            )),
+            json!({
+                "user": "alice",
+                "password": "nested_password_value",
+                "headers": [format!("Bearer {jwt}")],
+                "nested": {"api_token": "tok_999", "note": "AWS=AKIAIOSFODNN7EXAMPLE"}
+            }),
+        ]],
+        total_rows_so_far: 1,
+        is_final: true,
+        truncated: false,
+    }];
+
+    let caps = mvp_capabilities_with_backends(
+        Arc::clone(&db) as Arc<dyn DbBackend>,
+        Arc::new(StubRedisBackend::new(summary_of(
+            "r",
+            ConnectionKind::Redis,
+            Environment::Prod,
+            "127.0.0.1:6379",
+        ))),
+        Arc::new(StubSshBackend::new(
+            summary_of("s", ConnectionKind::Ssh, Environment::Prod, "127.0.0.1:22"),
+            "ops",
+        )),
+        test_assessors(),
+        MvpCapabilitiesConfig::default(),
+    );
+    let export_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_DB_EXPORT)
+        .unwrap();
+    let human_ctx = make_ctx(
+        human_principal(),
+        Some(conn_ref),
+        Environment::Prod,
+        Duration::from_secs(10),
+    );
+
+    let out = export_cap
+        .execute(
+            &human_ctx,
+            json!({
+                "sql": "SELECT id, log_line, meta FROM events",
+                "format": "json",
+                "redact_sensitive": true
+            }),
+        )
+        .await
+        .unwrap();
+    let OutputBody::Text { text, .. } = out.body else {
+        panic!("expected text");
+    };
+    assert!(!text.contains(jwt), "内嵌 JWT 必须被脱敏：{text}");
+    assert!(
+        !text.contains("AKIAIOSFODNN7EXAMPLE"),
+        "内嵌 AWS AK 必须被脱敏"
+    );
+    assert!(
+        !text.contains("LTAI5tAbCdEfGhIjKlMnOpQr"),
+        "内嵌阿里云 AK 必须被脱敏"
+    );
+    assert!(!text.contains("TopSecretPass"), "内嵌 DSN 口令必须被脱敏");
+    assert!(
+        !text.contains("nested_password_value"),
+        "嵌套 JSONB password 键必须被脱敏"
+    );
+    assert!(!text.contains("tok_999"), "嵌套 JSONB token 键必须被脱敏");
+    let parsed: Value = serde_json::from_str(&text).expect("导出结果须为合法 JSON");
+    assert_eq!(parsed[0]["meta"]["user"], "alice");
+    assert_eq!(parsed[0]["meta"]["password"], "***");
+    assert_eq!(parsed[0]["meta"]["nested"]["api_token"], "***");
+    assert_eq!(parsed[0]["meta"]["headers"][0], "Bearer [已脱敏:jwt]");
+    assert_eq!(
+        parsed[0]["meta"]["nested"]["note"],
+        "AWS=[已脱敏:access_key]"
+    );
+}
+
+#[tokio::test]
+async fn regression_sftp_relative_ssh_and_credential_paths_never_downgrade() {
+    let summary = summary_of(
+        "srv-prod",
+        ConnectionKind::Ssh,
+        Environment::Prod,
+        "10.0.1.30:22",
+    );
+    let conn_ref = summary.connection_ref;
+    let ssh_backend = Arc::new(StubSshBackend::new(summary, "deploy"));
+    let caps = mvp_capabilities_with_backends(
+        Arc::new(StubDbBackend::new(summary_of(
+            "d",
+            ConnectionKind::Postgres,
+            Environment::Prod,
+            "127.0.0.1:5432",
+        ))),
+        Arc::new(StubRedisBackend::new(summary_of(
+            "r",
+            ConnectionKind::Redis,
+            Environment::Prod,
+            "127.0.0.1:6379",
+        ))),
+        Arc::clone(&ssh_backend) as Arc<dyn SshBackend>,
+        test_assessors(),
+        MvpCapabilitiesConfig::default(),
+    );
+    let write_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_SFTP_WRITE)
+        .unwrap();
+    let read_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_SFTP_READ)
+        .unwrap();
+    let list_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_SFTP_LIST)
+        .unwrap();
+    let ctx = make_ctx(
+        human_principal(),
+        Some(conn_ref),
+        Environment::Prod,
+        Duration::from_secs(10),
+    );
+
+    // 相对 $HOME 路径写入 .ssh/authorized_keys 与 ./.ssh/authorized_keys 均须判为 L3
+    for rel_write in [
+        ".ssh/authorized_keys",
+        "./.ssh/authorized_keys",
+        ".aws/credentials",
+    ] {
+        assert_eq!(
+            write_cap
+                .assess(
+                    &ctx,
+                    &json!({"path": rel_write, "content": "ssh-ed25519 AAAA"})
+                )
+                .await
+                .level(),
+            RiskLevel::L3,
+            "{rel_write} 写入必须判 L3"
+        );
+    }
+
+    // 相对路径与凭据材料读取均须至少 L1 SensitiveRead
+    for sens_read in [
+        ".ssh/config",
+        ".env.production",
+        ".ssh/id_ecdsa",
+        ".ssh/id_dsa",
+        "/proc/self/environ",
+        ".pgpass",
+        ".netrc",
+        ".git-credentials",
+        ".aws/credentials",
+        ".kube/config",
+        ".docker/config.json",
+    ] {
+        let a = read_cap.assess(&ctx, &json!({"path": sens_read})).await;
+        assert_eq!(a.level(), RiskLevel::L1, "{sens_read} 读取应判 L1");
+        assert!(
+            a.reasons()
+                .iter()
+                .any(|r| r.code() == RiskCode::SensitiveRead)
+        );
+    }
+
+    assert_eq!(
+        list_cap
+            .assess(&ctx, &json!({"path": ".ssh"}))
+            .await
+            .level(),
+        RiskLevel::L1
+    );
+}
+
+#[tokio::test]
+async fn regression_db_query_newline_limit_top_level_limit_rejection_and_rows_affected_mismatch() {
+    let summary = summary_of(
+        "pg-test",
+        ConnectionKind::Postgres,
+        Environment::Test,
+        "127.0.0.1:5432",
+    );
+    let conn_ref = summary.connection_ref;
+    let db = Arc::new(StubDbBackend::new(summary));
+    let cap = DbQueryCapability::new(
+        Arc::clone(&db) as Arc<dyn DbBackend>,
+        test_assessors().sql,
+        DbQueryConfig::default().with_writes_enabled(true),
+    );
+    let ctx = make_ctx(
+        human_principal(),
+        Some(conn_ref),
+        Environment::Test,
+        Duration::from_secs(10),
+    );
+
+    // 1. 含顶层 LIMIT / OFFSET 的 UPDATE / DELETE 与前导括号均拒生成自动回滚 SQL
+    for ineligible in [
+        "DELETE FROM users WHERE id >= 1 LIMIT 1",
+        "UPDATE users SET name = 'x' WHERE id >= 1 LIMIT 1",
+        "DELETE FROM users WHERE id >= 1 ORDER BY id LIMIT 1 OFFSET 0",
+        "(DELETE FROM users WHERE id = 1)",
+    ] {
+        assert!(
+            matches!(
+                analyze_single_table_dml(DbEngine::Mysql, ineligible),
+                SingleTableDml::Ineligible { .. }
+            ),
+            "{ineligible} 必须判为 Ineligible"
+        );
+    }
+
+    // 2. WHERE 尾部含单行注释 `-- comment` 时，预览与写前快照 SQL 必须换行前置 `\nLIMIT`
+    let commented_sql = json!({"sql": "UPDATE users SET name = 'x' WHERE id = 1 -- trailing"});
+    let _ = cap.preview_detailed(&ctx, &commented_sql).await;
+    {
+        let sqls = db.readonly_sqls.lock().unwrap();
+        assert!(
+            sqls.iter().any(|s| s.contains("\nLIMIT ")),
+            "主键锚定查询必须以换行前置 LIMIT：{sqls:?}"
+        );
+    }
+    db.readonly_sqls.lock().unwrap().clear();
+
+    // 3. DELETE 实际 rows_affected == 0（并发已被删）→ 返回空草稿绝不误复活
+    *db.readonly_rows.lock().unwrap() = Some(vec![
+        vec![json!(1), json!("alice")],
+        vec![json!(2), json!("bob")],
+    ]);
+    *db.write_rows_affected.lock().unwrap() = 0;
+    let zero_out = cap
+        .execute(
+            &ctx,
+            json!({"sql": "DELETE FROM users WHERE id IN (1, 2) -- clean"}),
+        )
+        .await
+        .unwrap();
+    let OutputBody::Json { value: zv } = zero_out.body else {
+        panic!("expected json");
+    };
+    assert_eq!(zv["rollback_draft"]["available"], true);
+    assert!(
+        zv["rollback_draft"]["statements"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.readonly_sqls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.contains("\nLIMIT ")),
+        "写前快照查询必须以换行前置 LIMIT"
+    );
+
+    // 4. 写前快照 2 行但实际 rows_affected == 1（并发失配）→ 拒绝盲目生成回滚草稿
+    *db.write_rows_affected.lock().unwrap() = 1;
+    let mismatch_out = cap
+        .execute(&ctx, json!({"sql": "DELETE FROM users WHERE id IN (1, 2)"}))
+        .await
+        .unwrap();
+    let OutputBody::Json { value: mv } = mismatch_out.body else {
+        panic!("expected json");
+    };
+    assert_eq!(mv["rollback_draft"]["available"], false);
+    assert!(
+        mv["rollback_draft"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(ROLLBACK_UNAVAILABLE_PREFIX)
+    );
+    assert!(
+        mv["rollback_draft"]["statements"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn regression_db_edit_rows_skips_zero_affected_delete_to_avoid_resurrection() {
+    let summary = summary_of(
+        "pg-test",
+        ConnectionKind::Postgres,
+        Environment::Test,
+        "127.0.0.1:5432",
+    );
+    let conn_ref = summary.connection_ref;
+    let db = Arc::new(StubDbBackend::new(summary));
+    // 写前快照命中 id=1，但真正 DELETE 时返回 rows_affected = 0（并发已被其他事务删除）
+    *db.write_rows_affected.lock().unwrap() = 0;
+
+    let caps = mvp_capabilities_with_backends(
+        Arc::clone(&db) as Arc<dyn DbBackend>,
+        Arc::new(StubRedisBackend::new(summary_of(
+            "r",
+            ConnectionKind::Redis,
+            Environment::Test,
+            "127.0.0.1:6379",
+        ))),
+        Arc::new(StubSshBackend::new(
+            summary_of("s", ConnectionKind::Ssh, Environment::Test, "127.0.0.1:22"),
+            "ops",
+        )),
+        test_assessors(),
+        MvpCapabilitiesConfig::default(),
+    );
+    let edit_cap = caps
+        .iter()
+        .find(|c| c.spec().id.as_str() == CAP_DB_EDIT_ROWS)
+        .unwrap();
+    let ctx = make_ctx(
+        human_principal(),
+        Some(conn_ref),
+        Environment::Test,
+        Duration::from_secs(10),
+    );
+
+    let out = edit_cap
+        .execute(
+            &ctx,
+            json!({
+                "table": "users",
+                "edits": [{"op": "delete", "primary_key": {"id": 1}}]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.rows_affected, Some(0));
+    let OutputBody::Json { value } = out.body else {
+        panic!("expected json");
+    };
+    assert_eq!(value["rollback_draft"]["available"], true);
+    assert!(
+        value["rollback_draft"]["statements"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "并发已删行（rows_affected == 0）绝不可生成 INSERT 复活草稿"
+    );
 }

@@ -481,8 +481,9 @@ impl DbQueryCapability {
             .map(|c| quote_ident(engine, c))
             .collect::<Vec<_>>()
             .join(", ");
+        // 使用换行前置 LIMIT，防止 WHERE 尾部单行注释（`-- ...` / MySQL `# ...`）吞掉 LIMIT 触发无界扫描。
         let probe_sql = format!(
-            "SELECT {pk_select_cols} FROM {table_sql} WHERE {where_clause} LIMIT {}",
+            "SELECT {pk_select_cols} FROM {table_sql} WHERE {where_clause}\nLIMIT {}",
             sample_limit.saturating_add(1)
         );
         let res = self
@@ -661,8 +662,9 @@ impl DbQueryCapability {
 
         let probe_limit = max_rows.saturating_add(1);
         let table_sql = quote_table_name(engine, schema.as_deref(), &table_schema.name);
+        // 使用换行前置 LIMIT，防止 WHERE 尾部单行注释（`-- ...` / MySQL `# ...`）吞掉 LIMIT 触发无界扫描。
         let snap_sql =
-            format!("SELECT * FROM {table_sql} WHERE {where_clause} LIMIT {probe_limit}");
+            format!("SELECT * FROM {table_sql} WHERE {where_clause}\nLIMIT {probe_limit}");
         let snap_timeout = timeout.min(MAX_EXPLAIN_TIMEOUT);
 
         match self
@@ -697,38 +699,46 @@ impl DbQueryCapability {
         target: ConnectionRef,
         engine: DbEngine,
         pre: PreWriteSnapshot,
+        rows_affected: u64,
         timeout: Duration,
     ) -> RollbackSqlDraft {
         let max_rows = self.config.rollback_max_rows;
         match pre {
             PreWriteSnapshot::Unavailable(draft) => draft,
             PreWriteSnapshot::Captured {
-                is_update: false,
-                schema,
-                table,
-                columns,
-                before_rows,
-            } => build_delete_rollback_draft(
-                engine,
-                schema.as_deref(),
-                &table,
-                &columns,
-                &before_rows,
-                max_rows,
-            ),
-            PreWriteSnapshot::Captured {
-                is_update: true,
+                is_update,
                 schema,
                 table,
                 columns,
                 before_rows,
             } => {
-                if before_rows.is_empty() {
+                // 核对真实受影响行数：实际影响 0 行直接返回空草稿，绝不误复活并发已删行或生成无效回滚。
+                if rows_affected == 0 {
+                    let kind_label = if is_update { "UPDATE" } else { "DELETE" };
                     return RollbackSqlDraft::generated(
-                        "本次 UPDATE 未影响任何行，无需回滚 SQL",
+                        format!("本次 {kind_label} 实际影响 0 行，无需回滚 SQL"),
                         Vec::new(),
                     );
                 }
+                // 写前快照行数与真实受影响行数不一致：说明执行窗口期发生并发增删，拒绝盲目生成可能误伤无关行的回滚草稿。
+                if rows_affected != before_rows.len() as u64 {
+                    return RollbackSqlDraft::unavailable(format!(
+                        "写前快照行数（{} 行）与实际受影响行数（{rows_affected} 行）不一致（可能存在并发修改），已中止生成以防误覆盖或误复活无关行",
+                        before_rows.len()
+                    ));
+                }
+
+                if !is_update {
+                    return build_delete_rollback_draft(
+                        engine,
+                        schema.as_deref(),
+                        &table,
+                        &columns,
+                        &before_rows,
+                        max_rows,
+                    );
+                }
+
                 let pk_cols = table.primary_key.clone();
                 let mut pk_indices = Vec::with_capacity(pk_cols.len());
                 for pk in &pk_cols {
@@ -1059,7 +1069,13 @@ impl Capability for DbQueryCapability {
             .map_err(CapError::from)?;
 
             let rollback_draft = self
-                .finalize_rollback_draft(target, engine, pre_snapshot, ctx.remaining())
+                .finalize_rollback_draft(
+                    target,
+                    engine,
+                    pre_snapshot,
+                    write_res.rows_affected,
+                    ctx.remaining(),
+                )
                 .await;
 
             let value = json!({

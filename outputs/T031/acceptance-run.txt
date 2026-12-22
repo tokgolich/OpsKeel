@@ -39,9 +39,20 @@
 3. `cargo clippy --workspace --all-targets -- -D warnings`
    - 结果：PASS（exit code 0，0 warnings，0 errors）
 4. `cargo test --workspace`
-   - 结果：PASS（总计 `421 passed; 0 failed; 3 ignored`，其中 3 个 ignored 均为 `opskeel-conn` 需外部 Docker 沙箱容器的既有测试）
-   - `opskeel-caps` 专项明细（`39 passed; 0 failed; 0 ignored`）：
-     - 单元测试（`src/lib.rs`）：`30 passed; 0 failed`（含原有 16 项 + 新增 14 项：`diff`、`rollback`、`import` RFC 4180 CSV、`risk`、`sql_guard` 单表分析及全量 15 项 MVP 能力单测）
-     - 端到端集成测试 `tests/mvp_caps_e2e.rs`：`5 passed; 0 failed`（真实本地 SQLite 写库与非生产事务试跑零副作用、回滚 SQL 并发值校验阻断盲目覆盖与无冲突精准恢复、无主键/多表/无 WHERE/超行数上限明确不可生成标注、`db.edit_rows` 单/复合主键编辑与 `DELETE` 回滚 `WHERE NOT EXISTS` 护栏、`db.export` 流式脱敏与 `db.import` SQL/JSON/CSV 闭环、Redis `decode_value` 级联解码与 `KEYS` 改写、本地文件系统驱动 SSH/SFTP 与 unified diff 预览）
+   - 结果：PASS（总计 `428 passed; 0 failed; 3 ignored`，其中 3 个 ignored 均为 `opskeel-conn` 需外部 Docker 沙箱容器的既有测试）
+   - `opskeel-caps` 专项明细（`46 passed; 0 failed; 0 ignored`）：
+     - 单元测试（`src/lib.rs`）：`36 passed; 0 failed`（含原有 16 项 + 新增 20 项：`diff`、`rollback` 含 MySQL `FROM DUAL`、`path_risk` 相对 `.ssh`/凭据路径、`import` RFC 4180 CSV、`risk`、`sql_guard` 单表分析与顶层 `LIMIT`/`OFFSET` 拦截、全量 15 项 MVP 能力及针对 Review #95 的全部 7 项回归测试）
+     - 端到端集成测试 `tests/mvp_caps_e2e.rs`：`6 passed; 0 failed`（真实本地 SQLite 写库与非生产事务试跑零副作用、回滚 SQL 并发值校验阻断盲目覆盖与无冲突精准恢复、无主键/多表/无 WHERE/超行数上限明确不可生成标注、`db.edit_rows` 单/复合主键编辑与 `DELETE` 回滚 `WHERE NOT EXISTS` 护栏、SQLite 触发器场景下 `db.edit_rows` 写后真实快照与 0 行过滤、`db.export` 流式脱敏与 `db.import` SQL/JSON/CSV 闭环、Redis `decode_value` 级联解码与 `KEYS` 改写、本地文件系统驱动 SSH/SFTP 与 unified diff 预览）
      - 既有集成测试 `tests/sqlite_caps_e2e.rs`：`4 passed; 0 failed`（100% 向后兼容零回归）
    - 下游全仓零回归：`opskeel-dispatch`（9 unit + 19 contract_acceptance）、`opskeel-agent`（12 unit + 14 e2e + 2 doctest）、`opskeel-mcp`（7 unit + 6 e2e）、`opskeel-cli`（7 unit + 5 e2e）、`opskeel-app`（13 unit）全部 100% 通过。
+
+## 4. Review #95 缺陷闭环记录
+
+1. `ssh.exec`：`compose_exec_command` 改用 POSIX 分组 `cd -- '<dir>' && {\n<cmd>\n}` 防 `;`/`||`/注释逃逸；`assess()` 纳入组合命令与 `workdir` 系统/敏感目录只升不降抬升。
+2. `db.export`：`redact_sensitive_string` 升级为子串级清洗（PEM 私钥块、内嵌 JWT、AWS/阿里云 AK、带口令 DSN），`redact_export_value` 递归处理 `Value::Object` / `Value::Array`；`schema` 拒绝控制字符与换行并 `.trim()`。
+3. `sftp.*` / `path_risk.rs`：按路径段规范化匹配对齐 `opskeel-risk/src/paths.rs`，覆盖相对 `.ssh/authorized_keys`（L3）、`.ssh/config`、`.env.*`、`id_ecdsa`/`id_dsa`、`/proc/self/environ`、`.pgpass`/`.netrc`/`.git-credentials`/`.aws/credentials`/`.kube/config`/`.docker/config.json`（L1）。
+4. `rollback.rs`：MySQL `DELETE` 回滚草稿补齐 `FROM DUAL`（`SELECT ... FROM DUAL WHERE NOT EXISTS (...)`），SQLite/PostgreSQL 保持无 `FROM DUAL`。
+5. `query.rs`：`build_pk_pinned_sample_select` 与 `capture_pre_write_snapshot` 改为 `\nLIMIT` 防止尾部 `--`/`#` 注释吞掉 `LIMIT`。
+6. `sql_guard.rs` & `query.rs`：顶层 `LIMIT`/`OFFSET`/`FETCH` 与前导括号直判 `Ineligible`；`finalize_rollback_draft` 校验 `rows_affected == 0` 返回空草稿、与写前快照行数不一致返回不可自动生成。
+7. `edit_rows.rs`：`execute()` 仅对 `rows_affected > 0` 的行生成草稿防并发误复活，并对已生效 `Update` 写后调用 `snapshot_rows_by_pk` 读取落库真实快照（兼容触发器/类型转换/默认值）。
+8. `redis.command`：通配符 `DEL`/`UNLINK` 预览文案显式注明 Redis 原生命令不展开通配符，下方为 `SCAN` 抽样参考；`import.rs`/`edit_rows.rs` 同步补齐 `schema` 控制字符校验与 `.trim()`。

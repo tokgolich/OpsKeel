@@ -1024,10 +1024,27 @@ pub(crate) fn analyze_single_table_dml(engine: DbEngine, sql: &str) -> SingleTab
         };
     }
 
+    // 顶层含 LIMIT / OFFSET / FETCH 时，写前按 WHERE 快照的行集无法与实际被截断更新/删除的行一一对应，
+    // 必须拒绝自动生成回滚 SQL（防止为未修改或未删除的行误生成复活草稿）。
+    if has_top_level_limit_or_fetch_or_offset(&tokens) {
+        return SingleTableDml::Ineligible {
+            reason: "包含顶层 LIMIT / OFFSET / FETCH 子句，快照行与实际受影响行无法保证一一对应"
+                .into(),
+        };
+    }
+
     let stripped = strip_leading_ws_and_comments(engine, stmt);
+    let upper = stripped.to_ascii_uppercase();
     match first {
-        "UPDATE" => analyze_single_table_update(engine, stripped, &tokens),
-        "DELETE" => analyze_single_table_delete(engine, stripped, &tokens),
+        "UPDATE" if starts_with_sql_word(&upper, "UPDATE") => {
+            analyze_single_table_update(engine, stripped, &tokens)
+        }
+        "DELETE" if starts_with_sql_word(&upper, "DELETE") => {
+            analyze_single_table_delete(engine, stripped, &tokens)
+        }
+        "UPDATE" | "DELETE" => SingleTableDml::Ineligible {
+            reason: "语句包含前导括号等非标准单表 DML 形态，不支持自动生成回滚 SQL".into(),
+        },
         "INSERT" | "REPLACE" | "MERGE" | "UPSERT" => SingleTableDml::Ineligible {
             reason: format!("{first} 插入/合并语句可能依赖自增键或触发器，不支持自动生成回滚 SQL"),
         },

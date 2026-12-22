@@ -224,10 +224,13 @@ fn parse_params(params: &Value) -> Result<DbExportParams, String> {
             return Err("table_name 不得包含控制字符或换行".into());
         }
     }
-    if let Some(sc) = parsed.schema.as_deref()
-        && sc.trim().is_empty()
-    {
-        return Err("schema 不能为空白字符串".into());
+    if let Some(sc) = parsed.schema.as_deref() {
+        if sc.trim().is_empty() {
+            return Err("schema 不能为空白字符串".into());
+        }
+        if sc.contains('\0') || sc.contains('\n') || sc.contains('\r') {
+            return Err("schema 不得包含控制字符或换行".into());
+        }
     }
     if parsed.max_rows == Some(0) {
         return Err("max_rows 必须大于 0".into());
@@ -257,8 +260,8 @@ fn is_sensitive_column(col_name: &str, extra_cols: &[String]) -> bool {
         .any(|pat| lower.contains(pat))
 }
 
-/// 依据契约 §10 对敏感列与字符串中的凭据/私钥/JWT/云 AK 模式执行脱敏。
-fn redact_export_value(value: &Value, is_sensitive_col: bool) -> Value {
+/// 依据契约 §10 对敏感列、嵌套 JSON 对象/数组以及字符串中任意内嵌凭据（私钥/JWT/云 AK/带口令 DSN）执行递归与子串级脱敏。
+fn redact_export_value(value: &Value, is_sensitive_col: bool, extra_cols: &[String]) -> Value {
     if is_sensitive_col {
         return if value.is_null() {
             Value::Null
@@ -268,57 +271,200 @@ fn redact_export_value(value: &Value, is_sensitive_col: bool) -> Value {
     }
     match value {
         Value::String(s) => Value::String(redact_sensitive_string(s)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| redact_export_value(item, false, extra_cols))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut redacted = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let child_sensitive = is_sensitive_column(k, extra_cols);
+                redacted.insert(
+                    k.clone(),
+                    redact_export_value(v, child_sensitive, extra_cols),
+                );
+            }
+            Value::Object(redacted)
+        }
         other => other.clone(),
     }
 }
 
+/// 子串级凭据清洗：支持任意正文内嵌的 PEM 私钥块、JWT（如 `Bearer eyJ...`）、云厂商 AK（`AKIA...`/`ASIA...`/`LTAI...`）及带口令 DSN。
 fn redact_sensitive_string(s: &str) -> String {
-    if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----") {
-        return "[已脱敏:private_key]".into();
-    }
-    if looks_like_jwt(s.trim()) {
-        return "[已脱敏:jwt]".into();
-    }
-    if looks_like_cloud_ak(s.trim()) {
-        return "[已脱敏:access_key]".into();
-    }
-    s.to_owned()
+    let step1 = redact_pem_private_keys(s);
+    let step2 = redact_embedded_jwts(&step1);
+    let step3 = redact_embedded_cloud_aks(&step2);
+    redact_embedded_dsn_passwords(&step3)
 }
 
-fn looks_like_jwt(s: &str) -> bool {
-    if !s.starts_with("eyJ") || s.len() < 30 {
-        return false;
+fn redact_pem_private_keys(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(begin_pos) = rest.find("-----BEGIN ") {
+        let after_begin = &rest[begin_pos..];
+        let Some(header_end_rel) = after_begin.find("-----") else {
+            break;
+        };
+        let search_second = &after_begin[header_end_rel + 5..];
+        let Some(close_rel) = search_second.find("-----") else {
+            out.push_str(&rest[..begin_pos + 11]);
+            rest = &rest[begin_pos + 11..];
+            continue;
+        };
+        let header_inner = &search_second[..close_rel];
+        if !header_inner.to_ascii_uppercase().contains("PRIVATE KEY") {
+            let advance = begin_pos + 11;
+            out.push_str(&rest[..advance]);
+            rest = &rest[advance..];
+            continue;
+        }
+        out.push_str(&rest[..begin_pos]);
+        out.push_str("[已脱敏:private_key]");
+        let after_header = &search_second[close_rel + 5..];
+        if let Some(end_marker) = after_header.find("-----END ") {
+            let after_end_prefix = &after_header[end_marker + 9..];
+            if let Some(end_close) = after_end_prefix.find("-----") {
+                rest = &after_end_prefix[end_close + 5..];
+                continue;
+            }
+        }
+        return out;
     }
-    let mut parts = s.split('.');
-    let (Some(a), Some(b), Some(c), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    let is_b64url = |seg: &str| {
-        seg.len() >= 8
-            && seg
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || ch == b'-' || ch == b'_')
-    };
-    is_b64url(a) && is_b64url(b) && is_b64url(c)
+    out.push_str(rest);
+    out
 }
 
-fn looks_like_cloud_ak(s: &str) -> bool {
-    if (s.starts_with("AKIA") || s.starts_with("ASIA"))
-        && s.len() == 20
-        && s.bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    {
-        return true;
+fn is_b64url_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'-' || b == b'_'
+}
+
+fn redact_embedded_jwts(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        if i + 3 <= len
+            && &bytes[i..i + 3] == b"eyJ"
+            && (i == 0 || !is_b64url_byte(bytes[i - 1]))
+            && let Some(end) = match_jwt_span(bytes, i)
+        {
+            out.push_str("[已脱敏:jwt]");
+            i = end;
+            continue;
+        }
+        let ch = s[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    if s.starts_with("LTAI")
-        && (16..=32).contains(&s.len())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return true;
+    out
+}
+
+fn match_jwt_span(bytes: &[u8], start: usize) -> Option<usize> {
+    let len = bytes.len();
+    let mut i = start;
+    let s1_start = i;
+    while i < len && is_b64url_byte(bytes[i]) {
+        i += 1;
     }
-    false
+    if i - s1_start < 8 || bytes.get(i) != Some(&b'.') {
+        return None;
+    }
+    i += 1;
+    let s2_start = i;
+    while i < len && is_b64url_byte(bytes[i]) {
+        i += 1;
+    }
+    if i - s2_start < 8 || bytes.get(i) != Some(&b'.') {
+        return None;
+    }
+    i += 1;
+    let s3_start = i;
+    while i < len && is_b64url_byte(bytes[i]) {
+        i += 1;
+    }
+    if i - s3_start < 8 {
+        return None;
+    }
+    if i < len && bytes[i] == b'.' {
+        return None;
+    }
+    Some(i)
+}
+
+fn redact_embedded_cloud_aks(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0usize;
+
+    while i < len {
+        let left_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if left_boundary && i + 4 <= len {
+            let prefix = &bytes[i..i + 4];
+            if (prefix == b"AKIA" || prefix == b"ASIA") && i + 20 <= len {
+                let cand = &bytes[i..i + 20];
+                let right_boundary = i + 20 == len || !bytes[i + 20].is_ascii_alphanumeric();
+                if right_boundary
+                    && cand
+                        .iter()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                {
+                    out.push_str("[已脱敏:access_key]");
+                    i += 20;
+                    continue;
+                }
+            }
+            if prefix == b"LTAI" {
+                let mut end = i + 4;
+                while end < len && bytes[end].is_ascii_alphanumeric() {
+                    end += 1;
+                }
+                let span_len = end - i;
+                if (16..=32).contains(&span_len) {
+                    out.push_str("[已脱敏:access_key]");
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        let ch = s[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_embedded_dsn_passwords(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme_start = scheme_pos + 3;
+        let tail = &rest[after_scheme_start..];
+        let seg_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | ',' | ';'))
+            .unwrap_or(tail.len());
+        let authority_and_path = &tail[..seg_end];
+        if let Some(at_pos) = authority_and_path.rfind('@') {
+            let userinfo = &authority_and_path[..at_pos];
+            if let Some(colon_pos) = userinfo.find(':')
+                && !userinfo[colon_pos + 1..].is_empty()
+            {
+                out.push_str(&rest[..after_scheme_start + colon_pos + 1]);
+                out.push_str("[已脱敏:password]");
+                rest = &rest[after_scheme_start + at_pos..];
+                continue;
+            }
+        }
+        out.push_str(&rest[..after_scheme_start]);
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn format_csv_cell(val: &Value) -> String {
@@ -526,7 +672,7 @@ impl Capability for DbExportCapability {
         let table_sql = parsed
             .table_name
             .as_deref()
-            .map(|t| quote_table_name(engine, parsed.schema.as_deref(), t.trim()))
+            .map(|t| quote_table_name(engine, parsed.schema.as_deref().map(str::trim), t.trim()))
             .unwrap_or_default();
         let mut cols_sql = String::new();
 
@@ -599,7 +745,7 @@ impl Capability for DbExportCapability {
                     .map(|(i, v)| {
                         if should_redact {
                             let is_sens = sensitive_mask.get(i).copied().unwrap_or(false);
-                            redact_export_value(v, is_sens)
+                            redact_export_value(v, is_sens, &parsed.extra_sensitive_columns)
                         } else {
                             v.clone()
                         }

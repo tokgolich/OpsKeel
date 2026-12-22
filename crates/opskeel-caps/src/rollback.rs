@@ -267,8 +267,13 @@ pub(crate) fn build_delete_rollback_draft(
             }
         }
         // 使用 WHERE NOT EXISTS 按主键校验并发冲突：若同主键已被并发重新插入，则插入 0 行不覆盖新数据。
+        // MySQL 要求 SELECT 后跟 WHERE 前必须有 FROM DUAL（否则报 ERROR 1064）；SQLite / PostgreSQL 无需 FROM DUAL。
+        let select_from = match engine {
+            DbEngine::Mysql => " FROM DUAL",
+            DbEngine::Sqlite | DbEngine::Postgres => "",
+        };
         statements.push(format!(
-            "INSERT INTO {table_sql} ({cols_sql}) SELECT {} WHERE NOT EXISTS (SELECT 1 FROM {table_sql} WHERE {});",
+            "INSERT INTO {table_sql} ({cols_sql}) SELECT {}{select_from} WHERE NOT EXISTS (SELECT 1 FROM {table_sql} WHERE {});",
             literals.join(", "),
             pk_preds.join(" AND ")
         ));
@@ -381,7 +386,15 @@ mod tests {
         assert_eq!(draft.statements.len(), 1);
         assert_eq!(
             draft.statements[0],
-            "INSERT INTO `shop`.`users` (`id`, `role`, `note`) SELECT 7, 'admin', NULL WHERE NOT EXISTS (SELECT 1 FROM `shop`.`users` WHERE `id` = 7);"
+            "INSERT INTO `shop`.`users` (`id`, `role`, `note`) SELECT 7, 'admin', NULL FROM DUAL WHERE NOT EXISTS (SELECT 1 FROM `shop`.`users` WHERE `id` = 7);"
+        );
+
+        let pg_draft =
+            build_delete_rollback_draft(DbEngine::Postgres, None, &table, &cols, &before, 200);
+        assert!(pg_draft.available);
+        assert_eq!(
+            pg_draft.statements[0],
+            "INSERT INTO \"users\" (\"id\", \"role\", \"note\") SELECT 7, 'admin', NULL WHERE NOT EXISTS (SELECT 1 FROM \"users\" WHERE \"id\" = 7);"
         );
     }
 

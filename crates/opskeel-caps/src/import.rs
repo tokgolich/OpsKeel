@@ -178,6 +178,7 @@ impl DbImportCapability {
             .unwrap_or(self.config.default_max_statements)
             .min(self.config.hard_max_statements);
 
+        let trimmed_schema = parsed.schema.as_deref().map(str::trim);
         let statements = match parsed.format {
             ImportFormat::Sql => parse_sql_import(engine, &parsed.content, limit)?,
             ImportFormat::Json => {
@@ -188,11 +189,11 @@ impl DbImportCapability {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "JSON 导入必须提供目标表名 table".to_owned())?;
                 let table_schema = self
-                    .lookup_table(target, parsed.schema.as_deref(), table_name)
+                    .lookup_table(target, trimmed_schema, table_name)
                     .await?;
                 parse_json_import(
                     engine,
-                    parsed.schema.as_deref(),
+                    trimmed_schema,
                     &table_schema,
                     &parsed.content,
                     limit,
@@ -206,11 +207,11 @@ impl DbImportCapability {
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| "CSV 导入必须提供目标表名 table".to_owned())?;
                 let table_schema = self
-                    .lookup_table(target, parsed.schema.as_deref(), table_name)
+                    .lookup_table(target, trimmed_schema, table_name)
                     .await?;
                 parse_csv_import(
                     engine,
-                    parsed.schema.as_deref(),
+                    trimmed_schema,
                     &table_schema,
                     &parsed.content,
                     limit,
@@ -278,10 +279,13 @@ fn parse_params(params: &Value, max_bytes: usize) -> Result<DbImportParams, Stri
             parsed.content.len()
         ));
     }
-    if let Some(sc) = parsed.schema.as_deref()
-        && sc.trim().is_empty()
-    {
-        return Err("schema 不能为空白字符串".into());
+    if let Some(sc) = parsed.schema.as_deref() {
+        if sc.trim().is_empty() {
+            return Err("schema 不能为空白字符串".into());
+        }
+        if sc.contains('\0') || sc.contains('\n') || sc.contains('\r') {
+            return Err("schema 不得包含控制字符或换行".into());
+        }
     }
     if matches!(parsed.format, ImportFormat::Json | ImportFormat::Csv)
         && parsed

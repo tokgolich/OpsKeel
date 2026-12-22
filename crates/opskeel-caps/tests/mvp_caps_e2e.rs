@@ -1544,3 +1544,92 @@ fn export_and_import_parameter_schemas_validate_enum_and_required_fields() {
     assert!(edit_schema["properties"]["table"].is_object());
     assert!(edit_schema["properties"]["edits"].is_object());
 }
+
+#[tokio::test]
+async fn sqlite_e2e_edit_rows_uses_post_write_db_snapshot_for_trigger_modified_values() {
+    let guard = TempDirGuard::new("edit-trigger");
+    let db_path = guard.path("trigger.sqlite");
+    seed_mvp_sqlite(&db_path).await;
+
+    // 挂一个真实 SQLite AFTER UPDATE 触发器：把 note 改写为 'stamped_by_trigger'，
+    // 用于验证 db.edit_rows 写后读取数据库真实快照生成并发校验条件而非盲信内存模拟值。
+    let opts = SqliteConnectOptions::new().filename(&db_path);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await
+        .expect("open fixture");
+    sqlx::query(
+        "CREATE TRIGGER trg_users_stamp AFTER UPDATE OF role ON users \
+         BEGIN UPDATE users SET note = 'stamped_by_trigger' WHERE id = NEW.id; END;",
+    )
+    .execute(&pool)
+    .await
+    .expect("create trigger");
+    pool.close().await;
+
+    let conn_ref = ConnectionRef::generate();
+    let manager = Arc::new(DbConnectionManager::from_local_sqlite(
+        [LocalSqliteEntry::new(
+            conn_ref,
+            "trigger-test",
+            Environment::Test,
+            &db_path,
+        )],
+        DbPoolConfig::default(),
+    ));
+    let edit_cap = DbEditRowsCapability::new(
+        Arc::clone(&manager) as Arc<dyn DbBackend>,
+        e2e_assessors().sql,
+        DbEditRowsConfig::default(),
+    );
+    let query_cap = DbQueryCapability::new(
+        Arc::clone(&manager) as Arc<dyn DbBackend>,
+        e2e_assessors().sql,
+        DbQueryConfig::default().with_writes_enabled(true),
+    );
+    let ctx = make_ctx(
+        human(),
+        Some(conn_ref),
+        Environment::Test,
+        Duration::from_secs(10),
+    );
+
+    // 1. 仅编辑 role，触发器自动修改 note；此外夹带一条不存在主键（id=999）的 DELETE 应被 rows_affected==0 过滤
+    let out = edit_cap
+        .execute(
+            &ctx,
+            json!({
+                "table": "users",
+                "edits": [
+                    {"op": "update", "primary_key": {"id": 2}, "values": {"role": "ops"}},
+                    {"op": "delete", "primary_key": {"id": 999}}
+                ]
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.rows_affected, Some(1));
+    let OutputBody::Json { value } = out.body else {
+        panic!("expected json");
+    };
+    let stmts = value["rollback_draft"]["statements"].as_array().unwrap();
+    assert_eq!(stmts.len(), 1, "id=999 影响 0 行，不得为其生成回滚 SQL");
+    let rb_sql = stmts[0].as_str().unwrap();
+    // 并发校验条件必须包含触发器实际写入的 'stamped_by_trigger'，且 SET 恢复旧值 'team-a'
+    assert!(
+        rb_sql.contains("\"note\" = 'stamped_by_trigger'"),
+        "回滚草稿必须使用写后数据库真实值：{rb_sql}"
+    );
+    assert!(rb_sql.contains("\"note\" = 'team-a'"));
+    assert!(rb_sql.contains("\"role\" = 'member'"));
+
+    // 2. 执行该回滚草稿能够精准命中并恢复（rows_affected == 1）
+    let rb_exec = query_cap
+        .execute(&ctx, json!({"sql": rb_sql}))
+        .await
+        .unwrap();
+    assert_eq!(rb_exec.rows_affected, Some(1));
+
+    manager.close().await;
+}

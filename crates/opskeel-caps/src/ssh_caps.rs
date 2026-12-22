@@ -19,11 +19,16 @@ use opskeel_conn::{
 };
 use opskeel_core::{
     CapError, Capability, CapabilityId, CapabilitySpec, ConnectionRef, Domain, Effect, InvokeCtx,
-    JsonSchema, Output, OutputBody, Preview, PreviewDetail, ResultKind, RiskAssessment, Value,
+    JsonSchema, Output, OutputBody, Preview, PreviewDetail, ResultKind, RiskAssessment, RiskCode,
+    RiskLevel, RiskReason, Value,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::backend::SshBackend;
+use crate::path_risk::{
+    PathKind, PathReadSensitivity, classify_path_kind, display_normalized_path,
+    path_read_sensitivity,
+};
 use crate::risk::{ShellRiskAssessor, parse_failed_assessment};
 
 /// `ssh.exec` 能力 ID。
@@ -156,9 +161,86 @@ fn parse_exec_params(params: &Value) -> Result<SshExecParams, String> {
 
 fn compose_exec_command(command: &str, workdir: Option<&str>) -> String {
     match workdir.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(dir) => format!("cd -- {} && {command}", posix_single_quote(dir)),
+        // 使用 POSIX 命令分组 `{ \n...\n }`，确保 `cd` 失败时即使 command 含 `;` / `||` / 换行 / 尾部注释，
+        // 后半段也绝不会在错误的 `$HOME` 目录继续执行。
+        Some(dir) => format!("cd -- {} && {{\n{command}\n}}", posix_single_quote(dir)),
         None => command.to_owned(),
     }
+}
+
+/// 将 `workdir` 的目录风险纳入综合评估（只升不降）：
+/// - 同时评估原始命令与组合后完整命令取更高风险；
+/// - 若 `workdir` 位于根/系统关键/凭据/敏感目录，按命令本身性质向上抬升（防相对路径绕过）。
+fn apply_workdir_risk(mut assessment: RiskAssessment, workdir: &str) -> RiskAssessment {
+    let norm = display_normalized_path(workdir);
+    let kind = classify_path_kind(workdir);
+    let sensitivity = path_read_sensitivity(workdir);
+
+    let is_critical_dir = matches!(
+        kind,
+        PathKind::Root | PathKind::SystemCritical | PathKind::CredentialDir | PathKind::Device
+    );
+    let has_recursive_delete = assessment.reasons().iter().any(|r| {
+        matches!(
+            r.code(),
+            RiskCode::RecursiveDelete | RiskCode::SystemPathDelete
+        )
+    });
+
+    if is_critical_dir {
+        if has_recursive_delete {
+            assessment.raise_to(
+                RiskLevel::L4,
+                RiskReason::new(
+                    RiskCode::SystemPathDelete,
+                    format!("在系统或敏感工作目录 '{norm}' 中执行递归删除"),
+                ),
+            );
+        } else if assessment.level() >= RiskLevel::L2 {
+            assessment.raise_to(
+                RiskLevel::L3,
+                RiskReason::new(
+                    RiskCode::FileWrite,
+                    format!("在系统或敏感工作目录 '{norm}' 中执行写或变更操作"),
+                ),
+            );
+        } else {
+            assessment.raise_to(
+                RiskLevel::L1,
+                RiskReason::new(
+                    RiskCode::SensitiveRead,
+                    format!("在系统或敏感工作目录 '{norm}' 中执行命令"),
+                ),
+            );
+        }
+    } else if sensitivity != PathReadSensitivity::Normal {
+        assessment.raise_to(
+            RiskLevel::L1,
+            RiskReason::new(
+                RiskCode::SensitiveRead,
+                format!("工作目录位于敏感路径 '{norm}'"),
+            ),
+        );
+    }
+
+    assessment
+}
+
+fn merge_higher_assessment(mut base: RiskAssessment, other: RiskAssessment) -> RiskAssessment {
+    if other.level() > base.level() || other.parsed() != opskeel_core::ParseOutcome::Parsed {
+        for reason in other.reasons() {
+            if !base.reasons().iter().any(|r| r.code() == reason.code()) {
+                base.raise_to(other.level(), reason.clone());
+            }
+        }
+        if other.level() > base.level() {
+            base.raise_to(
+                other.level(),
+                RiskReason::new(RiskCode::DynamicCode, "组合命令评估风险高于原始子命令"),
+            );
+        }
+    }
+    base
 }
 
 #[async_trait]
@@ -179,8 +261,20 @@ impl Capability for SshExecCapability {
             return parse_failed_assessment(format!("ssh.exec {err}"));
         }
 
-        // 评估原始命令文本（若 workdir 传入，仍由参数校验确保无注入，保持原始命令精确分级）
-        self.assessor.assess_shell(&parsed.command)
+        let base_assessment = self.assessor.assess_shell(&parsed.command);
+        if let Some(dir) = parsed
+            .workdir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let full_cmd = compose_exec_command(&parsed.command, Some(dir));
+            let combined_assessment = self.assessor.assess_shell(&full_cmd);
+            let merged = merge_higher_assessment(base_assessment, combined_assessment);
+            apply_workdir_risk(merged, dir)
+        } else {
+            base_assessment
+        }
     }
 
     async fn preview(&self, ctx: &InvokeCtx, params: &Value) -> Option<Preview> {

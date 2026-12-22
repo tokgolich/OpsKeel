@@ -759,7 +759,9 @@ impl Capability for RedisCommandCapability {
                     ""
                 };
                 return Some(Preview {
-                    summary: format!("{cmd_upper} 预计匹配 {matched_total} 个键{trunc_note}"),
+                    summary: format!(
+                        "{cmd_upper} 按通配模式 SCAN 抽样匹配 {matched_total} 个键{trunc_note}（注意：Redis 原生 {cmd_upper} 不展开通配符，执行时仅作用于字面键名）"
+                    ),
                     affected: Some(matched_total),
                     detail: PreviewDetail::KeySample {
                         matched: matched_total,
