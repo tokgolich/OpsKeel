@@ -31,6 +31,39 @@ pub const CAP_META_UNKNOWN: &str = "meta.unknown";
 /// 人工修改连接环境标签在审计日志中记录的保留 ID（ADR-001 §2.2）。
 pub const CAP_META_SET_ENVIRONMENT: &str = "meta.set_environment";
 
+/// 人工导入老工具连接配置在审计日志中记录的保留 ID（ADR-002 §2.3）。
+pub const CAP_META_IMPORT_LEGACY: &str = "meta.import_legacy";
+
+/// SQL 事务会话操作审计保留 ID。
+pub const CAP_SESSION_DB_OPEN: &str = "session.db_open";
+/// SQL 事务会话事务控制（BEGIN / COMMIT / ROLLBACK / SAVEPOINT）审计保留 ID。
+pub const CAP_SESSION_DB_TX: &str = "session.db_tx";
+/// SQL 事务会话内只读查询审计保留 ID。
+pub const CAP_SESSION_DB_QUERY: &str = "session.db_query";
+/// SQL 事务会话内受控写执行审计保留 ID。
+pub const CAP_SESSION_DB_EXECUTE: &str = "session.db_execute";
+/// SQL 事务会话关闭/取消审计保留 ID。
+pub const CAP_SESSION_DB_CLOSE: &str = "session.db_close";
+
+/// PTY 交互终端建连审计保留 ID。
+pub const CAP_SESSION_PTY_OPEN: &str = "session.pty_open";
+/// PTY 交互终端写入/缩放控制审计保留 ID（拦截自动主体时留痕）。
+pub const CAP_SESSION_PTY_WRITE: &str = "session.pty_write";
+/// PTY 交互终端单向脱敏截屏送 AI 审计保留 ID（ADR-002 §2.2）。
+pub const CAP_SESSION_PTY_CAPTURE_AI: &str = "session.pty_capture_ai";
+/// PTY 交互终端关闭审计保留 ID。
+pub const CAP_SESSION_PTY_CLOSE: &str = "session.pty_close";
+
+/// SSH 端口转发隧道开启审计保留 ID。
+pub const CAP_SESSION_TUNNEL_OPEN: &str = "session.tunnel_open";
+/// SSH 端口转发隧道关闭/列举审计保留 ID。
+pub const CAP_SESSION_TUNNEL_CLOSE: &str = "session.tunnel_close";
+
+/// 受控日志流开启审计保留 ID。
+pub const CAP_SESSION_STREAM_OPEN: &str = "session.stream_open";
+/// 受控日志流关闭审计保留 ID。
+pub const CAP_SESSION_STREAM_CLOSE: &str = "session.stream_close";
+
 /// `meta.audit_search` 默认超时。
 pub const DEFAULT_AUDIT_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 

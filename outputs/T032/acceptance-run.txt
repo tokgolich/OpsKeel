@@ -1,0 +1,59 @@
+# T032 验收实跑摘要（opskeel-dispatch 双通道受控会话管辖与全量能力合龙）
+
+- 日期：2026-12-22
+- 分支：`agent/antigravity/T032`（基于 `main` `87e3048`）
+- 负责 Agent：`antigravity`（swarm: `dispatch-mvp-dev`）
+- 变更范围：`crates/opskeel-dispatch/`、`outputs/T032/acceptance-run.txt`、`tasks/T032-dispatch-sessions-full.md`（仅追加进度记录，未勾选验收复选框）、`Cargo.lock`（仅同步 `opskeel-dispatch` `[dev-dependencies]` 复用 workspace 已锁定的 `russh` 与 `russh-sftp` 两条依赖边，零新增第三方 crate）
+
+## 1. 核心交付内容
+
+1. **零冲突双档能力装配与三域风险适配器合龙**：
+   - 新增 `CapabilityBundle { AlphaReadOnly, MvpFull }`（T032 阶段默认 `AlphaReadOnly` 确保下游 `opskeel-mcp`/`cli` 既有测试零冲突），提供 `DispatcherConfig::alpha_readonly()` 与 `DispatcherConfig::mvp()`，扩展 `mvp_caps`、`redis_pool`、`ssh_config`、`recordings_dir`、`session_config`；
+   - 新增 `OpskeelShellRiskAssessor`、`OpskeelRedisRiskAssessor` 与 `opskeel_risk_assessors()` 组合 `RiskAssessors`，在 `MvpFull` 档位一键注册全部 15 项 MVP 能力（`db.*` 7 项、`redis.*` 3 项、`ssh.*` 2 项、`sftp.*` 3 项）+ `meta.audit_search` = 16 项能力；
+   - 原有 `opskeel-dispatch` alpha 专用测试显式切换为 `DispatcherConfig::alpha_readonly()`，为 T033 切换默认档位做好零回归准备；
+   - 更新/删除连接、轮换/删除凭据及修改环境标签时，按安全顺序**先回滚并关闭绑定该连接的全部活跃会话，再失效缓存连接池**，避免连接池关闭死锁与旧凭据残留。
+2. **上游安全门面补齐（绝不暴露 `ResolvedConnection` 或明文凭据）**：
+   - 老工具连接导入门面（接入 T026 `opskeel_vault::importers`）：支持 Navicat `.ncx` / DBeaver `data-sources.json` / Xshell `.xsh` / SecureCRT `.ini` / Termius JSON 预览（按规则预标、默认 `Environment::Unknown`）与正式导入（**无条件强制 `Principal::Human`**，非人工一律硬拒并落 `meta.import_legacy` 审计，返回值与审计绝不泄露原文件密码/私钥）；
+   - 审计锚点与会话完整性门面（接入 T007 & T027 `opskeel_audit`）：同审计库文件共存 `SessionAuditStore`（独立只追加 `session_audit_events` 表），暴露 `export_audit_anchor` / `verify_audit_anchor` / `verify_audit_against_anchor` / `search_session_audit` / `check_session_integrity` / `check_single_session_integrity` / `verify_session_audit_chain`，并公开再导出上游所需全部安全非凭据类型。
+3. **双通道受控有状态会话管辖层 `SessionManager`（`dispatcher.sessions()`，严守 ADR-002 §2.1–§2.4）**：
+   - **`DbSession`**：仅限 `Principal::Human`（自动主体 100% 硬拒并落审计）；支持 `open_db_session` / `list_db_sessions` / `begin_tx` / `savepoint` / `rollback_to_savepoint` / `release_savepoint` / `preview_db_session_dml` / `query` / `execute` / `commit_tx` / `rollback_tx` / `cancel_active_query` / `close_db_session`；拦截裸 `BEGIN`/`COMMIT`/`ROLLBACK`/`SAVEPOINT` 语句防止事务状态漂移；会话内每条 SQL 均走完整风险 → 策略 → 预览（已开事务内非生产仅用 `SAVEPOINT` 禁整事务回滚；生产/未标注仅走只读 `EXPLAIN`）→ 审批队列（含 `params_hash` + 实时目标哈希复核 + 生产 L3 连接名确认 + L4 硬拒）→ 执行 → 先审计后返回；关闭、连接变更/删除或空闲超时均自动回滚未提交事务并追加 `session_closed`；
+   - **`PtySession`**：仅限 `Principal::Human`（绝无任何 AI/自动主体写 PTY 接口）；预发要求 `admission_confirmed: true`、生产/未标注要求 `admission_confirmed: true` 且 `confirmed_connection_name` 与连接名一致；生产 API 仅暴露强制落盘 `0600` 的 `open_pty_session`（`open_pty_session_with_writer` 仅限 `#[cfg(test)]` 内部故障演练，生产杜绝绕过落盘录像）；强制前置创建脱敏 `AsciicastRecorder`（注入 `Dispatcher` 脱敏器滑窗脱敏，默认 `StdinRecordingPolicy::Disabled`，Unix `0600` / Windows 独占）并写入 `session_started` 审计，**任一失败直接拒绝建连**；运行中任一录像写入或刷新失败**立即冻结 `write_pty`、主动终止远端 PTY 会话、发出全局 `SessionAlert::PtyRecordingFrozen` 告警并落盘故障 `session_closed`**；正常关闭封口算 SHA-256 并只追加 `session_closed`；提供单向脱敏截屏送 AI `capture_terminal_for_ai`（强制脱敏 + 体量裁剪 + 主审计留痕）；
+   - **`TunnelSession`**：仅限 `Principal::Human`（MCP 永不可见）；默认强制绑定 `127.0.0.1`（拒绝 `0.0.0.0` / 非环回除非显式确认），支持 `open_tunnel` / `list_tunnels` / `close_tunnel` / `close_all_tunnels`，关闭与 `shutdown()` 确定性回收全部监听端口并只追加审计；
+   - **`StreamSession`**：支持 `Principal::Human` 持续跟踪及自动主体强制带超时/行数/字节上限的有界脱敏日志流（对齐 `opskeel-risk/src/paths.rs` 敏感/相对凭据路径升档、MCP `≥ L2` 非只读边界二次校验、策略引擎校验、退出确定性释放与只追加审计）。
+
+## 2. 安全红线与工程规范核对
+
+- 0 `unsafe`、0 `#[allow]`（`grep -rn "unsafe\b\|#\[allow" crates/opskeel-dispatch/` 实测 0 命中）；
+- 严守 `xtask check-deps`：`opskeel-dispatch` 不直接依赖 `opskeel-conn`，所有连接/会话非凭据类型均从 `opskeel_caps` 再导出消费；
+- 跨平台兼容（macOS / Linux / Windows）：无硬编码 `/tmp`，录像初始化失败以普通文件占位路径跨平台触发，Unix `0o600` 权限校验均以 `#[cfg(unix)]` 保护。
+
+## 3. 门禁命令实跑记录
+
+全部命令于 2026-12-22 在仓库根目录（`export PATH="$HOME/.cargo/bin:$PATH"`）实跑通过：
+
+1. `cargo fmt --all --check`
+   - 结果：PASS（exit code 0）
+2. `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - 结果：PASS（exit code 0，0 warnings，0 errors）
+3. `cargo test --locked --workspace`
+   - 结果：PASS（总计 `442 passed; 0 failed; 3 ignored`，其中 3 个 ignored 均为 `opskeel-conn` 需外部 Docker 沙箱容器的既有测试）
+   - `opskeel-dispatch` 专项明细（`42 passed; 0 failed; 0 ignored`）：
+     - 单元测试（`src/lib.rs`）：`10 passed; 0 failed`（含三域风险适配器单测、规范化哈希、MCP 授权隔离、批准后参数篡改拦截与 `sessions::pty::runtime_recording_tests::pty_session_freezes_write_terminates_and_emits_alert_on_runtime_recording_write_failure` 嵌入式 `127.0.0.1` SSH 运行中录像写入故障冻结终止实测）
+     - 契约 §17 验收集成测试（`tests/contract_acceptance.rs`）：`19 passed; 0 failed`（全 12 条契约用例及加固回归零回归）
+     - T032 全量 MVP 与双通道会话端到端测试（`tests/mvp_sessions_e2e.rs`）：`13 passed; 0 failed`
+       - `mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_default`
+       - `session_principal_isolation_hard_denies_all_automated_principals_with_audit`
+       - `db_session_lifecycle_savepoint_preview_preserves_uncommitted_and_closes_with_auto_rollback`
+       - `db_session_prod_hard_denies_l4_and_requires_connection_name_for_l3_with_readonly_explain`
+       - `db_session_closes_and_rolls_back_on_connection_change_and_idle_timeout`
+       - `pty_session_admission_control_redacted_recording_sha256_and_capture_for_ai`
+       - `pty_session_refuses_connect_when_recording_init_fails_or_session_audit_unavailable`
+       - `tunnel_session_enforces_loopback_forwards_traffic_and_reclaims_ports_on_close_and_shutdown`
+       - `stream_session_human_live_follow_and_automated_bounded_redacted_stream`
+       - `mvp_full_db_write_rollback_draft_redis_ssh_and_sftp_e2e_with_zero_secret_leak`
+       - `legacy_import_facade_enforces_human_audits_and_never_leaks_secrets`
+       - `audit_anchor_and_session_integrity_gap_and_tamper_detection_on_shared_sqlite`
+       - `secret_rotation_and_delete_connection_invalidate_cached_pools_and_active_sessions`
+   - 下游全仓零回归：`opskeel-agent`（12 unit + 14 e2e + 2 doctest）、`opskeel-mcp`（7 unit + 6 e2e）、`opskeel-cli`（7 unit + 5 e2e）、`opskeel-app`（13 unit）、`opskeel-acp`（1 unit）、`xtask`（5 unit）100% 通过。
+4. `cargo run --locked -p xtask -- check-deps`
+   - 结果：PASS（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）

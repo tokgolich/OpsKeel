@@ -18,16 +18,20 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use opskeel_audit::{
     Anchor, AnchorVerification, AuditDecision, AuditEvent, AuditFilter, AuditPage, AuditRecord,
-    AuditStore, ChainVerification, Outcome, export_anchor, verify_against_anchor,
+    AuditStore, ChainVerification, Outcome, SessionAuditStore, SessionFilter,
+    SessionIntegrityEntry, SessionIntegrityReport, SessionSummary, export_anchor,
+    verify_against_anchor,
 };
 use opskeel_caps::{
-    DbCapabilitiesConfig, DbConnectionManager, DbPoolConfig, SqlRiskAssessor, db_alpha_capabilities,
+    DbCapabilitiesConfig, DbConnectionManager, DbPoolConfig, MvpCapabilitiesConfig,
+    RedisConnectionManager, RedisPoolConfig, SqlRiskAssessor, SshConfig, SshConnectionManager,
+    db_alpha_capabilities, mvp_capabilities,
 };
 use opskeel_core::{
     CapError, Capability, CapabilityId, CapabilitySpec, ConnectionRef, Effect, Environment,
@@ -44,9 +48,11 @@ use opskeel_redact::{OutputContext, RedactionStats, Redactor, TruncationSummary}
 use opskeel_risk::DEFAULT_ROW_THRESHOLD;
 use opskeel_vault::{
     ConnectionRecord, ConnectionSummary, EnvironmentChangeItem, EnvironmentChangePlan,
-    InMemorySecretStore, KeyringSecretStore, NewConnection, SecretKind, SecretStore, SecretString,
-    SshConfigEntry, SshConfigParseResult, UpdateConnection, Vault, VaultError,
-    parse_ssh_config_file,
+    EnvironmentTagRule, InMemorySecretStore, KeyringSecretStore, LegacyImportFormat,
+    LegacyImportParseResult, LegacyImportPreview, LegacyImportReport, LegacyImportSelection,
+    NewConnection, SecretKind, SecretStore, SecretString, SshConfigEntry, SshConfigParseResult,
+    UpdateConnection, Vault, VaultError, parse_and_preview_legacy_import, parse_legacy_import,
+    parse_legacy_import_file, parse_ssh_config_file, preview_legacy_import,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -59,20 +65,46 @@ use crate::canonical::{
 use crate::error::DispatchError;
 use crate::grants::{McpGrantStore, McpGrantSummary, is_mcp_forbidden_capability};
 use crate::meta::{
-    CAP_META_AUDIT_SEARCH, CAP_META_SET_ENVIRONMENT, CAP_META_UNKNOWN, MetaAuditSearchCapability,
-    is_audit_search_principal_allowed,
+    CAP_META_AUDIT_SEARCH, CAP_META_IMPORT_LEGACY, CAP_META_SET_ENVIRONMENT, CAP_META_UNKNOWN,
+    MetaAuditSearchCapability, is_audit_search_principal_allowed,
 };
 use crate::registry::CapabilityRegistry;
-use crate::risk_adapter::OpskeelSqlRiskAssessor;
+use crate::risk_adapter::{OpskeelSqlRiskAssessor, opskeel_risk_assessors};
+use crate::sessions::{SessionConfig, SessionManager, SessionManagerDeps};
 use crate::vault_facade::VaultFacade;
+
+/// `Dispatcher` 装配的能力集合档位（保证 T032 与下游既有 alpha 测试零冲突衔接）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityBundle {
+    /// `v0.1-alpha` 数据库只读 4 项能力（`db.list_connections`/`db.schema`/`db.explain`/`db.query`）+ `meta.audit_search`。
+    /// T032 阶段暂为默认档位，后续 T033 将统一切换为 [`Self::MvpFull`]。
+    #[default]
+    AlphaReadOnly,
+    /// 开源完整 MVP 全量 15 项能力（`db.*` 7 项、`redis.*` 3 项、`ssh.*` 2 项、`sftp.*` 3 项）+ `meta.audit_search`。
+    MvpFull,
+}
 
 /// `Dispatcher` 组装配置。
 #[derive(Debug, Clone)]
 pub struct DispatcherConfig {
-    /// 只读数据库连接池配置。
+    /// 能力集合装配档位（T032 阶段默认 `AlphaReadOnly`，经 [`Self::mvp`] 启用全量 15+ 能力）。
+    pub capability_bundle: CapabilityBundle,
+    /// 数据库连接池配置（同时用于只读池与受控可写/事务池）。
     pub db_pool: DbPoolConfig,
     /// `v0.1-alpha` 数据库能力配置（含自动 `LIMIT` 上限与查询/预览超时）。
     pub db_caps: DbCapabilitiesConfig,
+    /// 开源完整 MVP 全量 15 项能力配置（`MvpFull` 档位生效）。
+    pub mvp_caps: MvpCapabilitiesConfig,
+    /// Redis 连接池与命令配置。
+    pub redis_pool: RedisPoolConfig,
+    /// SSH / SFTP / PTY / 端口转发配置。
+    pub ssh_config: SshConfig,
+    /// PTY 终端录像输出目录；`None` 时文件模式自动使用审计库同级 `recordings/`，
+    /// 内存模式自动使用隔离的临时目录并在 `Dispatcher` 销毁时清理。
+    pub recordings_dir: Option<PathBuf>,
+    /// 受控有状态会话管辖层配置。
+    pub session_config: SessionConfig,
     /// 审批队列默认超时（契约 §8 默认 5 分钟）。
     pub approval_timeout: Duration,
     /// 预览预估影响行数升档阈值（契约 §6.1 默认 1000）。
@@ -83,16 +115,37 @@ pub struct DispatcherConfig {
     pub policy_config: Option<PolicyConfig>,
 }
 
-impl Default for DispatcherConfig {
-    fn default() -> Self {
+impl DispatcherConfig {
+    /// 显式构造 `v0.1-alpha` 只读 4 项数据库能力配置（供 alpha 专用测试显式选用，确保 T033 切换默认档位零回归）。
+    pub fn alpha_readonly() -> Self {
         Self {
+            capability_bundle: CapabilityBundle::AlphaReadOnly,
             db_pool: DbPoolConfig::default(),
             db_caps: DbCapabilitiesConfig::default(),
+            mvp_caps: MvpCapabilitiesConfig::default(),
+            redis_pool: RedisPoolConfig::default(),
+            ssh_config: SshConfig::default(),
+            recordings_dir: None,
+            session_config: SessionConfig::default(),
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
             row_threshold: DEFAULT_ROW_THRESHOLD,
             redactor: Redactor::default(),
             policy_config: None,
         }
+    }
+
+    /// 显式构造完整开源 MVP（15 项能力 + `meta.audit_search` + 三域风险适配器 + 全量会话管辖）配置。
+    pub fn mvp() -> Self {
+        Self {
+            capability_bundle: CapabilityBundle::MvpFull,
+            ..Self::alpha_readonly()
+        }
+    }
+}
+
+impl Default for DispatcherConfig {
+    fn default() -> Self {
+        Self::alpha_readonly()
     }
 }
 
@@ -102,6 +155,8 @@ pub struct DispatcherComponents<S: SecretStore + 'static> {
     pub vault: Arc<Vault<S>>,
     /// 审计存储（只追加哈希链）。
     pub audit: Arc<AuditStore>,
+    /// 可选会话生命周期只追加审计存储（与审计库同库共存；未传入时仅在首次使用会话时惰性开启内存库）。
+    pub session_audit: Option<Arc<SessionAuditStore>>,
     /// 策略引擎。
     pub policy: Arc<PolicyEngine>,
     /// 审批队列。
@@ -112,8 +167,25 @@ pub struct DispatcherComponents<S: SecretStore + 'static> {
     pub mcp_grants: Arc<McpGrantStore>,
     /// 可选数据库连接池管理器（用于在更新/删除连接或凭据时自动失效缓存池）。
     pub db_manager: Option<Arc<DbConnectionManager>>,
+    /// 可选 Redis 连接管理器。
+    pub redis_manager: Option<Arc<RedisConnectionManager>>,
+    /// 可选 SSH 连接管理器（供 PTY / 隧道 / 日志流使用）。
+    pub ssh_manager: Option<Arc<SshConnectionManager>>,
+    /// 可选终端录像目录。
+    pub recordings_dir: Option<PathBuf>,
+    /// 受控会话管辖配置。
+    pub session_config: SessionConfig,
     /// 预览影响行数升档阈值（默认 1000）。
     pub row_threshold: u64,
+}
+
+/// 内存模式自动创建的隔离临时录像目录守卫（Drop 自动清理，绝不污染仓库）。
+struct TempRecordingsDir(PathBuf);
+
+impl Drop for TempRecordingsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// 单次成功调用的返回结构（绝不含明文凭据；非人工主体输出已经过脱敏与体量裁剪）。
@@ -170,19 +242,25 @@ impl SessionLocks {
 pub struct Dispatcher {
     vault: Arc<dyn VaultFacade>,
     db_manager: Option<Arc<DbConnectionManager>>,
+    redis_manager: Option<Arc<RedisConnectionManager>>,
+    ssh_manager: Option<Arc<SshConnectionManager>>,
     registry: CapabilityRegistry,
     policy: Arc<PolicyEngine>,
     approvals: ApprovalQueue,
     redactor: Redactor,
     audit: Arc<AuditStore>,
     mcp_grants: Arc<McpGrantStore>,
+    sessions: Arc<SessionManager>,
     session_locks: SessionLocks,
     row_threshold: u64,
+    capability_bundle: CapabilityBundle,
+    _temp_recordings_dir: Option<Arc<TempRecordingsDir>>,
 }
 
 impl fmt::Debug for Dispatcher {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Dispatcher")
+            .field("capability_bundle", &self.capability_bundle)
             .field("registry", &self.registry)
             .field("row_threshold", &self.row_threshold)
             .field("desktop_online", &self.approvals.is_desktop_online())
@@ -194,43 +272,67 @@ impl fmt::Debug for Dispatcher {
 type PostApprovalHook = Box<dyn FnOnce(&mut Value) + Send>;
 
 impl Dispatcher {
-    /// 生产一键组装工厂：打开本地 SQLite 连接库（绑定系统钥匙串）与审计库，
-    /// 装配 `DbConnectionManager`、`opskeel-risk` 适配器、`PolicyEngine`、`ApprovalQueue`、
-    /// `Redactor`、`McpGrantStore`，并自动注册 `v0.1-alpha` 全部 `db.*` 能力与 `meta.audit_search`。
+    /// 生产一键组装工厂：打开本地 SQLite 连接库（绑定系统钥匙串）与审计库（同库共建 `audit_events` 与
+    /// `session_audit_events` 只追加表），按 `config.capability_bundle` 装配全量能力栈与受控会话管理器。
     pub async fn open(
         vault_db_path: impl AsRef<Path>,
         audit_db_path: impl AsRef<Path>,
-        config: DispatcherConfig,
+        mut config: DispatcherConfig,
     ) -> Result<Self, DispatchError> {
+        let audit_path = audit_db_path.as_ref();
+        if config.recordings_dir.is_none() {
+            config.recordings_dir = Some(
+                audit_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("recordings"),
+            );
+        }
         let vault = Arc::new(Vault::<KeyringSecretStore>::open(vault_db_path).await?);
-        let audit = Arc::new(AuditStore::open(audit_db_path).await?);
-        Self::assemble_alpha_stack(vault, audit, config)
+        let audit = Arc::new(AuditStore::open(audit_path).await?);
+        let session_audit = Arc::new(SessionAuditStore::open(audit_path).await?);
+        Self::assemble_stack(vault, audit, Some(session_audit), config)
     }
 
     /// 持久化 SQLite 元数据/审计库 + 内存凭据存储工厂（适合无桌面钥匙串的开发环境与集成联调）。
     pub async fn open_with_memory_secrets(
         vault_db_path: impl AsRef<Path>,
         audit_db_path: impl AsRef<Path>,
-        config: DispatcherConfig,
+        mut config: DispatcherConfig,
     ) -> Result<Self, DispatchError> {
+        let audit_path = audit_db_path.as_ref();
+        if config.recordings_dir.is_none() {
+            config.recordings_dir = Some(
+                audit_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("recordings"),
+            );
+        }
         let vault =
             Arc::new(Vault::open_with_secrets(vault_db_path, InMemorySecretStore::new()).await?);
-        let audit = Arc::new(AuditStore::open(audit_db_path).await?);
-        Self::assemble_alpha_stack(vault, audit, config)
+        let audit = Arc::new(AuditStore::open(audit_path).await?);
+        let session_audit = Arc::new(SessionAuditStore::open(audit_path).await?);
+        Self::assemble_stack(vault, audit, Some(session_audit), config)
     }
 
-    /// 纯内存一键组装工厂（内存 Vault + 内存 AuditStore + 完整 `db.*` 能力与 `meta.audit_search`），
-    /// 专用于单元测试、无头 CI 与下游 `opskeel-mcp` 沙箱端到端测试。
+    /// 纯内存一键组装工厂（内存 Vault + 内存 AuditStore + 内存 SessionAuditStore + 隔离临时录像目录），
+    /// 专用于单元测试、无头 CI 与下游 `opskeel-mcp` / `opskeel-agent` / `cli` 沙箱端到端测试。
     pub async fn open_in_memory(config: DispatcherConfig) -> Result<Self, DispatchError> {
         let vault = Arc::new(Vault::open_in_memory().await?);
         let audit = Arc::new(AuditStore::open_in_memory().await?);
-        Self::assemble_alpha_stack(vault, audit, config)
+        let session_audit = Arc::new(SessionAuditStore::open_in_memory().await?);
+        Self::assemble_stack(vault, audit, Some(session_audit), config)
     }
 
-    /// 基于外部已创建的 `Vault`、`AuditStore` 与 `DispatcherConfig` 一键装配完整 `v0.1-alpha` 调度栈。
-    pub fn assemble_alpha_stack<S: SecretStore + 'static>(
+    /// 基于外部已创建的 `Vault`、`AuditStore`、可选 `SessionAuditStore` 与 `DispatcherConfig`
+    /// 按 `config.capability_bundle` 一键装配双通道调度栈。
+    pub fn assemble_stack<S: SecretStore + 'static>(
         vault: Arc<Vault<S>>,
         audit: Arc<AuditStore>,
+        session_audit: Option<Arc<SessionAuditStore>>,
         config: DispatcherConfig,
     ) -> Result<Self, DispatchError> {
         let policy = match config.policy_config.clone() {
@@ -238,10 +340,19 @@ impl Dispatcher {
             None => Arc::new(PolicyEngine::default_safe()),
         };
         let approvals = ApprovalQueue::with_default_timeout(config.approval_timeout);
-        Self::with_alpha_db_stack(vault, audit, policy, approvals, config)
+        Self::with_configured_stack(vault, audit, session_audit, policy, approvals, config)
     }
 
-    /// 使用外部注入的 `Vault`、`AuditStore`、`PolicyEngine`、`ApprovalQueue` 装配完整 `v0.1-alpha` 能力栈。
+    /// 基于外部已创建的 `Vault`、`AuditStore` 与 `DispatcherConfig` 一键装配 `v0.1-alpha` 调度栈（向后兼容）。
+    pub fn assemble_alpha_stack<S: SecretStore + 'static>(
+        vault: Arc<Vault<S>>,
+        audit: Arc<AuditStore>,
+        config: DispatcherConfig,
+    ) -> Result<Self, DispatchError> {
+        Self::assemble_stack(vault, audit, None, config)
+    }
+
+    /// 使用外部注入的 `Vault`、`AuditStore`、`PolicyEngine`、`ApprovalQueue` 装配调度栈（向后兼容）。
     pub fn with_alpha_db_stack<S: SecretStore + 'static>(
         vault: Arc<Vault<S>>,
         audit: Arc<AuditStore>,
@@ -249,50 +360,134 @@ impl Dispatcher {
         approvals: ApprovalQueue,
         config: DispatcherConfig,
     ) -> Result<Self, DispatchError> {
+        Self::with_configured_stack(vault, audit, None, policy, approvals, config)
+    }
+
+    /// 使用外部注入组件与配置装配完整双通道调度栈（支持 `AlphaReadOnly` 与 `MvpFull` 两档能力集）。
+    pub fn with_configured_stack<S: SecretStore + 'static>(
+        vault: Arc<Vault<S>>,
+        audit: Arc<AuditStore>,
+        session_audit: Option<Arc<SessionAuditStore>>,
+        policy: Arc<PolicyEngine>,
+        approvals: ApprovalQueue,
+        config: DispatcherConfig,
+    ) -> Result<Self, DispatchError> {
+        let bundle = config.capability_bundle;
         let db_manager = Arc::new(DbConnectionManager::with_config(
             Arc::clone(&vault),
             config.db_pool.clone(),
         ));
-        let dispatcher = Self::from_components(DispatcherComponents {
+        let redis_manager = Arc::new(RedisConnectionManager::with_config(
+            Arc::clone(&vault),
+            config.redis_pool.clone(),
+        ));
+        let ssh_manager = Arc::new(SshConnectionManager::with_config(
+            Arc::clone(&vault),
+            config.ssh_config.clone(),
+        ));
+
+        let mut dispatcher = Self::from_components(DispatcherComponents {
             vault,
             audit,
+            session_audit,
             policy,
             approvals,
             redactor: config.redactor,
             mcp_grants: Arc::new(McpGrantStore::new()),
             db_manager: Some(Arc::clone(&db_manager)),
+            redis_manager: Some(Arc::clone(&redis_manager)),
+            ssh_manager: Some(Arc::clone(&ssh_manager)),
+            recordings_dir: config.recordings_dir,
+            session_config: config.session_config,
             row_threshold: config.row_threshold,
         })?;
+        dispatcher.capability_bundle = bundle;
 
-        let assessor: Arc<dyn SqlRiskAssessor> = Arc::new(OpskeelSqlRiskAssessor::new());
-        for cap in db_alpha_capabilities(db_manager, assessor, config.db_caps) {
-            dispatcher.register_capability(cap)?;
+        match bundle {
+            CapabilityBundle::AlphaReadOnly => {
+                let assessor: Arc<dyn SqlRiskAssessor> = Arc::new(OpskeelSqlRiskAssessor::new());
+                for cap in db_alpha_capabilities(db_manager, assessor, config.db_caps) {
+                    dispatcher.register_capability(cap)?;
+                }
+            }
+            CapabilityBundle::MvpFull => {
+                let assessors = opskeel_risk_assessors();
+                for cap in mvp_capabilities(
+                    db_manager,
+                    redis_manager,
+                    ssh_manager,
+                    assessors,
+                    config.mvp_caps,
+                ) {
+                    dispatcher.register_capability(cap)?;
+                }
+            }
         }
         Ok(dispatcher)
     }
 
-    /// 由显式组件构造 [`Dispatcher`]，默认自动内置注册 `meta.audit_search`。
+    /// 由显式组件构造 [`Dispatcher`]，默认自动内置注册 `meta.audit_search` 与受控会话管理器。
     pub fn from_components<S: SecretStore + 'static>(
         components: DispatcherComponents<S>,
     ) -> Result<Self, DispatchError> {
+        let (recordings_dir, temp_guard) = match components.recordings_dir {
+            Some(dir) => (dir, None),
+            None => {
+                let dir =
+                    std::env::temp_dir().join(format!("opskeel-recordings-{}", Uuid::now_v7()));
+                (dir.clone(), Some(Arc::new(TempRecordingsDir(dir))))
+            }
+        };
+
         let vault_facade: Arc<dyn VaultFacade> = components.vault;
         let audit_cap = Arc::new(MetaAuditSearchCapability::new(Arc::clone(
             &components.audit,
         )));
+
+        let sessions = Arc::new(SessionManager::new(SessionManagerDeps {
+            vault: Arc::clone(&vault_facade),
+            db_manager: components.db_manager.clone(),
+            ssh_manager: components.ssh_manager.clone(),
+            policy: Arc::clone(&components.policy),
+            approvals: components.approvals.clone(),
+            redactor: components.redactor.clone(),
+            audit: Arc::clone(&components.audit),
+            session_audit: components.session_audit,
+            mcp_grants: Arc::clone(&components.mcp_grants),
+            recordings_dir,
+            config: components.session_config,
+            row_threshold: components.row_threshold,
+        }));
+
         let dispatcher = Self {
             vault: vault_facade,
             db_manager: components.db_manager,
+            redis_manager: components.redis_manager,
+            ssh_manager: components.ssh_manager,
             registry: CapabilityRegistry::new(),
             policy: components.policy,
             approvals: components.approvals,
             redactor: components.redactor,
             audit: components.audit,
             mcp_grants: components.mcp_grants,
+            sessions,
             session_locks: SessionLocks::default(),
             row_threshold: components.row_threshold,
+            capability_bundle: CapabilityBundle::AlphaReadOnly,
+            _temp_recordings_dir: temp_guard,
         };
         dispatcher.register_capability(audit_cap)?;
         Ok(dispatcher)
+    }
+
+    /// 访问双通道受控有状态会话管辖层 [`SessionManager`]（`DbSession` / `PtySession` / `TunnelSession` / `StreamSession`）。
+    pub fn sessions(&self) -> &Arc<SessionManager> {
+        &self.sessions
+    }
+
+    /// 查询当前装配的能力集合档位（`AlphaReadOnly` 或 `MvpFull`）。
+    pub fn capability_bundle(&self) -> CapabilityBundle {
+        self.capability_bundle
     }
 
     /// 向注册中心注册一项能力（同时预编译 JSON Schema 校验器，拒绝重复 ID）。
@@ -1229,27 +1424,29 @@ impl Dispatcher {
             .await?)
     }
 
-    /// 更新连接非敏感元数据（不含环境标签与凭据），并自动失效已缓存的只读连接池。
+    /// 更新连接非敏感元数据（不含环境标签与凭据），同步失效已缓存连接池并关闭绑定该连接的活跃会话。
     pub async fn update_connection(
         &self,
         conn: ConnectionRef,
         patch: UpdateConnection,
     ) -> Result<ConnectionRecord, DispatchError> {
         let updated = self.vault.update_connection(conn, patch).await?;
-        self.invalidate_db_pool(conn).await;
+        self.invalidate_connection_resources(conn, "connection_updated")
+            .await;
         Ok(updated)
     }
 
-    /// 删除连接：清理钥匙串凭据、失效连接池，并立即撤销绑定到该连接的 MCP 与无人值守授权。
+    /// 删除连接：清理钥匙串凭据、失效连接池、回滚并关闭绑定该连接的全部活跃会话，并立即撤销 MCP 与无人值守授权。
     pub async fn delete_connection(&self, conn: ConnectionRef) -> Result<bool, DispatchError> {
         let deleted = self.vault.delete_connection(conn).await?;
-        self.invalidate_db_pool(conn).await;
+        self.invalidate_connection_resources(conn, "connection_deleted")
+            .await;
         self.mcp_grants.revoke_connection(conn);
         self.policy.revoke_connection_unattended(conn);
         Ok(deleted)
     }
 
-    /// 为既有连接安全写入指定槽位凭据到系统钥匙串，并自动失效缓存连接池。
+    /// 为既有连接安全写入指定槽位凭据到系统钥匙串，同步失效缓存连接池与绑定该连接的活跃会话。
     pub async fn set_connection_secret(
         &self,
         conn: ConnectionRef,
@@ -1257,25 +1454,33 @@ impl Dispatcher {
         secret: &SecretString,
     ) -> Result<ConnectionRecord, DispatchError> {
         let updated = self.vault.set_secret(conn, kind, secret.clone()).await?;
-        self.invalidate_db_pool(conn).await;
+        self.invalidate_connection_resources(conn, "secret_updated")
+            .await;
         Ok(updated)
     }
 
-    /// 删除既有连接指定槽位的凭据并失效缓存连接池。
+    /// 删除既有连接指定槽位的凭据并失效缓存连接池与绑定该连接的活跃会话。
     pub async fn delete_connection_secret(
         &self,
         conn: ConnectionRef,
         kind: SecretKind,
     ) -> Result<ConnectionRecord, DispatchError> {
         let updated = self.vault.delete_secret(conn, kind).await?;
-        self.invalidate_db_pool(conn).await;
+        self.invalidate_connection_resources(conn, "secret_deleted")
+            .await;
         Ok(updated)
     }
 
-    async fn invalidate_db_pool(&self, conn: ConnectionRef) {
+    async fn invalidate_connection_resources(&self, conn: ConnectionRef, reason: &str) {
+        // 必须先关闭绑定该连接的全部活跃会话（特别是借用了连接池句柄的 DbSession），
+        // 再关闭并失效底层连接池，否则 sqlx::Pool::close() 会等待独占会话归还连接造成死锁！
+        self.sessions
+            .close_sessions_for_connection(conn, reason)
+            .await;
         if let Some(ref mgr) = self.db_manager {
             mgr.invalidate(conn).await;
         }
+        let _ = (&self.redis_manager, &self.ssh_manager);
     }
 
     // ------------------------------------------------------------------ 人工修改环境标签（强制 Human + 记审计）
@@ -1342,6 +1547,8 @@ impl Dispatcher {
 
         if item.changed {
             self.policy.revoke_connection_unattended(conn);
+            self.invalidate_connection_resources(conn, "environment_changed")
+                .await;
         }
 
         let risk_level = if item.leaves_prod_protection {
@@ -1460,6 +1667,8 @@ impl Dispatcher {
             if item.changed {
                 self.policy
                     .revoke_connection_unattended(item.connection_ref);
+                self.invalidate_connection_resources(item.connection_ref, "environment_changed")
+                    .await;
             }
         }
 
@@ -1512,6 +1721,168 @@ impl Dispatcher {
         entries: &[SshConfigEntry],
     ) -> Result<Vec<ConnectionRecord>, DispatchError> {
         Ok(self.vault.import_ssh_entries(entries.to_vec()).await?)
+    }
+
+    // ------------------------------------------------------------------ 老工具连接导入门面（T026，绝不泄露凭据）
+
+    /// 只读解析老工具配置文本（Navicat `.ncx` / DBeaver `data-sources.json` / Xshell `.xsh` /
+    /// SecureCRT `.ini` / Termius JSON），绝不保存或回显密码/私钥。
+    pub fn parse_legacy_import(
+        &self,
+        format: LegacyImportFormat,
+        content: &str,
+    ) -> Result<LegacyImportParseResult, DispatchError> {
+        Ok(parse_legacy_import(format, content)?)
+    }
+
+    /// 只读解析磁盘上的老工具配置导出文件（绝不读取任何私钥文件正文）。
+    pub fn parse_legacy_import_file(
+        &self,
+        format: LegacyImportFormat,
+        path: impl AsRef<Path>,
+    ) -> Result<LegacyImportParseResult, DispatchError> {
+        Ok(parse_legacy_import_file(format, path)?)
+    }
+
+    /// 按环境预标规则生成老工具导入预演清单（未命中规则默认 `Environment::Unknown` 按生产保守处理）。
+    pub fn preview_legacy_import(
+        &self,
+        parsed: &LegacyImportParseResult,
+        rules: &[EnvironmentTagRule],
+    ) -> LegacyImportPreview {
+        preview_legacy_import(parsed, rules)
+    }
+
+    /// 便捷入口：一次性解析文本并按规则生成老工具导入预演清单（纯只读、零写库）。
+    pub fn parse_and_preview_legacy_import(
+        &self,
+        format: LegacyImportFormat,
+        content: &str,
+        rules: &[EnvironmentTagRule],
+    ) -> Result<LegacyImportPreview, DispatchError> {
+        Ok(parse_and_preview_legacy_import(format, content, rules)?)
+    }
+
+    /// 便捷入口：一次性解析文件并按规则生成老工具导入预演清单（纯只读、零写库）。
+    pub fn parse_and_preview_legacy_import_file(
+        &self,
+        format: LegacyImportFormat,
+        path: impl AsRef<Path>,
+        rules: &[EnvironmentTagRule],
+    ) -> Result<LegacyImportPreview, DispatchError> {
+        let parsed = parse_legacy_import_file(format, path)?;
+        Ok(preview_legacy_import(&parsed, rules))
+    }
+
+    /// 正式执行老工具连接批量导入：**强制 `Principal::Human`**（非人工一律硬拒并落审计），
+    /// 写入非敏感连接元数据与人工确认的环境映射，并追加审计记录（绝不记录或返回原文件密码/私钥）。
+    pub async fn import_legacy_connections(
+        &self,
+        principal: &Principal,
+        selections: &[LegacyImportSelection],
+    ) -> Result<LegacyImportReport, DispatchError> {
+        let started = Instant::now();
+        let req_payload = json!({
+            "count": selections.len(),
+            "items": selections
+                .iter()
+                .map(|s| json!({
+                    "source_format": s.entry.source_format,
+                    "name": s.entry.name,
+                    "kind": s.entry.kind,
+                    "host": s.entry.host,
+                    "port": s.entry.port,
+                    "target_environment": s.target_environment,
+                    "has_imported_secret_hint": s.entry.has_imported_secret_hint,
+                }))
+                .collect::<Vec<_>>()
+        });
+        let params_hash = canonical_params_hash(&req_payload);
+        let cap_id = CapabilityId::new(CAP_META_IMPORT_LEGACY).expect("static cap id is valid");
+
+        // 强制 Principal::Human（任何自动主体即使全部目标环境为 Unknown 也一律硬拒）
+        if principal.is_automated() {
+            let ctx = InvokeCtx::from_request(
+                InvokeRequest {
+                    principal: principal.clone(),
+                    target: None,
+                    parent: None,
+                    timeout: Duration::from_secs(5),
+                },
+                Environment::Unknown,
+            );
+            let reason = format!(
+                "仅允许桌面端人工（Human）执行老工具连接导入，拒绝主体 `{}` 的导入请求",
+                principal.kind()
+            );
+            let mut ev = AuditEvent::from_ctx(
+                &ctx,
+                cap_id,
+                format_redacted_audit_payload(&self.redactor, &req_payload),
+                params_hash,
+                RiskLevel::L3,
+                AuditDecision::Denied,
+            );
+            ev.risk_reasons = vec![RiskReason::new(
+                RiskCode::PrivilegeEscalation,
+                reason.clone(),
+            )];
+            ev.duration_ms = Some(elapsed_ms(started));
+            ev.error = Some(reason.clone());
+            self.append_audit("legacy_import_denied", &ev).await?;
+            return Err(DispatchError::Denied { reason });
+        }
+
+        let report = self
+            .vault
+            .import_legacy_connections(principal.clone(), selections.to_vec())
+            .await?;
+
+        let risk_level = if report.environment_changes.prod_downgrade_count > 0 {
+            RiskLevel::L3
+        } else if report.environment_changes.downgrade_count > 0 {
+            RiskLevel::L2
+        } else {
+            RiskLevel::L1
+        };
+        let audit_payload = json!({
+            "imported_count": report.imported.len(),
+            "pending_secret_hint_count": report.pending_secret_hints.len(),
+            "environment_changes": report.environment_changes,
+            "connections": report
+                .summaries
+                .iter()
+                .map(|s| json!({
+                    "id": s.connection_ref.id,
+                    "name": s.name,
+                    "kind": s.kind,
+                    "environment": s.environment,
+                }))
+                .collect::<Vec<_>>(),
+        });
+        let ctx = InvokeCtx::from_request(
+            InvokeRequest {
+                principal: principal.clone(),
+                target: None,
+                parent: None,
+                timeout: Duration::from_secs(5),
+            },
+            Environment::Unknown,
+        );
+        let mut ev = AuditEvent::from_ctx(
+            &ctx,
+            cap_id,
+            format_redacted_audit_payload(&self.redactor, &audit_payload),
+            params_hash,
+            risk_level,
+            AuditDecision::Allow,
+        );
+        ev.outcome = Some(Outcome::Ok);
+        ev.rows_affected = Some(report.imported.len() as u64);
+        ev.duration_ms = Some(elapsed_ms(started));
+        self.append_audit("legacy_import_ok", &ev).await?;
+
+        Ok(report)
     }
 
     // ------------------------------------------------------------------ 策略与非生产无人值守门面
@@ -1610,6 +1981,44 @@ impl Dispatcher {
         Ok(verify_against_anchor(&self.audit, anchor).await?)
     }
 
+    /// 便捷别名：对照外部锚点校验审计库是否存在链尾截断或篡改（等价 [`Self::verify_audit_against_anchor`]）。
+    pub async fn verify_audit_anchor(
+        &self,
+        anchor: &Anchor,
+    ) -> Result<AnchorVerification, DispatchError> {
+        self.verify_audit_against_anchor(anchor).await
+    }
+
+    /// 检索有状态会话生命周期只追加审计记录（按 `session_id` 配对聚合，从新到旧）。
+    pub async fn search_session_audit(
+        &self,
+        filter: &SessionFilter,
+    ) -> Result<Vec<SessionSummary>, DispatchError> {
+        let store = self.sessions.session_audit().await?;
+        Ok(store.list_sessions(filter).await?)
+    }
+
+    /// 校验全库会话生命周期只追加哈希链、缺失 `session_closed` 缺口以及所有录像文件 SHA-256 完整性。
+    pub async fn check_session_integrity(&self) -> Result<SessionIntegrityReport, DispatchError> {
+        let store = self.sessions.session_audit().await?;
+        Ok(store.verify_session_integrity().await?)
+    }
+
+    /// 校验单个指定会话的配对与录像 SHA-256 完整性。
+    pub async fn check_single_session_integrity(
+        &self,
+        session_id: Uuid,
+    ) -> Result<Option<SessionIntegrityEntry>, DispatchError> {
+        let store = self.sessions.session_audit().await?;
+        Ok(store.verify_single_session(session_id).await?)
+    }
+
+    /// 校验 `session_audit_events` 只追加哈希链完整性。
+    pub async fn verify_session_audit_chain(&self) -> Result<ChainVerification, DispatchError> {
+        let store = self.sessions.session_audit().await?;
+        Ok(store.verify_session_chain().await?)
+    }
+
     // ------------------------------------------------------------------ MCP 授权管理门面
 
     /// 访问底层 MCP 授权存储。
@@ -1704,12 +2113,15 @@ impl Dispatcher {
 
     // ------------------------------------------------------------------ 生命周期清理
 
-    /// 关闭数据库连接池、Vault 与审计存储（应用退出时调用）。
+    /// 关闭全部受控活跃会话（自动回滚未提交 DB 事务、封口 PTY 录像、确定性回收全部端口转发隧道与日志流），
+    /// 并关闭数据库连接池、Vault 与审计存储（应用退出时调用）。
     pub async fn shutdown(&self) {
+        self.sessions.shutdown().await;
         if let Some(ref mgr) = self.db_manager {
             mgr.close().await;
         }
         self.vault.close().await;
+        self.sessions.close_stores().await;
         self.audit.close().await;
     }
 }
@@ -1819,7 +2231,7 @@ mod tests {
     #[tokio::test]
     async fn post_approval_param_tamper_is_hard_denied_before_execute() {
         let dispatcher = Arc::new(
-            Dispatcher::open_in_memory(DispatcherConfig::default())
+            Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
                 .await
                 .unwrap(),
         );

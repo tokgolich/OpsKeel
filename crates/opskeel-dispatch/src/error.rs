@@ -4,8 +4,9 @@
 //! - 任何错误变体的 `Display` 与 `Debug` 都**不得包含**连接密码、私钥或未脱敏敏感凭据；
 //! - 审计写入失败时统一返回 [`DispatchError::AuditFailure`]，严禁同时携带或返回任何执行结果。
 
-use opskeel_audit::{AnchorError, AuditError};
-use opskeel_core::{CapError, Uuid};
+use opskeel_audit::{AnchorError, AuditError, SessionType};
+use opskeel_caps::ConnError;
+use opskeel_core::{CapError, Environment, Uuid};
 use opskeel_policy::{ApprovalError, PolicyError};
 use opskeel_vault::VaultError;
 use thiserror::Error;
@@ -150,10 +151,97 @@ pub enum DispatchError {
     /// MCP 授权管理错误。
     #[error(transparent)]
     Grant(#[from] McpGrantError),
+
+    /// 受控会话主体隔离硬拒绝（非 `Principal::Human` 试图访问 `DbSession` / `PtySession` / `TunnelSession`，已写入审计）。
+    #[error("会话类型 `{}` 仅允许桌面端人工（Human）使用，拒绝主体 `{principal_kind}`：{reason}", session_type.as_str())]
+    SessionPrincipalDenied {
+        /// 被拒绝的会话类型。
+        session_type: SessionType,
+        /// 被拒绝的调用主体类别。
+        principal_kind: String,
+        /// 拒绝原因。
+        reason: String,
+    },
+
+    /// 未找到指定的受控会话。
+    #[error("未找到受控会话：{session_id}")]
+    SessionNotFound {
+        /// 会话 ID。
+        session_id: Uuid,
+    },
+
+    /// 受控会话已关闭或因超时/连接变更被回收。
+    #[error("受控会话 `{session_id}` 已关闭：{reason}")]
+    SessionClosed {
+        /// 会话 ID。
+        session_id: Uuid,
+        /// 关闭原因。
+        reason: String,
+    },
+
+    /// 受控会话状态不合法（如未开启事务时提交/回滚、参数非法或能力后端未装配）。
+    #[error("会话状态不合法：{detail}")]
+    SessionState {
+        /// 详情说明（不含凭据）。
+        detail: String,
+    },
+
+    /// PTY 交互终端在预发/生产/未标注环境缺少显式准入确认（或连接名确认不匹配，已写入审计）。
+    #[error(
+        "目标连接 `{connection_name}`（环境：{environment:?}）打开 PTY 交互终端前须完成人工准入确认：{reason}"
+    )]
+    PtyAdmissionRequired {
+        /// 目标连接名。
+        connection_name: String,
+        /// 目标连接环境标签。
+        environment: Environment,
+        /// 缺失的准入项说明。
+        reason: String,
+    },
+
+    /// PTY 录像文件初始化失败，严格拒绝建连（绝不静默降级为无录像终端，ADR-002 §2.2）。
+    #[error("PTY 终端录像初始化失败，已拒绝建立会话：{detail}")]
+    PtyRecordingInitFailed {
+        /// 脱敏后的错误详情。
+        detail: String,
+    },
+
+    /// PTY 录像运行中写入或刷新失败，写入通道已立即冻结并终止会话（ADR-002 §2.2）。
+    #[error("PTY 会话 `{session_id}` 录像写入故障，已冻结输入并终止会话：{reason}")]
+    PtyRecordingFrozen {
+        /// 被冻结的 PTY 会话 ID。
+        session_id: Uuid,
+        /// 故障原因（已脱敏）。
+        reason: String,
+    },
+
+    /// SSH 本地端口转发绑定地址违反默认环回安全红线（ADR-002 §2.1）。
+    #[error("端口转发本地绑定地址 `{addr}` 被安全策略拒绝：{reason}")]
+    TunnelBindRejected {
+        /// 被拒绝的地址。
+        addr: String,
+        /// 拒绝原因。
+        reason: String,
+    },
+
+    /// 底层连接层错误（已由 `opskeel-conn` 清洗凭据）。
+    #[error("{0}")]
+    Connection(Box<ConnError>),
+}
+
+impl From<ConnError> for DispatchError {
+    fn from(err: ConnError) -> Self {
+        match err {
+            ConnError::TunnelBindRejected { addr, reason } => {
+                DispatchError::TunnelBindRejected { addr, reason }
+            }
+            other => DispatchError::Connection(Box::new(other)),
+        }
+    }
 }
 
 impl DispatchError {
-    /// 是否属于策略/权限/审批/校验层面的拒绝类结果。
+    /// 是否属于策略/权限/审批/校验/主体隔离层面的拒绝类结果。
     pub fn is_denied(&self) -> bool {
         matches!(
             self,
@@ -165,6 +253,9 @@ impl DispatchError {
                 | DispatchError::ApprovalExpired { .. }
                 | DispatchError::DesktopOffline { .. }
                 | DispatchError::ApprovalVerificationFailed { .. }
+                | DispatchError::SessionPrincipalDenied { .. }
+                | DispatchError::PtyAdmissionRequired { .. }
+                | DispatchError::TunnelBindRejected { .. }
         )
     }
 

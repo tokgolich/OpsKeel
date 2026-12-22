@@ -15,12 +15,16 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::error::McpGrantError;
-use crate::meta::CAP_META_AUDIT_SEARCH;
+use crate::meta::{CAP_META_AUDIT_SEARCH, CAP_META_IMPORT_LEGACY, CAP_META_SET_ENVIRONMENT};
 
-/// 判断某项能力是否明令禁止向外部 MCP 客户端暴露或授权（契约 §12、§14、T023）。
+/// 判断某项能力是否明令禁止向外部 MCP 客户端暴露或授权（契约 §12、§14、T023、T032）。
 pub fn is_mcp_forbidden_capability(id: &CapabilityId) -> bool {
     let s = id.as_str();
-    s == CAP_META_AUDIT_SEARCH || s.starts_with("ssh.tunnel_") || s.starts_with("session.")
+    s == CAP_META_AUDIT_SEARCH
+        || s == CAP_META_SET_ENVIRONMENT
+        || s == CAP_META_IMPORT_LEGACY
+        || s.starts_with("ssh.tunnel_")
+        || s.starts_with("session.")
 }
 
 /// 一条 MCP 授权允许的能力范围。

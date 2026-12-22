@@ -41,6 +41,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜在分支 `agent/antigravity/T032` 完成 `opskeel-dispatch` 双通道受控会话管辖层（`DbSession` / `PtySession` / `TunnelSession` / `StreamSession`）、`CapabilityBundle`（默认暂保持 `AlphaReadOnly`，提供 `DispatcherConfig::mvp()` 一键装配 15 项 MVP 能力 + `meta.audit_search` 与 SQL/Shell/Redis 三域风险适配器）、老工具连接导入安全门面与审计锚点/会话完整性门面；新增 14 项端到端实测用例（`tests/mvp_sessions_e2e.rs` 13 项 + `src/sessions/pty.rs` 运行中录像故障冻结单测 1 项，含嵌入式 `127.0.0.1` SSH/SFTP/PTY/隧道与微型 RESP2 Redis），`cargo fmt --all --check`、`cargo clippy --locked --workspace --all-targets -- -D warnings`、`cargo test --locked --workspace`（442 passed, 0 failed, 3 ignored）与 `cargo run --locked -p xtask -- check-deps` 全绿，实跑摘要写入 `outputs/T032/acceptance-run.txt`，提请独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
