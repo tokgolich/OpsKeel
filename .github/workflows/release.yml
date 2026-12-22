@@ -420,3 +420,7 @@ jobs:
           uploadUpdaterSignatures: true
           retryAttempts: 3
           args: '--config src-tauri/tauri.release.conf.json -- --locked'
+
+      - name: Verify macOS ad-hoc bundle signature
+        if: runner.os == 'macOS'
+        run: codesign --verify --deep --strict --verbose=2 target/release/bundle/macos/OpsKeel.app

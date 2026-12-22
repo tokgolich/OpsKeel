@@ -3396,7 +3396,7 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opskeel-acp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opskeel-core",
  "opskeel-dispatch",
@@ -3404,7 +3404,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-agent"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "opskeel-core",
@@ -3424,7 +3424,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "opskeel-agent",
@@ -3445,7 +3445,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-audit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opskeel-core",
  "serde",
@@ -3458,7 +3458,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-caps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "opskeel-conn",
@@ -3473,7 +3473,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clap",
  "opskeel-core",
@@ -3488,7 +3488,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-conn"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3508,7 +3508,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "schemars 1.2.3",
@@ -3520,7 +3520,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-dispatch"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "jsonschema",
@@ -3546,7 +3546,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-mcp"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "opskeel-core",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-policy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opskeel-core",
  "serde",
@@ -3577,7 +3577,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-redact"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opskeel-core",
  "regex",
@@ -3588,7 +3588,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-risk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "opskeel-core",
  "serde",
@@ -3600,7 +3600,7 @@ dependencies = [
 
 [[package]]
 name = "opskeel-vault"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "opskeel-core",
@@ -7215,7 +7215,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "xxhash-rust"

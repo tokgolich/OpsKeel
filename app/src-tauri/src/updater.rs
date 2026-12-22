@@ -555,6 +555,11 @@ mod tests {
             Some(true),
             "发布覆盖配置 tauri.release.conf.json 必须开启 createUpdaterArtifacts: true"
         );
+        assert_eq!(
+            base_conf["bundle"]["macOS"]["signingIdentity"].as_str(),
+            Some("-"),
+            "macOS 免费分发必须启用整包 ad-hoc 签名（signingIdentity: \"-\"），避免 Apple Silicon 仅留 linker-signed 导致 Gatekeeper 报已损坏"
+        );
 
         let permissions: Vec<&str> = capability["permissions"]
             .as_array()
