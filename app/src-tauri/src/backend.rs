@@ -1,13 +1,15 @@
-//! 桌面端核心适配服务 [`DesktopBackend`]（封装 `opskeel-dispatch`、`DesktopApproverHandle` 与安全约束）。
+//! 桌面端核心适配服务 [`DesktopBackend`]（封装 `opskeel-dispatch`、`opskeel-agent`、`opskeel-mcp`、
+//! `DesktopApproverHandle` 与安全约束）。
 //!
-//! 架构红线：
-//! - 本模块仅直接依赖 `opskeel-core` 与 `opskeel-dispatch`；
-//! - 全部业务调用固定注入 `Principal::Human { device }`，忽略并拒绝前端传入环境或主体；
-//! - 启动时注册 `DesktopApproverHandle` 并监听新入队审批，通过轻量回调（不含原文）通知前端；
-//! - 退出时显式断开 `DesktopApproverHandle` 并关闭数据库连接池、Vault 与审计存储。
+//! 架构红线（决策 #23）：
+//! - 本模块仅直接依赖 `opskeel-core`、`opskeel-dispatch` 及托管同级入口 `opskeel-agent` / `opskeel-mcp`，
+//!   绝不直接依赖 `opskeel-caps`、`opskeel-conn` 或 `opskeel-vault`；
+//! - 全部人工业务调用固定注入 `Principal::Human { device }`，忽略并拒绝前端传入环境或主体；
+//! - 启动时注册 `DesktopApproverHandle` 并监听新入队审批与会话安全告警，通过轻量回调通知前端；
+//! - 退出时显式中止所有运行中 Agent、关闭受控会话、断开审批句柄并关闭连接池、Vault 与审计存储。
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -16,22 +18,23 @@ use opskeel_core::{ConnectionRef, InvokeRequest, Principal, Uuid, Value};
 use opskeel_dispatch::{
     ApprovalAction, CAP_META_AUDIT_SEARCH, DEFAULT_AUDIT_SEARCH_TIMEOUT, DesktopApproverHandle,
     Dispatcher, DispatcherConfig, EnvironmentChangeItem, EnvironmentChangePlan, McpGrantSummary,
-    NewConnection, OffsetDateTime, SecretString, UpdateConnection, default_ssh_config_path,
-    format_ts, preview_ssh_import_environments,
+    NewConnection, OffsetDateTime, SecretString, SessionAlert, UpdateConnection,
+    default_ssh_config_path, format_ts, preview_ssh_import_environments,
 };
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::agent_store::AgentStore;
 use crate::dto::{
-    ApprovalChangedEvent, ApprovalDecisionInput, ApprovalDetailDto, ApprovalSummaryDto,
-    AuditChainStatusDto, AuditSearchInput, AuditSearchResponseDto, BatchSetEnvironmentInput,
-    CapabilityDescriptorDto, ConnectionDetailDto, CreateConnectionInput,
-    DeleteConnectionSecretInput, GrantMcpReadOnlyInput, ImportSshEntriesInput,
-    InvokeCapabilityInput, InvokeCapabilityResponse, ListMcpGrantsInput, McpOverviewDto,
-    PendingApprovalsSnapshotDto, PreviewEnvironmentChangesInput, ResolveApprovalInput,
-    ResolvedApprovalRecordDto, RuntimeStatusDto, SetConnectionEnvironmentInput,
-    SetConnectionSecretInput, SshConfigPreviewInput, SshConfigPreviewResponse,
-    UpdateConnectionInput,
+    ActiveWorkloadDto, AgentRunEventDto, AgentRunFinishedDto, ApprovalChangedEvent,
+    ApprovalDecisionInput, ApprovalDetailDto, ApprovalSummaryDto, AuditChainStatusDto,
+    AuditSearchInput, AuditSearchResponseDto, BatchSetEnvironmentInput, CapabilityDescriptorDto,
+    ConnectionDetailDto, CreateConnectionInput, DeleteConnectionSecretInput, GrantMcpReadOnlyInput,
+    ImportSshEntriesInput, InvokeCapabilityInput, InvokeCapabilityResponse, ListMcpGrantsInput,
+    McpOverviewDto, PendingApprovalsSnapshotDto, PreviewEnvironmentChangesInput,
+    PtyEventPayloadDto, ResolveApprovalInput, ResolvedApprovalRecordDto, RuntimeStatusDto,
+    SetConnectionEnvironmentInput, SetConnectionSecretInput, SshConfigPreviewInput,
+    SshConfigPreviewResponse, StreamEventPayloadDto, UpdateConnectionInput,
 };
 use crate::error::AppError;
 
@@ -44,20 +47,46 @@ const MAX_RESOLVED_HISTORY: usize = 256;
 
 /// 审批队列变更轻量事件回调（仅传递编号与版本号，绝不携带原文）。
 pub type ApprovalEventSink = Arc<dyn Fn(ApprovalChangedEvent) + Send + Sync>;
+/// PTY 会话实时输出/冻结/关闭事件回调。
+pub type PtyEventSink = Arc<dyn Fn(PtyEventPayloadDto) + Send + Sync>;
+/// 实时日志流事件回调。
+pub type StreamEventSink = Arc<dyn Fn(StreamEventPayloadDto) + Send + Sync>;
+/// 全局受控会话安全告警回调（如 PTY 录像故障冻结终止）。
+pub type SessionAlertSink = Arc<dyn Fn(SessionAlert) + Send + Sync>;
+/// 内置 Agent 实时步骤事件回调。
+pub type AgentEventSink = Arc<dyn Fn(AgentRunEventDto) + Send + Sync>;
+/// 内置 Agent 任务结束事件回调。
+pub type AgentFinishedSink = Arc<dyn Fn(AgentRunFinishedDto) + Send + Sync>;
+
+/// 桌面端实时推送回调集合（解耦 Tauri `AppHandle` 以便无头 Rust 集成测试完整覆盖）。
+#[derive(Clone, Default)]
+pub struct DesktopEventSinks {
+    pub approval: Option<ApprovalEventSink>,
+    pub pty_event: Option<PtyEventSink>,
+    pub stream_event: Option<StreamEventSink>,
+    pub session_alert: Option<SessionAlertSink>,
+    pub agent_event: Option<AgentEventSink>,
+    pub agent_finished: Option<AgentFinishedSink>,
+}
 
 struct ApproverRuntime {
     shutdown_tx: Option<oneshot::Sender<()>>,
     watcher_task: Option<JoinHandle<()>>,
+    alert_shutdown_tx: Option<oneshot::Sender<()>>,
+    alert_watcher_task: Option<JoinHandle<()>>,
 }
 
 /// OpsKeel 桌面端业务适配服务与 Tauri 托管状态。
 pub struct DesktopBackend {
-    dispatcher: Arc<Dispatcher>,
+    pub(crate) dispatcher: Arc<Dispatcher>,
     device_id: String,
     secret_storage_mode: String,
     approval_version: Arc<AtomicU64>,
     resolved_history: Mutex<VecDeque<ResolvedApprovalRecordDto>>,
     approver_runtime: AsyncMutex<ApproverRuntime>,
+    pub(crate) agent_store: Arc<AgentStore>,
+    pub(crate) sinks: DesktopEventSinks,
+    background_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl DesktopBackend {
@@ -69,12 +98,30 @@ impl DesktopBackend {
         config: DispatcherConfig,
         event_sink: Option<ApprovalEventSink>,
     ) -> Result<Self, AppError> {
+        let sinks = DesktopEventSinks {
+            approval: event_sink,
+            ..DesktopEventSinks::default()
+        };
+        Self::open_with_sinks(vault_db_path, audit_db_path, device_id, config, sinks).await
+    }
+
+    /// 打开生产持久化后端并挂载全量实时事件推送回调。
+    pub async fn open_with_sinks(
+        vault_db_path: impl AsRef<Path>,
+        audit_db_path: impl AsRef<Path>,
+        device_id: impl Into<String>,
+        config: DispatcherConfig,
+        sinks: DesktopEventSinks,
+    ) -> Result<Self, AppError> {
+        let providers_path = providers_path_for_vault(vault_db_path.as_ref());
         let dispatcher = Dispatcher::open(vault_db_path, audit_db_path, config).await?;
-        Ok(Self::from_dispatcher(
+        Ok(Self::from_dispatcher_with_sinks(
             Arc::new(dispatcher),
             device_id,
             "keyring",
-            event_sink,
+            Some(providers_path),
+            false,
+            sinks,
         ))
     }
 
@@ -86,13 +133,38 @@ impl DesktopBackend {
         config: DispatcherConfig,
         event_sink: Option<ApprovalEventSink>,
     ) -> Result<Self, AppError> {
+        let sinks = DesktopEventSinks {
+            approval: event_sink,
+            ..DesktopEventSinks::default()
+        };
+        Self::open_with_memory_secrets_and_sinks(
+            vault_db_path,
+            audit_db_path,
+            device_id,
+            config,
+            sinks,
+        )
+        .await
+    }
+
+    /// 打开持久化元数据/审计库 + 内存凭据存储并挂载全量实时事件推送回调。
+    pub async fn open_with_memory_secrets_and_sinks(
+        vault_db_path: impl AsRef<Path>,
+        audit_db_path: impl AsRef<Path>,
+        device_id: impl Into<String>,
+        config: DispatcherConfig,
+        sinks: DesktopEventSinks,
+    ) -> Result<Self, AppError> {
+        let providers_path = providers_path_for_vault(vault_db_path.as_ref());
         let dispatcher =
             Dispatcher::open_with_memory_secrets(vault_db_path, audit_db_path, config).await?;
-        Ok(Self::from_dispatcher(
+        Ok(Self::from_dispatcher_with_sinks(
             Arc::new(dispatcher),
             device_id,
             "memory",
-            event_sink,
+            Some(providers_path),
+            true,
+            sinks,
         ))
     }
 
@@ -102,12 +174,18 @@ impl DesktopBackend {
         config: DispatcherConfig,
         event_sink: Option<ApprovalEventSink>,
     ) -> Result<Self, AppError> {
+        let sinks = DesktopEventSinks {
+            approval: event_sink,
+            ..DesktopEventSinks::default()
+        };
         let dispatcher = Dispatcher::open_in_memory(config).await?;
-        Ok(Self::from_dispatcher(
+        Ok(Self::from_dispatcher_with_sinks(
             Arc::new(dispatcher),
             device_id,
             "memory",
-            event_sink,
+            None,
+            true,
+            sinks,
         ))
     }
 
@@ -118,6 +196,24 @@ impl DesktopBackend {
         secret_storage_mode: impl Into<String>,
         event_sink: Option<ApprovalEventSink>,
     ) -> Self {
+        let mode = secret_storage_mode.into();
+        let use_memory = mode != "keyring";
+        let sinks = DesktopEventSinks {
+            approval: event_sink,
+            ..DesktopEventSinks::default()
+        };
+        Self::from_dispatcher_with_sinks(dispatcher, device_id, mode, None, use_memory, sinks)
+    }
+
+    /// 基于已装配的 [`Dispatcher`] 与全量事件回调构建桌面适配服务。
+    pub fn from_dispatcher_with_sinks(
+        dispatcher: Arc<Dispatcher>,
+        device_id: impl Into<String>,
+        secret_storage_mode: impl Into<String>,
+        providers_path: Option<PathBuf>,
+        use_memory_secrets: bool,
+        sinks: DesktopEventSinks,
+    ) -> Self {
         let device_id = normalize_device_id(device_id.into());
         let approval_version = Arc::new(AtomicU64::new(1));
         let handle = dispatcher.register_desktop_approver();
@@ -125,9 +221,19 @@ impl DesktopBackend {
         let watcher_task = spawn_approver_watcher(
             handle,
             Arc::clone(&approval_version),
-            event_sink,
+            sinks.approval.clone(),
             shutdown_rx,
         );
+
+        let alert_rx = dispatcher.sessions().subscribe_alerts();
+        let (alert_shutdown_tx, alert_shutdown_rx) = oneshot::channel();
+        let alert_watcher_task =
+            spawn_session_alert_watcher(alert_rx, sinks.session_alert.clone(), alert_shutdown_rx);
+
+        let agent_store = Arc::new(AgentStore::new(providers_path, use_memory_secrets));
+
+        // 幂等注册桌面端人工专用脱敏摘录审计能力（`session.*` 前缀，对 MCP 与内置 Agent 均永久不可见且禁止授权）。
+        crate::backend_sessions::register_desktop_sanitize_capability(&dispatcher);
 
         Self {
             dispatcher,
@@ -138,8 +244,22 @@ impl DesktopBackend {
             approver_runtime: AsyncMutex::new(ApproverRuntime {
                 shutdown_tx: Some(shutdown_tx),
                 watcher_task: Some(watcher_task),
+                alert_shutdown_tx: Some(alert_shutdown_tx),
+                alert_watcher_task: Some(alert_watcher_task),
             }),
+            agent_store,
+            sinks,
+            background_tasks: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn register_background_task(&self, handle: JoinHandle<()>) {
+        let mut guard = self
+            .background_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|h| !h.is_finished());
+        guard.push(handle);
     }
 
     /// 访问底层 [`Dispatcher`]（供 Rust 集成测试模拟外部 MCP 主体同库协作验证）。
@@ -162,12 +282,31 @@ impl DesktopBackend {
             .into_iter()
             .map(CapabilityDescriptorDto::from)
             .collect();
+        let pending_approval_count = self.dispatcher.pending_approval_count();
+        let active_agent_run_count = self.agent_store.active_run_count();
+        let mut blocking_reasons = Vec::new();
+        if pending_approval_count > 0 {
+            blocking_reasons.push(format!("有 {pending_approval_count} 条待处理操作审批"));
+        }
+        if active_agent_run_count > 0 {
+            blocking_reasons.push(format!(
+                "有 {active_agent_run_count} 个运行中的内置 Agent 任务"
+            ));
+        }
+        let active_workload = ActiveWorkloadDto {
+            pending_approval_count,
+            active_agent_run_count,
+            total_blocking_count: pending_approval_count + active_agent_run_count,
+            blocking_reasons,
+            ..ActiveWorkloadDto::default()
+        };
         RuntimeStatusDto {
             device_id: self.device_id.clone(),
             desktop_approver_online: self.dispatcher.is_desktop_approver_online(),
-            pending_approval_count: self.dispatcher.pending_approval_count(),
+            pending_approval_count,
             secret_storage_mode: self.secret_storage_mode.clone(),
             capabilities,
+            active_workload,
         }
     }
 
@@ -663,9 +802,12 @@ impl DesktopBackend {
             .map(CapabilityDescriptorDto::from)
             .collect();
 
+        let all_capabilities = self.build_mcp_capability_catalog();
+
         McpOverviewDto {
             grants,
             visible_capabilities,
+            all_capabilities,
             desktop_approver_online: self.dispatcher.is_desktop_approver_online(),
         }
     }
@@ -723,30 +865,86 @@ impl DesktopBackend {
 
     // ------------------------------------------------------------------ 退出清理
 
-    /// 安全退出清理：先断开 `DesktopApproverHandle` 置离线并唤醒挂起请求，再关闭连接池、Vault 与审计库。
+    /// 安全退出清理：先中止运行中 Agent、断开审批与告警监听器、释放后台事件转发任务，
+    /// 再由 `Dispatcher::shutdown()` 确定性回滚事务/封口录像/回收转发端口并关闭存储。
     pub async fn shutdown(&self) {
-        let task = {
+        self.agent_store.shutdown_all().await;
+
+        let (task, alert_task) = {
             let mut guard = self.approver_runtime.lock().await;
             if let Some(tx) = guard.shutdown_tx.take() {
                 let _ = tx.send(());
             }
-            guard.watcher_task.take()
+            if let Some(tx) = guard.alert_shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            (guard.watcher_task.take(), guard.alert_watcher_task.take())
         };
         if let Some(handle) = task {
             let _ = handle.await;
         }
+        if let Some(handle) = alert_task {
+            let _ = handle.await;
+        }
+
         self.dispatcher.shutdown().await;
+
+        let bg_tasks: Vec<JoinHandle<()>> = {
+            let mut guard = self
+                .background_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        for h in bg_tasks {
+            h.abort();
+        }
     }
 }
 
 impl Drop for DesktopBackend {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.approver_runtime.try_lock()
-            && let Some(tx) = guard.shutdown_tx.take()
-        {
-            let _ = tx.send(());
+        if let Ok(mut guard) = self.approver_runtime.try_lock() {
+            if let Some(tx) = guard.shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+            if let Some(tx) = guard.alert_shutdown_tx.take() {
+                let _ = tx.send(());
+            }
         }
     }
+}
+
+fn providers_path_for_vault(vault_path: &Path) -> PathBuf {
+    vault_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("agent-providers.json")
+}
+
+fn spawn_session_alert_watcher(
+    mut rx: tokio::sync::broadcast::Receiver<SessionAlert>,
+    sink: Option<SessionAlertSink>,
+    mut shutdown_rx: oneshot::Receiver<()>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                res = rx.recv() => {
+                    match res {
+                        Ok(alert) => {
+                            if let Some(ref emit) = sink {
+                                emit(alert);
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn spawn_approver_watcher(
@@ -790,7 +988,7 @@ fn normalize_device_id(raw: String) -> String {
     }
 }
 
-fn trim_non_empty(opt: Option<String>) -> Option<String> {
+pub(crate) fn trim_non_empty(opt: Option<String>) -> Option<String> {
     opt.and_then(|s| {
         let trimmed = s.trim();
         if trimmed.is_empty() {
@@ -801,12 +999,12 @@ fn trim_non_empty(opt: Option<String>) -> Option<String> {
     })
 }
 
-fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, AppError> {
+pub(crate) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, AppError> {
     Uuid::parse_str(raw.trim())
         .map_err(|_| AppError::invalid_input(format!("{field} 不是合法的 UUID")))
 }
 
-fn parse_connection_ref(raw: &str) -> Result<ConnectionRef, AppError> {
+pub(crate) fn parse_connection_ref(raw: &str) -> Result<ConnectionRef, AppError> {
     parse_uuid(raw, "connectionId").map(ConnectionRef::new)
 }
 

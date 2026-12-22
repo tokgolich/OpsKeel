@@ -1,23 +1,48 @@
-import { useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  createRevisionGuard,
+  desktopClient,
   formatEnvironmentLabel,
   formatEnvironmentTone,
-  OFFLINE_SERVICE_RESOURCES,
   type BridgeError,
   type ConnectionDetail,
-  type DatabaseMode,
-  type DatabaseResultTab,
-  type DatabaseSqlTab,
+  type DbSessionExecuteResponse,
+  type DbSessionInfo,
+  type DbSessionPreviewResponse,
   type InvokeCapabilityResponse,
   type PendingApprovalsSnapshot,
   type Resource,
+  type RollbackSqlDraft,
   type RuntimeKind,
   type SchemaSnapshot,
   type TableSchema,
-  type Workspace,
 } from "../../bridge";
 import { Icon } from "../../shell";
 import { ServiceStatusCard } from "../common/ServiceStatusCard";
+import { WorkspaceTabBar } from "../workspace/WorkspaceTabBar";
+import type {
+  SplitPaneSide,
+  SplitWorkspaceState,
+  WorkspaceTab,
+} from "../workspace/workspaceTabs";
+import {
+  DatabaseExportModal,
+  DatabaseImportModal,
+  SqlHistorySnippetsModal,
+} from "./DatabaseTransferModals";
+import { RedisPanel } from "./RedisPanel";
+import {
+  loadSqlSnippets,
+  quoteSqlIdent,
+  saveSqlSnippets,
+  type QueryHistoryEntry,
+  type SqlSnippet,
+} from "./resultUtils";
+import { RollbackDraftCard } from "./RollbackDraftCard";
+import {
+  VirtualResultTable,
+  type RowEditPatchItem,
+} from "./VirtualResultTable";
 
 export interface DatabaseQueryState {
   phase:
@@ -28,6 +53,7 @@ export interface DatabaseQueryState {
     | "error"
     | "audit_blocked";
   response: InvokeCapabilityResponse | null;
+  sessionResult?: DbSessionExecuteResponse | null;
   error: BridgeError | null;
 }
 
@@ -39,31 +65,41 @@ export interface DatabaseExplainState {
 
 export interface DatabasePageProps {
   runtime: RuntimeKind;
-  mode: DatabaseMode;
-  sqlTab: DatabaseSqlTab;
-  resultTab: DatabaseResultTab;
-  workspace: Workspace;
-  sqlDraft: string;
+  splitState: SplitWorkspaceState;
   connectionsResource: Resource<ConnectionDetail[]>;
-  selectedConnection: ConnectionDetail | null;
-  schemaResource: Resource<SchemaSnapshot>;
-  queryState: DatabaseQueryState;
-  explainState: DatabaseExplainState;
   pendingApprovalsResource: Resource<PendingApprovalsSnapshot>;
-  onModeChange: (mode: DatabaseMode) => void;
-  onSqlTabChange: (tab: DatabaseSqlTab) => void;
-  onResultTabChange: (tab: DatabaseResultTab) => void;
-  onSqlDraftChange: (next: string) => void;
+  onSelectTab: (tabId: string) => void;
+  onCloseTab: (tabId: string) => void;
+  onAddTab: () => void;
+  onToggleSplit: () => void;
+  onFocusPane: (side: SplitPaneSide) => void;
+  onSetTabConnection: (tabId: string, conn: ConnectionDetail | null) => void;
+  onPatchTab: (tabId: string, patch: Partial<Omit<WorkspaceTab, "id">>) => void;
   onSqlFocusChange: (focused: boolean) => void;
-  onSelectConnection: (connRef: string) => void;
-  onRefreshSchema: () => void;
-  onRunSql: (overrideSql?: string) => void;
-  onExplainSql: (overrideSql?: string) => void;
-  onOpenNewConnection: () => void;
+  onRegisterFocusedRunSql: (runner: (() => void) | null) => void;
+  onTrackRequestStart: () => void;
+  onTrackRequestEnd: () => void;
+  onAuditBlocked: () => void;
+  onRefreshApprovals: () => void;
+  onRefreshWorkload: () => void;
+  onOpenNewConnection: (kind?: "sqlite" | "redis") => void;
   onOpenAiSide: () => void;
   onJumpToAudit: (invocationId: string) => void;
   onOpenApprovals: () => void;
 }
+
+const IDLE_QUERY: DatabaseQueryState = {
+  phase: "idle",
+  response: null,
+  sessionResult: null,
+  error: null,
+};
+
+const IDLE_EXPLAIN: DatabaseExplainState = {
+  phase: "idle",
+  response: null,
+  error: null,
+};
 
 function formatSqlLocally(input: string): string {
   const trimmed = input.trim();
@@ -75,73 +111,164 @@ function formatSqlLocally(input: string): string {
     .replace(/\s{2,}/g, " ");
 }
 
-function formatCellValue(value: unknown): string {
-  if (value === null || value === undefined) {
-    return "NULL";
-  }
-  if (typeof value === "string") {
-    return value;
-  }
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  try {
-    return JSON.stringify(value);
-  } catch {
-    return String(value);
-  }
+function isWriteLikeSql(sql: string): boolean {
+  const first = sql
+    .trim()
+    .replace(/^(\/\*[\s\S]*?\*\/\s*|--[^\n]*\n\s*)*/, "")
+    .split(/\s+/)[0]
+    ?.toUpperCase();
+  return (
+    first === "INSERT" ||
+    first === "UPDATE" ||
+    first === "DELETE" ||
+    first === "REPLACE" ||
+    first === "ALTER" ||
+    first === "CREATE" ||
+    first === "DROP" ||
+    first === "TRUNCATE"
+  );
 }
 
-function quoteSqlIdentifier(name: string, engine: "sqlite" | "mysql" | "postgres"): string {
-  if (engine === "mysql") {
-    return `\`${name.replace(/`/g, "``")}\``;
+function extractRollbackDraftFromInvoke(
+  response: InvokeCapabilityResponse | null,
+): RollbackSqlDraft | null {
+  if (!response || response.output.body.type !== "json") {
+    return null;
   }
-  return `"${name.replace(/"/g, '""')}"`;
+  const value = response.output.body.value as Record<string, unknown> | null;
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const draft = value.rollback_draft;
+  if (
+    draft &&
+    typeof draft === "object" &&
+    "available" in draft &&
+    "notice" in draft
+  ) {
+    return draft as RollbackSqlDraft;
+  }
+  return null;
 }
 
-export function DatabasePage({
+interface DatabasePaneViewProps {
+  paneSide: SplitPaneSide;
+  isSplit: boolean;
+  isFocused: boolean;
+  tab: WorkspaceTab;
+  runtime: RuntimeKind;
+  connectionsResource: Resource<ConnectionDetail[]>;
+  pendingApprovalsResource: Resource<PendingApprovalsSnapshot>;
+  queryHistory: QueryHistoryEntry[];
+  snippets: SqlSnippet[];
+  onRecordHistory: (entry: QueryHistoryEntry) => void;
+  onSaveSnippet: (title: string, sql: string) => void;
+  onDeleteSnippet: (id: string) => void;
+  onFocus: () => void;
+  onSetConnection: (conn: ConnectionDetail | null) => void;
+  onPatchTab: (patch: Partial<Omit<WorkspaceTab, "id">>) => void;
+  onSqlFocusChange: (focused: boolean) => void;
+  onRegisterRunSql: (runner: (() => void) | null) => void;
+  onTrackRequestStart: () => void;
+  onTrackRequestEnd: () => void;
+  onAuditBlocked: () => void;
+  onRefreshApprovals: () => void;
+  onRefreshWorkload: () => void;
+  onOpenNewConnection: (kind?: "sqlite" | "redis") => void;
+  onOpenAiSide: () => void;
+  onJumpToAudit: (invocationId: string) => void;
+  onOpenApprovals: () => void;
+}
+
+function DatabasePaneView({
+  paneSide,
+  isSplit,
+  isFocused,
+  tab,
   runtime,
-  mode,
-  sqlTab,
-  resultTab,
-  workspace,
-  sqlDraft,
   connectionsResource,
-  selectedConnection,
-  schemaResource,
-  queryState,
-  explainState,
   pendingApprovalsResource,
-  onModeChange,
-  onSqlTabChange,
-  onResultTabChange,
-  onSqlDraftChange,
+  queryHistory,
+  snippets,
+  onRecordHistory,
+  onSaveSnippet,
+  onDeleteSnippet,
+  onFocus,
+  onSetConnection,
+  onPatchTab,
   onSqlFocusChange,
-  onSelectConnection,
-  onRefreshSchema,
-  onRunSql,
-  onExplainSql,
+  onRegisterRunSql,
+  onTrackRequestStart,
+  onTrackRequestEnd,
+  onAuditBlocked,
+  onRefreshApprovals,
+  onRefreshWorkload,
   onOpenNewConnection,
   onOpenAiSide,
   onJumpToAudit,
   onOpenApprovals,
-}: DatabasePageProps) {
-  const [treeFilter, setTreeFilter] = useState("");
-  const [formatHint, setFormatHint] = useState<string | null>(null);
-  const [selectedTableKey, setSelectedTableKey] = useState<string | null>(null);
-
+}: DatabasePaneViewProps) {
   const isDesktop = runtime === "desktop";
-  const lineCount = Math.max(1, sqlDraft.split("\n").length);
+  const revisionGuardRef = useRef(createRevisionGuard(tab.connectionId));
 
-  const sqlConnections = useMemo(() => {
-    if (connectionsResource.status !== "ready") {
-      return [];
-    }
+  const [treeFilter, setTreeFilter] = useState("");
+  const [selectedTableKey, setSelectedTableKey] = useState<string | null>(null);
+  const [formatHint, setFormatHint] = useState<string | null>(null);
+
+  const [schemaResource, setSchemaResource] = useState<
+    Resource<SchemaSnapshot>
+  >(() =>
+    isDesktop
+      ? { status: "idle" }
+      : {
+          status: "unavailable",
+          reason: "浏览器预览模式无法探测数据库表结构。",
+          dependency: "db.schema",
+        },
+  );
+  const [queryState, setQueryState] = useState<DatabaseQueryState>(IDLE_QUERY);
+  const [explainState, setExplainState] =
+    useState<DatabaseExplainState>(IDLE_EXPLAIN);
+  const [activeRequestId, setActiveRequestId] = useState<string | null>(null);
+
+  // SQL 受控事务会话状态
+  const [dbSession, setDbSession] = useState<DbSessionInfo | null>(null);
+  const dbSessionRef = useRef<DbSessionInfo | null>(null);
+  dbSessionRef.current = dbSession;
+  const [sessionBusy, setSessionBusy] = useState(false);
+  const [sessionBanner, setSessionBanner] = useState<string | null>(null);
+  const [dmlPreview, setDmlPreview] =
+    useState<DbSessionPreviewResponse | null>(null);
+  const [pendingTargetSwitch, setPendingTargetSwitch] =
+    useState<ConnectionDetail | null>(null);
+
+  // 行编辑、导出、导入、历史/片段弹层
+  const [submittingRowEdits, setSubmittingRowEdits] = useState(false);
+  const [showExportModal, setShowExportModal] = useState(false);
+  const [showImportModal, setShowImportModal] = useState(false);
+  const [showHistoryModal, setShowHistoryModal] = useState(false);
+
+  const allConnections = useMemo(
+    () =>
+      connectionsResource.status === "ready" ? connectionsResource.data : [],
+    [connectionsResource],
+  );
+
+  const selectedConnection = useMemo(
+    () => allConnections.find((c) => c.ref === tab.connectionId) ?? null,
+    [allConnections, tab.connectionId],
+  );
+
+  const filteredTreeConnections = useMemo(() => {
     const kw = treeFilter.trim().toLowerCase();
-    return connectionsResource.data.filter((c) => {
-      const isSql =
-        c.kind === "sqlite" || c.kind === "mysql" || c.kind === "postgresql";
-      if (!isSql) {
+    return allConnections.filter((c) => {
+      const kindMatch =
+        tab.databaseMode === "redis"
+          ? c.kind === "redis"
+          : c.kind === "sqlite" ||
+            c.kind === "mysql" ||
+            c.kind === "postgresql";
+      if (!kindMatch) {
         return false;
       }
       if (!kw) {
@@ -152,7 +279,101 @@ export function DatabasePage({
         (c.targetHint ?? "").toLowerCase().includes(kw)
       );
     });
-  }, [connectionsResource, treeFilter]);
+  }, [allConnections, tab.databaseMode, treeFilter]);
+
+  const loadSchema = useCallback(
+    async (targetRef: string) => {
+      if (!isDesktop) {
+        return;
+      }
+      const token = revisionGuardRef.current.beginRequest("schema");
+      if (!token) {
+        return;
+      }
+      setSchemaResource({ status: "loading" });
+      onTrackRequestStart();
+      try {
+        const res = await desktopClient.invokeCapability({
+          capabilityId: "db.schema",
+          targetId: targetRef,
+          params: {},
+          timeoutMs: 15_000,
+        });
+        if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+          onAuditBlocked();
+        }
+        if (!revisionGuardRef.current.finishRequest(token)) {
+          return;
+        }
+        if (res.ok && res.data.output.body.type === "json") {
+          setSchemaResource({
+            status: "ready",
+            data: res.data.output.body.value as SchemaSnapshot,
+          });
+        } else if (!res.ok && !res.unavailable) {
+          setSchemaResource({
+            status: "error",
+            code: res.error.code,
+            message: res.error.message,
+            retryable: res.error.retryable,
+          });
+        } else if (!res.ok && res.unavailable) {
+          setSchemaResource({
+            status: "unavailable",
+            reason: res.reason,
+            dependency: res.dependency,
+          });
+        }
+      } finally {
+        onTrackRequestEnd();
+      }
+    },
+    [isDesktop, onTrackRequestStart, onTrackRequestEnd, onAuditBlocked],
+  );
+
+  // 标签目标连接或 revision 变更时，自动关闭旧 DbSession、清空旧面板数据并重载 schema（杜绝跨连接串数据与孤儿事务）
+  const lastLoadedKeyRef = useRef<string>("");
+  useEffect(() => {
+    const key = `${tab.connectionId ?? "none"}#${tab.revision}`;
+    if (lastLoadedKeyRef.current === key) {
+      return;
+    }
+    lastLoadedKeyRef.current = key;
+    if (
+      dbSessionRef.current &&
+      dbSessionRef.current.session_id !== tab.dbSessionId
+    ) {
+      const oldSid = dbSessionRef.current.session_id;
+      dbSessionRef.current = null;
+      void desktopClient.closeDbSession(oldSid).then(() => onRefreshWorkload());
+    }
+    revisionGuardRef.current.switchTarget(tab.connectionId);
+    setQueryState(IDLE_QUERY);
+    setExplainState(IDLE_EXPLAIN);
+    setDmlPreview(null);
+    setActiveRequestId(null);
+    setSelectedTableKey(null);
+    setDbSession(null);
+
+    if (
+      isDesktop &&
+      selectedConnection &&
+      selectedConnection.kind !== "redis"
+    ) {
+      setSchemaResource({ status: "idle" });
+      void loadSchema(selectedConnection.ref);
+    } else {
+      setSchemaResource({ status: "idle" });
+    }
+  }, [
+    tab.connectionId,
+    tab.revision,
+    tab.dbSessionId,
+    isDesktop,
+    selectedConnection,
+    loadSchema,
+    onRefreshWorkload,
+  ]);
 
   const flattenedTables = useMemo(() => {
     if (schemaResource.status !== "ready") {
@@ -183,14 +404,570 @@ export function DatabasePage({
     return (hit ?? flattenedTables[0]).table;
   }, [flattenedTables, selectedTableKey]);
 
-  const isBusy = workspace.activeRequest !== null;
-  const canExecute =
+  const sqlEngine: "sqlite" | "mysql" | "postgres" =
+    schemaResource.status === "ready"
+      ? schemaResource.data.engine
+      : selectedConnection?.backendKind === "mysql"
+        ? "mysql"
+        : selectedConnection?.backendKind === "postgres"
+          ? "postgres"
+          : "sqlite";
+
+  const canExecuteSql =
     isDesktop &&
-    mode === "sql" &&
+    tab.databaseMode === "sql" &&
     selectedConnection !== null &&
-    selectedConnection.permission !== "unknown" &&
-    sqlDraft.trim().length > 0 &&
-    !isBusy;
+    selectedConnection.kind !== "redis" &&
+    tab.sqlDraft.trim().length > 0 &&
+    activeRequestId === null;
+
+  // ------------------------------------------------------------------ 事务会话控制
+  async function handleOpenDbSession() {
+    if (!isDesktop || !selectedConnection || sessionBusy) {
+      return;
+    }
+    setSessionBusy(true);
+    setSessionBanner(null);
+    const res = await desktopClient.openDbSession({
+      connectionId: selectedConnection.ref,
+    });
+    setSessionBusy(false);
+    if (!res.ok) {
+      if (!res.unavailable && res.error.auditBlocked) onAuditBlocked();
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    onPatchTab({ dbSessionId: res.data.session_id });
+    setSessionBanner(
+      `已开启受控 SQL 会话 ${res.data.session_id.slice(0, 8)}（会话级事务与 SAVEPOINT 隔离生效）。`,
+    );
+    onRefreshWorkload();
+  }
+
+  async function handleCloseDbSession() {
+    if (!isDesktop || !dbSession || sessionBusy) {
+      return;
+    }
+    setSessionBusy(true);
+    const res = await desktopClient.closeDbSession(dbSession.session_id);
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(null);
+    setDmlPreview(null);
+    onPatchTab({ dbSessionId: null });
+    setSessionBanner("受控 SQL 会话已关闭（任何未提交事务均已安全回滚）。");
+    onRefreshWorkload();
+  }
+
+  async function handleBeginTx() {
+    if (!dbSession || sessionBusy) {
+      return;
+    }
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionBeginTx(dbSession.session_id);
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    setSessionBanner("事务已开启（BEGIN）。所有变更在 COMMIT 前可随时 ROLLBACK。");
+    onRefreshWorkload();
+  }
+
+  async function handleSavepoint() {
+    if (!dbSession || sessionBusy) {
+      return;
+    }
+    const name = `sp_${Date.now().toString().slice(-4)}`;
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionSavepoint(
+      dbSession.session_id,
+      name,
+    );
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    setSessionBanner(`已创建保存点 ${name}。`);
+  }
+
+  async function handleRollbackToSavepoint() {
+    if (!dbSession || sessionBusy || dbSession.savepoints.length === 0) {
+      return;
+    }
+    const latest = dbSession.savepoints[dbSession.savepoints.length - 1];
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionRollbackToSavepoint(
+      dbSession.session_id,
+      latest,
+    );
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    setSessionBanner(`已回滚至保存点 ${latest}。`);
+  }
+
+  async function handleCommitTx() {
+    if (!dbSession || sessionBusy) {
+      return;
+    }
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionCommitTx(dbSession.session_id);
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    setSessionBanner("事务已提交（COMMIT）。");
+    onRefreshWorkload();
+  }
+
+  async function handleRollbackTx() {
+    if (!dbSession || sessionBusy) {
+      return;
+    }
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionRollbackTx(dbSession.session_id);
+    setSessionBusy(false);
+    if (!res.ok) {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDbSession(res.data);
+    setSessionBanner("事务已全部回滚（ROLLBACK）。");
+    onRefreshWorkload();
+  }
+
+  async function handleCancelActiveQuery() {
+    if (!dbSession) {
+      return;
+    }
+    const res = await desktopClient.dbSessionCancelQuery(dbSession.session_id);
+    if (res.ok) {
+      setSessionBanner("已发送取消信号中止当前会话中的在途查询。");
+    } else {
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+    }
+  }
+
+  async function handlePreviewDml() {
+    const sqlToRun = tab.sqlDraft.trim();
+    if (!isDesktop || !selectedConnection || !sqlToRun) {
+      return;
+    }
+    let sid = dbSession?.session_id ?? null;
+    if (!sid) {
+      const opened = await desktopClient.openDbSession({
+        connectionId: selectedConnection.ref,
+      });
+      if (!opened.ok) {
+        setSessionBanner(
+          opened.unavailable ? opened.reason : opened.error.message,
+        );
+        return;
+      }
+      setDbSession(opened.data);
+      onPatchTab({ dbSessionId: opened.data.session_id });
+      sid = opened.data.session_id;
+      onRefreshWorkload();
+    }
+    setSessionBusy(true);
+    const res = await desktopClient.dbSessionPreviewDml(sid, sqlToRun);
+    setSessionBusy(false);
+    if (!res.ok) {
+      if (!res.unavailable && res.error.auditBlocked) onAuditBlocked();
+      setSessionBanner(res.unavailable ? res.reason : res.error.message);
+      return;
+    }
+    setDmlPreview(res.data);
+    onPatchTab({ databaseResultTab: "messages" });
+  }
+
+  // ------------------------------------------------------------------ 执行 SQL 与 EXPLAIN
+  const runSql = useCallback(
+    async (overrideSql?: string) => {
+      const target = selectedConnection;
+      const sqlToRun = (overrideSql ?? tab.sqlDraft).trim();
+      if (!isDesktop || !target || target.kind === "redis" || !sqlToRun) {
+        return;
+      }
+      const token = revisionGuardRef.current.beginRequest("query");
+      if (!token) {
+        return;
+      }
+      setActiveRequestId(token.requestId);
+      setQueryState({
+        phase: "running",
+        response: null,
+        sessionResult: null,
+        error: null,
+      });
+      onPatchTab({ databaseResultTab: "rows" });
+      onTrackRequestStart();
+
+      try {
+        // 如果已打开 DbSession：读语句走 dbSessionQuery，写语句走 dbSessionExecute（自动透出预览与回滚草稿）
+        if (dbSession) {
+          const isWrite = isWriteLikeSql(sqlToRun);
+          if (isWrite) {
+            const res = await desktopClient.dbSessionExecute({
+              sessionId: dbSession.session_id,
+              sql: sqlToRun,
+              timeoutMs: 30_000,
+            });
+            if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+              onAuditBlocked();
+            }
+            onRefreshApprovals();
+            onRefreshWorkload();
+            if (!revisionGuardRef.current.finishRequest(token)) {
+              return;
+            }
+            setActiveRequestId(null);
+            if (res.ok) {
+              setQueryState({
+                phase: "ready",
+                response: null,
+                sessionResult: res.data,
+                error: null,
+              });
+              onPatchTab({
+                lastInvocationId: res.data.invocationId,
+                databaseResultTab: "messages",
+              });
+              onRecordHistory({
+                id: res.data.invocationId,
+                sql: sqlToRun,
+                connectionName: target.name,
+                executedAt: new Date().toLocaleTimeString(),
+                invocationId: res.data.invocationId,
+                rowCount: res.data.result.rows_affected,
+              });
+              void desktopClient.listDbSessions().then((listRes) => {
+                if (listRes.ok) {
+                  const found = listRes.data.find(
+                    (s) => s.session_id === dbSession.session_id,
+                  );
+                  if (found) setDbSession(found);
+                }
+              });
+            } else if (res.unavailable) {
+              setQueryState({
+                phase: "error",
+                response: null,
+                error: {
+                  code: "UNAVAILABLE",
+                  message: res.reason,
+                  auditBlocked: false,
+                  retryable: false,
+                },
+              });
+            } else {
+              setQueryState({
+                phase: res.error.auditBlocked ? "audit_blocked" : "error",
+                response: null,
+                error: res.error,
+              });
+            }
+            return;
+          }
+
+          const res = await desktopClient.dbSessionQuery({
+            sessionId: dbSession.session_id,
+            sql: sqlToRun,
+            timeoutMs: 30_000,
+          });
+          if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+            onAuditBlocked();
+          }
+          if (!revisionGuardRef.current.finishRequest(token)) {
+            return;
+          }
+          setActiveRequestId(null);
+          if (res.ok) {
+            onPatchTab({ lastInvocationId: res.data.invocationId });
+            setQueryState({
+              phase: "ready",
+              response: {
+                invocationId: res.data.invocationId,
+                resultKind: "table",
+                output: {
+                  body: {
+                    type: "table",
+                    columns: res.data.result.columns.map((c) => c.name),
+                    rows: res.data.result.rows,
+                    truncated: res.data.result.truncated,
+                  },
+                  rows_affected: null,
+                },
+                truncated: res.data.result.truncated,
+                truncationSummary: null,
+                redactionStats: { redacted_cells: 0, redacted_patterns: 0 },
+                auditSeq: res.data.auditSeq,
+                notice:
+                  res.data.notice ??
+                  `通过受控 SQL 会话 ${dbSession.session_id.slice(0, 8)} 返回`,
+                decision: res.data.decision,
+                riskLevel: res.data.riskLevel,
+                riskReasons: res.data.riskReasons,
+              },
+              sessionResult: null,
+              error: null,
+            });
+            onRecordHistory({
+              id: res.data.invocationId,
+              sql: sqlToRun,
+              connectionName: target.name,
+              executedAt: new Date().toLocaleTimeString(),
+              invocationId: res.data.invocationId,
+              rowCount: res.data.result.rows.length,
+            });
+          } else if (res.unavailable) {
+            setQueryState({
+              phase: "error",
+              response: null,
+              error: {
+                code: "UNAVAILABLE",
+                message: res.reason,
+                auditBlocked: false,
+                retryable: false,
+              },
+            });
+          } else {
+            setQueryState({
+              phase: res.error.auditBlocked ? "audit_blocked" : "error",
+              response: null,
+              error: res.error,
+            });
+          }
+          return;
+        }
+
+        // 无会话时走离散能力 db.query（全量经 Dispatcher 策略引擎、审批与审计）
+        const res = await desktopClient.invokeCapability({
+          capabilityId: "db.query",
+          targetId: target.ref,
+          params: { sql: sqlToRun },
+          timeoutMs: 30_000,
+        });
+        if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+          onAuditBlocked();
+        }
+        onRefreshApprovals();
+        if (!revisionGuardRef.current.finishRequest(token)) {
+          return;
+        }
+        setActiveRequestId(null);
+        if (res.ok) {
+          onPatchTab({ lastInvocationId: res.data.invocationId });
+          setQueryState({
+            phase: "ready",
+            response: res.data,
+            sessionResult: null,
+            error: null,
+          });
+          if (res.data.output.body.type !== "table") {
+            onPatchTab({ databaseResultTab: "messages" });
+          }
+          onRecordHistory({
+            id: res.data.invocationId,
+            sql: sqlToRun,
+            connectionName: target.name,
+            executedAt: new Date().toLocaleTimeString(),
+            invocationId: res.data.invocationId,
+            rowCount:
+              res.data.output.body.type === "table"
+                ? res.data.output.body.rows.length
+                : undefined,
+          });
+        } else if (res.unavailable) {
+          setQueryState({
+            phase: "error",
+            response: null,
+            error: {
+              code: "UNAVAILABLE",
+              message: res.reason,
+              auditBlocked: false,
+              retryable: false,
+            },
+          });
+        } else {
+          setQueryState({
+            phase: res.error.auditBlocked ? "audit_blocked" : "error",
+            response: null,
+            error: res.error,
+          });
+        }
+      } finally {
+        onTrackRequestEnd();
+      }
+    },
+    [
+      selectedConnection,
+      tab.sqlDraft,
+      isDesktop,
+      dbSession,
+      onPatchTab,
+      onTrackRequestStart,
+      onTrackRequestEnd,
+      onAuditBlocked,
+      onRefreshApprovals,
+      onRefreshWorkload,
+      onRecordHistory,
+    ],
+  );
+
+  const runExplain = useCallback(
+    async (overrideSql?: string) => {
+      const target = selectedConnection;
+      const sqlToRun = (overrideSql ?? tab.sqlDraft).trim();
+      if (!isDesktop || !target || target.kind === "redis" || !sqlToRun) {
+        return;
+      }
+      const token = revisionGuardRef.current.beginRequest("explain");
+      if (!token) {
+        return;
+      }
+      setActiveRequestId(token.requestId);
+      setExplainState({ phase: "running", response: null, error: null });
+      onPatchTab({ databaseResultTab: "plan" });
+      onTrackRequestStart();
+      try {
+        const res = await desktopClient.invokeCapability({
+          capabilityId: "db.explain",
+          targetId: target.ref,
+          params: { sql: sqlToRun },
+          timeoutMs: 5_000,
+        });
+        if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+          onAuditBlocked();
+        }
+        if (!revisionGuardRef.current.finishRequest(token)) {
+          return;
+        }
+        setActiveRequestId(null);
+        if (res.ok) {
+          setExplainState({ phase: "ready", response: res.data, error: null });
+        } else if (res.unavailable) {
+          setExplainState({
+            phase: "error",
+            response: null,
+            error: {
+              code: "UNAVAILABLE",
+              message: res.reason,
+              auditBlocked: false,
+              retryable: false,
+            },
+          });
+        } else {
+          setExplainState({
+            phase: res.error.auditBlocked ? "audit_blocked" : "error",
+            response: null,
+            error: res.error,
+          });
+        }
+      } finally {
+        onTrackRequestEnd();
+      }
+    },
+    [
+      selectedConnection,
+      tab.sqlDraft,
+      isDesktop,
+      onPatchTab,
+      onTrackRequestStart,
+      onTrackRequestEnd,
+      onAuditBlocked,
+    ],
+  );
+
+  async function handleSubmitRowEdits(
+    tableName: string,
+    edits: RowEditPatchItem[],
+  ) {
+    if (!isDesktop || !selectedConnection) {
+      return;
+    }
+    setSubmittingRowEdits(true);
+    onTrackRequestStart();
+    try {
+      const res = await desktopClient.invokeCapability({
+        capabilityId: "db.edit_rows",
+        targetId: selectedConnection.ref,
+        params: {
+          table: tableName,
+          edits,
+        },
+        timeoutMs: 30_000,
+      });
+      if (!res.ok && !res.unavailable && res.error.auditBlocked) {
+        onAuditBlocked();
+      }
+      onRefreshApprovals();
+      if (res.ok) {
+        onPatchTab({
+          lastInvocationId: res.data.invocationId,
+          databaseResultTab: "messages",
+        });
+        setQueryState({
+          phase: "ready",
+          response: res.data,
+          sessionResult: null,
+          error: null,
+        });
+      } else if (!res.unavailable) {
+        setQueryState({
+          phase: res.error.auditBlocked ? "audit_blocked" : "error",
+          response: null,
+          error: res.error,
+        });
+      }
+    } finally {
+      setSubmittingRowEdits(false);
+      onTrackRequestEnd();
+    }
+  }
+
+  useEffect(() => {
+    if (isFocused) {
+      onRegisterRunSql(() => {
+        void runSql();
+      });
+    }
+  }, [isFocused, runSql, onRegisterRunSql]);
+
+  function handleSelectTreeConnection(conn: ConnectionDetail) {
+    if (dbSession?.in_transaction && conn.ref !== tab.connectionId) {
+      setPendingTargetSwitch(conn);
+      return;
+    }
+    if (dbSession && conn.ref !== tab.connectionId) {
+      void desktopClient.closeDbSession(dbSession.session_id);
+      setDbSession(null);
+      onRefreshWorkload();
+    }
+    onSetConnection(conn);
+  }
+
+  function handleSelectTable(dbName: string, table: TableSchema) {
+    setSelectedTableKey(`${dbName}.${table.name}`);
+    if (tab.databaseTab === "data" && selectedConnection) {
+      const previewSql = `SELECT * FROM ${quoteSqlIdent(table.name, sqlEngine)} LIMIT 200`;
+      onPatchTab({ sqlDraft: previewSql, dirty: true });
+      void runSql(previewSql);
+    }
+  }
 
   const matchingPendingApproval = useMemo(() => {
     if (
@@ -204,27 +981,10 @@ export function DatabasePage({
         (item) =>
           item.connectionName === selectedConnection.name &&
           item.principalKind === "human" &&
-          item.capability === "db.query",
+          item.capability.startsWith("db."),
       ) ?? null
     );
   }, [selectedConnection, pendingApprovalsResource]);
-
-  function handleSelectTable(dbName: string, table: TableSchema) {
-    setSelectedTableKey(`${dbName}.${table.name}`);
-    if (sqlTab === "data" && selectedConnection) {
-      const engine =
-        schemaResource.status === "ready"
-          ? schemaResource.data.engine
-          : selectedConnection.backendKind === "mysql"
-            ? "mysql"
-            : selectedConnection.backendKind === "postgres"
-              ? "postgres"
-              : "sqlite";
-      const previewSql = `SELECT * FROM ${quoteSqlIdentifier(table.name, engine)} LIMIT 100`;
-      onSqlDraftChange(previewSql);
-      onRunSql(previewSql);
-    }
-  }
 
   const queryTable =
     queryState.phase === "ready" &&
@@ -232,73 +992,64 @@ export function DatabasePage({
       ? queryState.response.output.body
       : null;
 
+  const invokeRollbackDraft = extractRollbackDraftFromInvoke(
+    queryState.response,
+  );
+  const activeRollbackDraft =
+    queryState.sessionResult?.rollbackDraft ??
+    invokeRollbackDraft ??
+    dmlPreview?.rollbackDraft ??
+    null;
+
   const explainText =
     explainState.phase === "ready" &&
     explainState.response?.output.body.type === "text"
       ? explainState.response.output.body.text
       : null;
 
-  const statusText = useMemo(() => {
-    if (formatHint) {
-      return formatHint;
-    }
-    if (!isDesktop) {
-      return "浏览器预览模式 · 查询已禁用";
-    }
-    if (!selectedConnection) {
-      return "请先在左侧选择数据库连接";
-    }
-    if (matchingPendingApproval) {
-      return `等待审批中 · ${matchingPendingApproval.invocationId.slice(0, 8)}`;
-    }
-    if (queryState.phase === "running" || explainState.phase === "running") {
-      return "正在经由 Dispatcher 执行…";
-    }
-    if (queryState.phase === "audit_blocked") {
-      return "审计写入失败 · 结果已阻断隐藏";
-    }
-    if (queryState.phase === "ready" && queryState.response && queryTable) {
-      return `返回 ${queryTable.rows.length} 行${
-        queryState.response.truncated ? "（已截断）" : ""
-      } · 审计 #${queryState.response.auditSeq}`;
-    }
-    if (queryState.phase === "error" && queryState.error) {
-      return `执行未完成（${queryState.error.code}）`;
-    }
-    return "就绪 · Cmd/Ctrl + Enter 运行";
-  }, [
-    formatHint,
-    isDesktop,
-    selectedConnection,
-    matchingPendingApproval,
-    queryState,
-    explainState,
-    queryTable,
-  ]);
+  const lineCount = Math.max(1, tab.sqlDraft.split("\n").length);
 
   return (
-    <div className="ok-split">
+    <div
+      className={[
+        "ok-split",
+        isSplit ? "ok-split-pane" : "",
+        isSplit && isFocused ? "ok-split-pane--focused" : "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      onMouseDown={onFocus}
+      data-pane-side={paneSide}
+      data-tab-revision={tab.revision}
+    >
       <aside className="ok-pane" aria-label="数据库资源树">
         <div className="ok-between ok-pane__head">
-          <h3>{mode === "redis" ? "Redis" : "数据库"}</h3>
+          <h3>{tab.databaseMode === "redis" ? "Redis" : "数据库"}</h3>
           <div className="ok-tools">
-            {mode === "sql" && selectedConnection && isDesktop && (
-              <button
-                type="button"
-                className="ok-icon-btn ok-icon-btn--sm"
-                aria-label="刷新表结构"
-                title="刷新表结构 (db.schema)"
-                onClick={onRefreshSchema}
-              >
-                <Icon name="RefreshCw" size={14} />
-              </button>
-            )}
+            {tab.databaseMode === "sql" &&
+              selectedConnection &&
+              selectedConnection.kind !== "redis" &&
+              isDesktop && (
+                <button
+                  type="button"
+                  className="ok-icon-btn ok-icon-btn--sm"
+                  aria-label="刷新表结构"
+                  title="刷新表结构 (db.schema)"
+                  onClick={() => void loadSchema(selectedConnection.ref)}
+                >
+                  <Icon name="RefreshCw" size={14} />
+                </button>
+              )}
             <button
               type="button"
               className="ok-icon-btn ok-icon-btn--sm"
               aria-label="新建数据库连接"
               title="新建数据库连接"
-              onClick={onOpenNewConnection}
+              onClick={() =>
+                onOpenNewConnection(
+                  tab.databaseMode === "redis" ? "redis" : "sqlite",
+                )
+              }
             >
               <Icon name="Plus" size={15} />
             </button>
@@ -312,19 +1063,25 @@ export function DatabasePage({
         >
           <button
             type="button"
-            className={mode === "sql" ? "ok-seg__btn ok-seg__btn--on" : "ok-seg__btn"}
-            aria-pressed={mode === "sql"}
-            onClick={() => onModeChange("sql")}
+            className={
+              tab.databaseMode === "sql"
+                ? "ok-seg__btn ok-seg__btn--on"
+                : "ok-seg__btn"
+            }
+            aria-pressed={tab.databaseMode === "sql"}
+            onClick={() => onPatchTab({ databaseMode: "sql" })}
           >
             SQL
           </button>
           <button
             type="button"
             className={
-              mode === "redis" ? "ok-seg__btn ok-seg__btn--on" : "ok-seg__btn"
+              tab.databaseMode === "redis"
+                ? "ok-seg__btn ok-seg__btn--on"
+                : "ok-seg__btn"
             }
-            aria-pressed={mode === "redis"}
-            onClick={() => onModeChange("redis")}
+            aria-pressed={tab.databaseMode === "redis"}
+            onClick={() => onPatchTab({ databaseMode: "redis" })}
           >
             Redis
           </button>
@@ -335,19 +1092,17 @@ export function DatabasePage({
           <input
             type="text"
             value={treeFilter}
-            onChange={(event) => setTreeFilter(event.target.value)}
-            placeholder={mode === "redis" ? "按键名筛选…" : "搜索连接或表名…"}
+            onChange={(e) => setTreeFilter(e.target.value)}
+            placeholder={
+              tab.databaseMode === "redis"
+                ? "筛选 Redis 连接…"
+                : "搜索连接或表名…"
+            }
             aria-label="筛选数据库对象"
           />
         </div>
 
-        {mode === "redis" ? (
-          <ServiceStatusCard
-            compact
-            resource={OFFLINE_SERVICE_RESOURCES.redisKeys}
-            title="Redis 键列表（v0.1.x 待接入）"
-          />
-        ) : connectionsResource.status !== "ready" ? (
+        {connectionsResource.status !== "ready" ? (
           <ServiceStatusCard
             compact
             resource={connectionsResource}
@@ -357,7 +1112,11 @@ export function DatabasePage({
                 <button
                   type="button"
                   className="ok-btn ok-btn--secondary ok-btn--sm"
-                  onClick={onOpenNewConnection}
+                  onClick={() =>
+                    onOpenNewConnection(
+                      tab.databaseMode === "redis" ? "redis" : "sqlite",
+                    )
+                  }
                 >
                   新建连接
                 </button>
@@ -366,15 +1125,19 @@ export function DatabasePage({
           />
         ) : (
           <div className="ok-stack-sm">
-            <div className="ok-pane__group">关系型数据库连接</div>
-            {sqlConnections.length === 0 ? (
+            <div className="ok-pane__group">
+              {tab.databaseMode === "redis" ? "Redis 连接" : "关系型数据库连接"}
+            </div>
+            {filteredTreeConnections.length === 0 ? (
               <p className="ok-pane__empty-hint">
-                暂无 SQLite / MySQL / PostgreSQL 连接，请点击右上角「+」新建。
+                {tab.databaseMode === "redis"
+                  ? "暂无 Redis 连接，点击右上角「+」新建。"
+                  : "暂无 SQLite / MySQL / PostgreSQL 连接，点击右上角「+」新建。"}
               </p>
             ) : (
               <div className="ok-pane-nav">
-                {sqlConnections.map((conn) => {
-                  const active = conn.ref === workspace.targetRef;
+                {filteredTreeConnections.map((conn) => {
+                  const active = conn.ref === tab.connectionId;
                   return (
                     <button
                       key={conn.ref}
@@ -384,11 +1147,17 @@ export function DatabasePage({
                           ? "ok-pane-item ok-pane-item--active"
                           : "ok-pane-item"
                       }
-                      onClick={() => onSelectConnection(conn.ref)}
+                      onClick={() => handleSelectTreeConnection(conn)}
                       title={`${conn.name} (${formatEnvironmentLabel(conn.environment)})`}
                     >
                       <Icon
-                        name={conn.kind === "sqlite" ? "HardDrive" : "Database"}
+                        name={
+                          conn.kind === "redis"
+                            ? "Layers3"
+                            : conn.kind === "sqlite"
+                              ? "HardDrive"
+                              : "Database"
+                        }
                         size={14}
                       />
                       <span className="ok-clip">{conn.name}</span>
@@ -402,64 +1171,69 @@ export function DatabasePage({
               </div>
             )}
 
-            {selectedConnection && (
-              <>
-                <div className="ok-pane__group">表与视图结构</div>
-                {schemaResource.status === "loading" ? (
-                  <p className="ok-pane__empty-hint">正在探测 db.schema…</p>
-                ) : schemaResource.status === "error" ? (
-                  <ServiceStatusCard
-                    compact
-                    resource={schemaResource}
-                    title="表结构加载失败"
-                    action={
-                      <button
-                        type="button"
-                        className="ok-btn ok-btn--secondary ok-btn--sm"
-                        onClick={onRefreshSchema}
-                      >
-                        重试
-                      </button>
-                    }
-                  />
-                ) : schemaResource.status === "ready" ? (
-                  flattenedTables.length === 0 ? (
-                    <p className="ok-pane__empty-hint">
-                      当前库中没有匹配的表或视图。
-                    </p>
+            {tab.databaseMode === "sql" &&
+              selectedConnection &&
+              selectedConnection.kind !== "redis" && (
+                <>
+                  <div className="ok-pane__group">表与视图结构</div>
+                  {schemaResource.status === "loading" ? (
+                    <p className="ok-pane__empty-hint">正在探测 db.schema…</p>
+                  ) : schemaResource.status === "error" ? (
+                    <ServiceStatusCard
+                      compact
+                      resource={schemaResource}
+                      title="表结构加载失败"
+                      action={
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn--secondary ok-btn--sm"
+                          onClick={() => void loadSchema(selectedConnection.ref)}
+                        >
+                          重试
+                        </button>
+                      }
+                    />
+                  ) : schemaResource.status === "ready" ? (
+                    flattenedTables.length === 0 ? (
+                      <p className="ok-pane__empty-hint">
+                        当前库中没有匹配的表或视图。
+                      </p>
+                    ) : (
+                      <div className="ok-pane-nav">
+                        {flattenedTables.map(({ dbName, table, key }) => {
+                          const isActive =
+                            activeTable?.name === table.name &&
+                            (selectedTableKey === key ||
+                              selectedTableKey === null);
+                          return (
+                            <button
+                              key={key}
+                              type="button"
+                              className={
+                                isActive
+                                  ? "ok-pane-item ok-pane-item--active"
+                                  : "ok-pane-item"
+                              }
+                              onClick={() => handleSelectTable(dbName, table)}
+                              title={`${dbName}.${table.name} (${table.columns.length} 列)`}
+                            >
+                              <Icon name="ListTree" size={13} />
+                              <span className="ok-clip">{table.name}</span>
+                              <span className="ok-muted ok-small">
+                                {table.columns.length}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )
                   ) : (
-                    <div className="ok-pane-nav">
-                      {flattenedTables.map(({ dbName, table, key }) => {
-                        const isActive =
-                          activeTable?.name === table.name &&
-                          (selectedTableKey === key || selectedTableKey === null);
-                        return (
-                          <button
-                            key={key}
-                            type="button"
-                            className={
-                              isActive
-                                ? "ok-pane-item ok-pane-item--active"
-                                : "ok-pane-item"
-                            }
-                            onClick={() => handleSelectTable(dbName, table)}
-                            title={`${dbName}.${table.name} (${table.columns.length} 列)`}
-                          >
-                            <Icon name="ListTree" size={13} />
-                            <span className="ok-clip">{table.name}</span>
-                            <span className="ok-muted ok-small">
-                              {table.columns.length}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )
-                ) : (
-                  <p className="ok-pane__empty-hint">选择连接后自动加载结构树。</p>
-                )}
-              </>
-            )}
+                    <p className="ok-pane__empty-hint">
+                      选择连接后自动加载结构树。
+                    </p>
+                  )}
+                </>
+              )}
           </div>
         )}
       </aside>
@@ -467,15 +1241,29 @@ export function DatabasePage({
       <div className="ok-workspace">
         <div className="ok-workhead">
           <div className="ok-row ok-min-w-0">
+            {isSplit && (
+              <span
+                className={
+                  isFocused ? "ok-tag ok-tag--blue" : "ok-tag ok-tag--muted"
+                }
+              >
+                {paneSide === "left" ? "左面板" : "右面板"}
+                {isFocused ? " · 焦点" : ""}
+              </span>
+            )}
             <Icon
-              name={mode === "redis" ? "Layers3" : "Database"}
+              name={tab.databaseMode === "redis" ? "Layers3" : "Database"}
               size={16}
-              className={mode === "redis" ? "ok-red-text" : "ok-accent-text"}
+              className={
+                tab.databaseMode === "redis"
+                  ? "ok-red-text"
+                  : "ok-accent-text"
+              }
             />
             <strong className="ok-clip">
               {selectedConnection
                 ? selectedConnection.name
-                : mode === "redis"
+                : tab.databaseMode === "redis"
                   ? "未选择 Redis 连接"
                   : "未选择数据库连接"}
             </strong>
@@ -492,59 +1280,109 @@ export function DatabasePage({
             </span>
             <span
               className={
-                selectedConnection?.permission === "readonly"
-                  ? "ok-tag ok-tag--green"
-                  : "ok-tag ok-tag--muted"
+                selectedConnection?.permission === "readwrite"
+                  ? "ok-tag ok-tag--blue"
+                  : selectedConnection?.permission === "readonly"
+                    ? "ok-tag ok-tag--green"
+                    : "ok-tag ok-tag--muted"
               }
             >
               <Icon name="LockKeyhole" size={12} />
               <span>
-                {selectedConnection?.permission === "readonly"
-                  ? "只读执行 · v0.1-alpha"
-                  : "权限未知 · 已禁用执行"}
+                {selectedConnection?.permission === "readwrite"
+                  ? "受控读写"
+                  : selectedConnection?.permission === "readonly"
+                    ? "默认只读 · 写需审批"
+                    : "未选连接"}
               </span>
+            </span>
+            <span className="ok-muted ok-mono ok-small">
+              rev #{tab.revision}
             </span>
           </div>
 
           <div className="ok-tools">
+            {tab.databaseMode === "sql" &&
+              selectedConnection &&
+              selectedConnection.kind !== "redis" &&
+              isDesktop && (
+                <>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--ghost ok-btn--sm"
+                    onClick={() => setShowExportModal(true)}
+                  >
+                    <Icon name="Download" size={13} />
+                    <span>脱敏导出</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--ghost ok-btn--sm"
+                    onClick={() => setShowImportModal(true)}
+                  >
+                    <Icon name="Upload" size={13} />
+                    <span>受控导入</span>
+                  </button>
+                </>
+              )}
             <button
               type="button"
-              className="ok-btn ok-btn--secondary ok-btn--sm"
-              onClick={onOpenNewConnection}
+              className="ok-btn ok-btn--ghost ok-btn--sm"
+              onClick={() => setShowHistoryModal(true)}
             >
-              新建连接
+              <Icon name="History" size={13} />
+              <span>历史/片段</span>
             </button>
           </div>
         </div>
 
-        {mode === "redis" ? (
-          <div className="ok-page-scroll">
-            <div className="ok-pad ok-stack">
-              <div className="ok-between">
-                <div>
-                  <h2>Redis 键值工作区（v0.1.x 待接入）</h2>
-                  <p className="ok-muted">
-                    选定 Redis 连接并接入 <code>redis.scan / redis.get</code>{" "}
-                    后可按 DB 浏览键值与 TTL。当前 v0.1-alpha 仅开放关系型数据库只读联调。
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  className="ok-btn ok-btn--secondary ok-btn--sm"
-                  disabled
-                  title="Redis 服务尚未接入"
-                >
-                  <Icon name="RefreshCw" size={14} />
-                  <span>刷新</span>
-                </button>
-              </div>
-
-              <ServiceStatusCard
-                resource={OFFLINE_SERVICE_RESOURCES.redisKeys}
-                title="键值预览尚未接入"
-              />
+        {/* 切换目标时存在未提交事务的强制提醒条 */}
+        {pendingTargetSwitch && dbSession?.in_transaction && (
+          <div className="ok-inline-banner ok-inline-banner--amber" role="alert">
+            <div className="ok-row ok-min-w-0">
+              <Icon name="TriangleAlert" size={15} className="ok-amber-text" />
+              <span className="ok-small">
+                当前连接存在<strong>未提交事务</strong>！切换到{" "}
+                <code>{pendingTargetSwitch.name}</code> 前，请选择回滚并切换或保留当前事务。
+              </span>
+            </div>
+            <div className="ok-tools">
+              <button
+                type="button"
+                className="ok-btn ok-btn--secondary ok-btn--sm"
+                onClick={() => setPendingTargetSwitch(null)}
+              >
+                留在当前事务
+              </button>
+              <button
+                type="button"
+                className="ok-btn ok-btn--danger ok-btn--sm"
+                onClick={async () => {
+                  const nextConn = pendingTargetSwitch;
+                  setPendingTargetSwitch(null);
+                  await desktopClient.closeDbSession(dbSession.session_id);
+                  setDbSession(null);
+                  onRefreshWorkload();
+                  onSetConnection(nextConn);
+                }}
+              >
+                回滚关闭会话并切换
+              </button>
             </div>
           </div>
+        )}
+
+        {tab.databaseMode === "redis" ? (
+          <RedisPanel
+            runtime={runtime}
+            connection={
+              selectedConnection?.kind === "redis" ? selectedConnection : null
+            }
+            onJumpToAudit={onJumpToAudit}
+            onOpenNewRedisConnection={() => onOpenNewConnection("redis")}
+            onRefreshApprovals={onRefreshApprovals}
+            onAuditBlocked={onAuditBlocked}
+          />
         ) : (
           <>
             <div className="ok-tabs" role="tablist" aria-label="数据库视图标签">
@@ -559,42 +1397,38 @@ export function DatabasePage({
                   key={id}
                   type="button"
                   role="tab"
-                  aria-selected={sqlTab === id}
-                  className={sqlTab === id ? "ok-tab ok-tab--on" : "ok-tab"}
-                  onClick={() => onSqlTabChange(id)}
+                  aria-selected={tab.databaseTab === id}
+                  className={
+                    tab.databaseTab === id ? "ok-tab ok-tab--on" : "ok-tab"
+                  }
+                  onClick={() => onPatchTab({ databaseTab: id })}
                 >
                   {label}
                 </button>
               ))}
             </div>
 
+            {/* 主执行工具栏 */}
             <div className="ok-toolbar">
               <div className="ok-tools">
                 <button
                   type="button"
                   className="ok-btn ok-btn--primary ok-btn--sm"
-                  disabled={!canExecute}
-                  title={
-                    canExecute
-                      ? "执行当前 SQL (Cmd/Ctrl + Enter)"
-                      : "需先在桌面端选择关系型数据库连接并输入 SQL"
-                  }
-                  onClick={() => onRunSql()}
+                  disabled={!canExecuteSql}
+                  onClick={() => void runSql()}
+                  title="执行当前 SQL (Cmd/Ctrl + Enter)"
                 >
                   <Icon name="Play" size={13} />
                   <span>
-                    {queryState.phase === "running" ||
-                    queryState.phase === "awaiting_approval"
-                      ? "执行中…"
-                      : "运行"}
+                    {queryState.phase === "running" ? "执行中…" : "运行"}
                   </span>
                 </button>
                 <button
                   type="button"
                   className="ok-btn ok-btn--secondary ok-btn--sm"
-                  disabled={!canExecute}
-                  title="执行只读 EXPLAIN（强制 ≤ 5 秒超时，无写副作用）"
-                  onClick={() => onExplainSql()}
+                  disabled={!canExecuteSql}
+                  onClick={() => void runExplain()}
+                  title="执行只读 EXPLAIN（≤ 5 秒超时，无写副作用）"
                 >
                   <Icon name="ListTree" size={13} />
                   <span>
@@ -604,29 +1438,39 @@ export function DatabasePage({
                 <button
                   type="button"
                   className="ok-btn ok-btn--secondary ok-btn--sm"
+                  disabled={!canExecuteSql || sessionBusy}
+                  onClick={() => void handlePreviewDml()}
+                  title="在只读/SAVEPOINT 沙箱内预估写操作影响行数并生成回滚草稿"
+                >
+                  <Icon name="ShieldCheck" size={13} />
+                  <span>写前预览与回滚草稿</span>
+                </button>
+                <button
+                  type="button"
+                  className="ok-btn ok-btn--ghost ok-btn--sm"
                   onClick={() => {
-                    onSqlDraftChange(formatSqlLocally(sqlDraft));
-                    setFormatHint("已本地排版当前草稿（未向任何数据库发送请求）。");
+                    onPatchTab({
+                      sqlDraft: formatSqlLocally(tab.sqlDraft),
+                      dirty: true,
+                    });
+                    setFormatHint("已本地排版当前 SQL 草稿。");
                   }}
                 >
                   <Icon name="AlignLeft" size={13} />
-                  <span>格式化草稿</span>
+                  <span>格式化</span>
                 </button>
               </div>
 
               <div className="ok-tools">
-                {queryState.response && (
+                {tab.lastInvocationId && (
                   <button
                     type="button"
                     className="ok-btn ok-btn--ghost ok-btn--sm"
-                    onClick={() =>
-                      onJumpToAudit(queryState.response!.invocationId)
-                    }
-                    title="按调用编号跳转到审计日志查看完整记录"
+                    onClick={() => onJumpToAudit(tab.lastInvocationId!)}
                   >
                     <Icon name="ScrollText" size={13} />
                     <span className="ok-mono">
-                      审计 {queryState.response.invocationId.slice(0, 8)}
+                      审计 {tab.lastInvocationId.slice(0, 8)}
                     </span>
                   </button>
                 )}
@@ -641,12 +1485,132 @@ export function DatabasePage({
               </div>
             </div>
 
+            {/* 受控 SQL 事务会话栏 */}
+            {isDesktop &&
+              selectedConnection &&
+              selectedConnection.kind !== "redis" && (
+                <div
+                  className="ok-txbar"
+                  role="region"
+                  aria-label="SQL 事务会话控制"
+                >
+                  <div className="ok-tools">
+                    <span className="ok-small ok-muted">事务会话：</span>
+                    {!dbSession ? (
+                      <button
+                        type="button"
+                        className="ok-btn ok-btn--secondary ok-btn--sm"
+                        disabled={sessionBusy}
+                        onClick={() => void handleOpenDbSession()}
+                      >
+                        开启受控会话 (DbSession)
+                      </button>
+                    ) : (
+                      <>
+                        <span
+                          className={
+                            dbSession.in_transaction
+                              ? "ok-tag ok-tag--amber"
+                              : "ok-tag ok-tag--green"
+                          }
+                        >
+                          {dbSession.in_transaction
+                            ? `事务进行中${
+                                dbSession.savepoints.length > 0
+                                  ? ` · SP(${dbSession.savepoints.length})`
+                                  : ""
+                              }`
+                            : `会话就绪 · ${dbSession.session_id.slice(0, 8)}`}
+                        </span>
+                        {!dbSession.in_transaction ? (
+                          <button
+                            type="button"
+                            className="ok-btn ok-btn--secondary ok-btn--sm"
+                            disabled={sessionBusy}
+                            onClick={() => void handleBeginTx()}
+                          >
+                            BEGIN
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn--secondary ok-btn--sm"
+                              disabled={sessionBusy}
+                              onClick={() => void handleSavepoint()}
+                            >
+                              SAVEPOINT
+                            </button>
+                            {dbSession.savepoints.length > 0 && (
+                              <button
+                                type="button"
+                                className="ok-btn ok-btn--secondary ok-btn--sm"
+                                disabled={sessionBusy}
+                                onClick={() => void handleRollbackToSavepoint()}
+                              >
+                                回滚保存点
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn--primary ok-btn--sm"
+                              disabled={sessionBusy}
+                              onClick={() => void handleCommitTx()}
+                            >
+                              COMMIT
+                            </button>
+                            <button
+                              type="button"
+                              className="ok-btn ok-btn--danger ok-btn--sm"
+                              disabled={sessionBusy}
+                              onClick={() => void handleRollbackTx()}
+                            >
+                              ROLLBACK
+                            </button>
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn--ghost ok-btn--sm"
+                          onClick={() => void handleCancelActiveQuery()}
+                          title="尝试中止当前会话中正在运行的查询"
+                        >
+                          <Icon name="Square" size={12} />
+                          <span>取消查询</span>
+                        </button>
+                        <button
+                          type="button"
+                          className="ok-btn ok-btn--ghost ok-btn--sm"
+                          disabled={sessionBusy}
+                          onClick={() => void handleCloseDbSession()}
+                        >
+                          关闭会话
+                        </button>
+                      </>
+                    )}
+                  </div>
+                  {sessionBanner && (
+                    <span className="ok-small ok-muted ok-clip">
+                      {sessionBanner}
+                    </span>
+                  )}
+                </div>
+              )}
+
             {matchingPendingApproval && (
-              <div className="ok-inline-banner ok-inline-banner--amber" role="status">
+              <div
+                className="ok-inline-banner ok-inline-banner--amber"
+                role="status"
+              >
                 <div className="ok-row ok-min-w-0">
-                  <Icon name="ShieldCheck" size={15} className="ok-amber-text" />
+                  <Icon
+                    name="ShieldCheck"
+                    size={15}
+                    className="ok-amber-text"
+                  />
                   <span className="ok-small">
-                    该语句已进入人工审批队列（风险 {matchingPendingApproval.riskLevel} · 调用{" "}
+                    该语句已进入人工审批队列（{matchingPendingApproval.riskLevel}{" "}
+                    · 调用{" "}
                     <code className="ok-mono">
                       {matchingPendingApproval.invocationId.slice(0, 8)}
                     </code>
@@ -663,14 +1627,7 @@ export function DatabasePage({
               </div>
             )}
 
-            {queryState.phase === "ready" && queryState.response?.notice && (
-              <div className="ok-inline-banner ok-inline-banner--blue" role="status">
-                <Icon name="Info" size={14} />
-                <span className="ok-small">{queryState.response.notice}</span>
-              </div>
-            )}
-
-            {sqlTab === "sql" && (
+            {tab.databaseTab === "sql" && (
               <div className="ok-sql-editor-wrap">
                 <div className="ok-sql-gutter" aria-hidden="true">
                   {Array.from({ length: lineCount }, (_, index) => (
@@ -679,19 +1636,25 @@ export function DatabasePage({
                 </div>
                 <textarea
                   className="ok-sql-editor"
-                  value={sqlDraft}
-                  onChange={(event) => {
-                    onSqlDraftChange(event.target.value);
+                  value={tab.sqlDraft}
+                  onChange={(e) => {
+                    onPatchTab({
+                      sqlDraft: e.target.value,
+                      dirty: e.target.value.trim().length > 0,
+                    });
                     setFormatHint(null);
                   }}
-                  onFocus={() => onSqlFocusChange(true)}
+                  onFocus={() => {
+                    onFocus();
+                    onSqlFocusChange(true);
+                  }}
                   onBlur={() => onSqlFocusChange(false)}
                   spellCheck={false}
                   aria-label="SQL 编辑器"
                   placeholder={
                     selectedConnection
-                      ? `-- 目标：${selectedConnection.name}（${formatEnvironmentLabel(selectedConnection.environment)}），按 Cmd/Ctrl + Enter 运行只读 SQL`
-                      : "-- 在左侧选择数据库连接后编写 SQL（草稿按目标独立驻留内存，绝不跨目标串用）"
+                      ? `-- 目标：${selectedConnection.name}（${formatEnvironmentLabel(selectedConnection.environment)}），按 Cmd/Ctrl + Enter 运行`
+                      : "-- 在左侧选择数据库连接后编写 SQL（各标签与分屏面板独立保存草稿，绝不串数据）"
                   }
                 />
               </div>
@@ -706,8 +1669,8 @@ export function DatabasePage({
                 >
                   {(
                     [
-                      ["rows", sqlTab === "schema" ? "字段定义" : "结果集"],
-                      ["messages", "消息"],
+                      ["rows", tab.databaseTab === "schema" ? "字段定义" : "结果集"],
+                      ["messages", "消息与回滚草稿"],
                       ["plan", "执行计划"],
                     ] as const
                   ).map(([id, label]) => (
@@ -715,25 +1678,35 @@ export function DatabasePage({
                       key={id}
                       type="button"
                       role="tab"
-                      aria-selected={resultTab === id}
+                      aria-selected={tab.databaseResultTab === id}
                       className={
-                        resultTab === id ? "ok-tab ok-tab--on" : "ok-tab"
+                        tab.databaseResultTab === id
+                          ? "ok-tab ok-tab--on"
+                          : "ok-tab"
                       }
-                      onClick={() => onResultTabChange(id)}
+                      onClick={() => onPatchTab({ databaseResultTab: id })}
                     >
                       {label}
                     </button>
                   ))}
                 </div>
-                <span className="ok-muted ok-small ok-clip">{statusText}</span>
+                <span className="ok-muted ok-small ok-clip">
+                  {formatHint ??
+                    (queryState.phase === "running"
+                      ? "正在经由 Dispatcher 执行…"
+                      : queryTable
+                        ? `返回 ${queryTable.rows.length.toLocaleString()} 行${
+                            queryState.response?.truncated ? "（已截断）" : ""
+                          }`
+                        : queryState.sessionResult
+                          ? `影响 ${queryState.sessionResult.result.rows_affected} 行`
+                          : "就绪 · Cmd/Ctrl + Enter 运行")}
+                </span>
               </div>
 
-              <div
-                className="ok-results-scroll"
-                tabIndex={0}
-                aria-label="查询结果与字段滚动区域"
-              >
-                {sqlTab === "schema" && resultTab === "rows" ? (
+              <div className="ok-results-scroll ok-results-scroll--flex">
+                {tab.databaseTab === "schema" &&
+                tab.databaseResultTab === "rows" ? (
                   activeTable ? (
                     <div className="ok-stack">
                       <table className="ok-data-table">
@@ -770,270 +1743,355 @@ export function DatabasePage({
                           ))}
                         </tbody>
                       </table>
-
-                      {activeTable.indexes.length > 0 && (
-                        <div className="ok-pad">
-                          <h3 className="ok-small">索引定义</h3>
-                          <div className="ok-stack-sm ok-mt-8">
-                            {activeTable.indexes.map((idx) => (
-                              <div key={idx.name} className="ok-inset ok-small">
-                                <div className="ok-between">
-                                  <strong className="ok-mono">{idx.name}</strong>
-                                  <span className="ok-tag ok-tag--muted">
-                                    {idx.unique ? "UNIQUE" : "INDEX"}
-                                  </span>
-                                </div>
-                                <span className="ok-muted ok-mono">
-                                  ({idx.columns.join(", ")})
-                                </span>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-                      )}
                     </div>
                   ) : (
                     <div className="ok-pad">
-                      <ServiceStatusCard
-                        compact
-                        resource={
-                          schemaResource.status === "ready"
-                            ? {
-                                status: "empty",
-                                message: "请在左侧结构树选择一张表查看列与索引定义。",
-                              }
-                            : schemaResource
-                        }
-                        title="表结构视图"
-                      />
+                      <p className="ok-muted ok-small">
+                        请在左侧选择一张表查看完整列定义与主键索引。
+                      </p>
                     </div>
                   )
-                ) : resultTab === "rows" ? (
-                  queryState.phase === "audit_blocked" ? (
+                ) : tab.databaseResultTab === "rows" ? (
+                  queryState.phase === "running" ? (
+                    <div className="ok-pad">
+                      <p className="ok-muted">正在执行 SQL 查询…</p>
+                    </div>
+                  ) : queryState.phase === "audit_blocked" ? (
                     <div className="ok-pad">
                       <div className="ok-note ok-note--red" role="alert">
                         <Icon name="TriangleAlert" size={16} />
-                        <div>
-                          <strong>结果已按安全红线隐藏</strong>
-                          <p>
-                            {queryState.error?.message ??
-                              "审计写入失败，无法确认最终状态。请核对后再操作。"}
-                          </p>
-                        </div>
+                        <span>
+                          审计写入失败，查询结果已被阻断隐藏，请先核对本地审计存储。
+                        </span>
                       </div>
                     </div>
                   ) : queryState.phase === "error" && queryState.error ? (
                     <div className="ok-pad">
                       <div className="ok-note ok-note--red" role="alert">
                         <Icon name="TriangleAlert" size={16} />
-                        <div className="ok-stack-sm">
-                          <strong>执行未通过（{queryState.error.code}）</strong>
+                        <div>
+                          <strong>执行未完成 ({queryState.error.code})</strong>
                           <p>{queryState.error.message}</p>
-                          {queryState.error.invocationId && (
-                            <div>
-                              <button
-                                type="button"
-                                className="ok-btn ok-btn--secondary ok-btn--sm"
-                                onClick={() =>
-                                  onJumpToAudit(queryState.error!.invocationId!)
-                                }
-                              >
-                                查看对应审计记录
-                              </button>
-                            </div>
-                          )}
                         </div>
                       </div>
                     </div>
                   ) : queryTable ? (
-                    <div>
-                      {queryState.response?.truncated && (
-                        <div
-                          className="ok-inline-banner ok-inline-banner--amber"
-                          role="status"
-                        >
-                          <Icon name="TriangleAlert" size={14} />
-                          <span className="ok-small">
-                            结果已按安全上限截断（返回 {queryTable.rows.length}{" "}
-                            行）。请补充更精确的 <code>WHERE</code> 或{" "}
-                            <code>LIMIT</code> 条件。
-                          </span>
-                        </div>
-                      )}
-                      <table className="ok-data-table">
-                        <thead>
-                          <tr>
-                            <th>#</th>
-                            {queryTable.columns.map((col) => (
-                              <th key={col}>{col}</th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {queryTable.rows.length === 0 ? (
-                            <tr className="ok-data-table__empty-row">
-                              <td colSpan={queryTable.columns.length + 1}>
-                                查询成功，返回 0 行结果。
-                              </td>
-                            </tr>
-                          ) : (
-                            queryTable.rows.map((row, rowIdx) => (
-                              <tr key={rowIdx}>
-                                <td className="ok-muted">{rowIdx + 1}</td>
-                                {row.map((cell, colIdx) => (
-                                  <td
-                                    key={colIdx}
-                                    className={
-                                      cell === null
-                                        ? "ok-muted ok-mono"
-                                        : "ok-mono"
-                                    }
-                                  >
-                                    {formatCellValue(cell)}
-                                  </td>
-                                ))}
-                              </tr>
-                            ))
-                          )}
-                        </tbody>
-                      </table>
-                    </div>
+                    <VirtualResultTable
+                      columns={queryTable.columns}
+                      rows={queryTable.rows}
+                      engine={sqlEngine}
+                      activeTable={activeTable}
+                      canEditRows={
+                        isDesktop &&
+                        selectedConnection !== null &&
+                        selectedConnection.kind !== "redis"
+                      }
+                      submittingEdits={submittingRowEdits}
+                      onSubmitRowEdits={(tName, edits) =>
+                        void handleSubmitRowEdits(tName, edits)
+                      }
+                    />
                   ) : (
-                    <div className="ok-pad">
-                      <ServiceStatusCard
-                        compact
-                        resource={
-                          !isDesktop
-                            ? OFFLINE_SERVICE_RESOURCES.databaseQuery
-                            : queryState.phase === "running"
-                              ? { status: "loading" }
-                              : {
-                                  status: "idle",
-                                }
-                        }
-                        title={
-                          selectedConnection
-                            ? "等待执行 SQL 查询"
-                            : "尚未选择数据库连接"
-                        }
-                      />
+                    <div className="ok-pad ok-stack">
+                      <p className="ok-muted ok-small">
+                        执行只读 SELECT 查询后将在此以虚拟表格展示结果集（流畅支撑 10 万行滚动、筛选、脱敏复制与主键行编辑）。
+                      </p>
+                      {activeRollbackDraft && (
+                        <RollbackDraftCard draft={activeRollbackDraft} />
+                      )}
                     </div>
                   )
-                ) : resultTab === "messages" ? (
+                ) : tab.databaseResultTab === "messages" ? (
                   <div className="ok-pad ok-stack">
-                    {queryState.phase === "ready" && queryState.response ? (
+                    {dmlPreview && (
                       <div className="ok-inset ok-stack-sm">
-                        <div className="ok-between">
-                          <strong>最近一次调用回执</strong>
-                          <button
-                            type="button"
-                            className="ok-link-btn"
-                            onClick={() =>
-                              onJumpToAudit(queryState.response!.invocationId)
-                            }
-                          >
-                            跳转到审计日志
-                          </button>
+                        <div className="ok-between ok-wrap-gap">
+                          <strong>写操作预估预览</strong>
+                          <div className="ok-tools">
+                            <span className="ok-tag ok-tag--blue">
+                              {dmlPreview.usedSavepoint
+                                ? "SAVEPOINT 隔离预演"
+                                : dmlPreview.readonlyExplainOnly
+                                  ? "生产只读 EXPLAIN 预估"
+                                  : "只读预估"}
+                            </span>
+                            {dmlPreview.preview &&
+                              dmlPreview.preview.affected !== null && (
+                                <span className="ok-tag ok-tag--amber">
+                                  预计影响 {dmlPreview.preview.affected} 行
+                                </span>
+                              )}
+                          </div>
                         </div>
-                        <div className="ok-kv">
-                          <span>调用编号</span>
-                          <code className="ok-mono">
-                            {queryState.response.invocationId}
-                          </code>
-                          <span>审计序号</span>
-                          <span className="ok-mono">
-                            #{queryState.response.auditSeq}
-                          </span>
-                          <span>策略决策</span>
-                          <span>{queryState.response.decision}</span>
-                          <span>风险等级</span>
-                          <span>{queryState.response.riskLevel}</span>
-                        </div>
+                        {dmlPreview.preview && (
+                          <>
+                            <p className="ok-small">
+                              {dmlPreview.preview.summary}
+                            </p>
+                            {dmlPreview.preview.detail.type === "text" && (
+                              <pre className="ok-license-pre ok-max-h-220">
+                                {dmlPreview.preview.detail.text}
+                              </pre>
+                            )}
+                          </>
+                        )}
                       </div>
-                    ) : queryState.error ? (
-                      <div className="ok-note ok-note--red" role="alert">
-                        <Icon name="TriangleAlert" size={16} />
+                    )}
+
+                    {queryState.sessionResult && (
+                      <div className="ok-note ok-note--green">
+                        <Icon name="CircleCheck" size={15} />
                         <div>
-                          <strong>{queryState.error.code}</strong>
-                          <p>{queryState.error.message}</p>
+                          <strong>
+                            受控会话写操作已执行 · 影响{" "}
+                            {queryState.sessionResult.result.rows_affected}{" "}
+                            行（耗时 {queryState.sessionResult.result.duration_ms}
+                            ms）
+                          </strong>
+                          <p className="ok-small">
+                            {queryState.sessionResult.ddlImplicitCommitNotice ??
+                              (dbSession?.in_transaction
+                                ? "当前变更仍处于未提交事务中，请核对后点击上方 COMMIT 提交或 ROLLBACK 回滚。"
+                                : "语句已执行。")}
+                          </p>
                         </div>
                       </div>
+                    )}
+
+                    {queryState.response &&
+                      queryState.response.output.body.type === "json" && (
+                        <div className="ok-inset">
+                          <strong>执行返回明细</strong>
+                          <pre className="ok-license-pre ok-max-h-220 ok-mt-6">
+                            {JSON.stringify(
+                              queryState.response.output.body.value,
+                              null,
+                              2,
+                            )}
+                          </pre>
+                        </div>
+                      )}
+
+                    {activeRollbackDraft ? (
+                      <RollbackDraftCard draft={activeRollbackDraft} />
                     ) : (
-                      <p className="ok-muted ok-small">
-                        尚无执行消息。提交只读查询、写语句审批或执行计划后将在此展示完整回执与审计追踪编号。
-                      </p>
+                      !dmlPreview &&
+                      !queryState.sessionResult && (
+                        <p className="ok-muted ok-small">
+                          执行写操作或点击「写前预览与回滚草稿」后，此处将展示影响预览与回滚 SQL 草稿（仅作草稿，绝不自动执行）。
+                        </p>
+                      )
                     )}
                   </div>
                 ) : (
-                  <div className="ok-pad ok-stack">
-                    {explainState.phase === "audit_blocked" ? (
-                      <div className="ok-note ok-note--red" role="alert">
-                        <Icon name="TriangleAlert" size={16} />
-                        <span>
-                          {explainState.error?.message ??
-                            "审计写入失败，无法确认最终状态。请核对后再操作。"}
-                        </span>
-                      </div>
+                  <div className="ok-pad">
+                    {explainState.phase === "running" ? (
+                      <p className="ok-muted">正在生成只读执行计划…</p>
                     ) : explainState.phase === "error" && explainState.error ? (
                       <div className="ok-note ok-note--red" role="alert">
-                        <Icon name="TriangleAlert" size={16} />
-                        <div>
-                          <strong>执行计划失败（{explainState.error.code}）</strong>
-                          <p>{explainState.error.message}</p>
-                        </div>
+                        <Icon name="TriangleAlert" size={15} />
+                        <span>{explainState.error.message}</span>
                       </div>
                     ) : explainText ? (
-                      <>
-                        {explainState.response && (
-                          <div className="ok-between">
-                            <span className="ok-tag ok-tag--green">
-                              只读 EXPLAIN · 审计 #{explainState.response.auditSeq}
-                            </span>
-                            <button
-                              type="button"
-                              className="ok-link-btn"
-                              onClick={() =>
-                                onJumpToAudit(
-                                  explainState.response!.invocationId,
-                                )
-                              }
-                            >
-                              查看审计 {explainState.response.invocationId.slice(0, 8)}
-                            </button>
-                          </div>
-                        )}
-                        <pre className="ok-license-pre">{explainText}</pre>
-                      </>
+                      <pre className="ok-license-pre">{explainText}</pre>
                     ) : (
-                      <ServiceStatusCard
-                        compact
-                        resource={
-                          !isDesktop
-                            ? OFFLINE_SERVICE_RESOURCES.databaseQuery
-                            : explainState.phase === "running"
-                              ? { status: "loading" }
-                              : { status: "idle" }
-                        }
-                        title="点击「解释」运行只读 EXPLAIN（强制 ≤ 5 秒超时）"
-                      />
+                      <p className="ok-muted ok-small">
+                        点击工具栏「解释」查看只读 <code>EXPLAIN</code> 执行计划。
+                      </p>
                     )}
                   </div>
                 )}
               </div>
             </div>
-
-            <div className="ok-workfoot">
-              <span className="ok-mono">
-                {selectedConnection
-                  ? `${selectedConnection.name} · rev ${workspace.revision}`
-                  : `目标：未选择 · rev ${workspace.revision}`}
-              </span>
-              <span className="ok-muted">
-                UTF-8 · 草稿按目标驻留内存 ·{" "}
-                {isDesktop ? "仅开放只读执行（写语句走审批预览）" : "浏览器预览"}
-              </span>
-            </div>
           </>
+        )}
+      </div>
+
+      {showExportModal && selectedConnection && (
+        <DatabaseExportModal
+          runtime={runtime}
+          connection={selectedConnection}
+          initialSql={tab.sqlDraft}
+          defaultTableName={activeTable?.name ?? ""}
+          onJumpToAudit={onJumpToAudit}
+          onAuditBlocked={onAuditBlocked}
+          onClose={() => setShowExportModal(false)}
+        />
+      )}
+
+      {showImportModal && selectedConnection && (
+        <DatabaseImportModal
+          runtime={runtime}
+          connection={selectedConnection}
+          defaultTableName={activeTable?.name ?? ""}
+          onSuccess={(invId, summary) => {
+            onPatchTab({ lastInvocationId: invId, databaseResultTab: "messages" });
+            setSessionBanner(`受控导入成功（审计 ${invId.slice(0, 8)}）：${summary}`);
+          }}
+          onRefreshApprovals={onRefreshApprovals}
+          onAuditBlocked={onAuditBlocked}
+          onClose={() => setShowImportModal(false)}
+        />
+      )}
+
+      {showHistoryModal && (
+        <SqlHistorySnippetsModal
+          history={queryHistory}
+          snippets={snippets}
+          currentSql={tab.sqlDraft}
+          onApplySql={(sql) => onPatchTab({ sqlDraft: sql, dirty: true })}
+          onSaveSnippet={onSaveSnippet}
+          onDeleteSnippet={onDeleteSnippet}
+          onClose={() => setShowHistoryModal(false)}
+        />
+      )}
+    </div>
+  );
+}
+
+export function DatabasePage({
+  runtime,
+  splitState,
+  connectionsResource,
+  pendingApprovalsResource,
+  onSelectTab,
+  onCloseTab,
+  onAddTab,
+  onToggleSplit,
+  onFocusPane,
+  onSetTabConnection,
+  onPatchTab,
+  onSqlFocusChange,
+  onRegisterFocusedRunSql,
+  onTrackRequestStart,
+  onTrackRequestEnd,
+  onAuditBlocked,
+  onRefreshApprovals,
+  onRefreshWorkload,
+  onOpenNewConnection,
+  onOpenAiSide,
+  onJumpToAudit,
+  onOpenApprovals,
+}: DatabasePageProps) {
+  const [queryHistory, setQueryHistory] = useState<QueryHistoryEntry[]>([]);
+  const [snippets, setSnippets] = useState<SqlSnippet[]>(() =>
+    loadSqlSnippets(),
+  );
+
+  const handleRecordHistory = useCallback((entry: QueryHistoryEntry) => {
+    setQueryHistory((prev) => [entry, ...prev].slice(0, 80));
+  }, []);
+
+  const handleSaveSnippet = useCallback((title: string, sql: string) => {
+    setSnippets((prev) => {
+      const next: SqlSnippet[] = [
+        {
+          id: `snip-${Date.now()}`,
+          title,
+          sql,
+          updatedAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+      saveSqlSnippets(next);
+      return next;
+    });
+  }, []);
+
+  const handleDeleteSnippet = useCallback((id: string) => {
+    setSnippets((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      saveSqlSnippets(next);
+      return next;
+    });
+  }, []);
+
+  const leftTab =
+    splitState.tabs.find((t) => t.id === splitState.leftTabId) ??
+    splitState.tabs[0];
+  const rightTab =
+    splitState.splitEnabled && splitState.rightTabId
+      ? splitState.tabs.find((t) => t.id === splitState.rightTabId) ?? null
+      : null;
+
+  return (
+    <div className="ok-workspace">
+      <WorkspaceTabBar
+        state={splitState}
+        label="数据库跨连接多标签栏"
+        onSelectTab={onSelectTab}
+        onCloseTab={onCloseTab}
+        onAddTab={onAddTab}
+        onToggleSplit={onToggleSplit}
+      />
+
+      <div
+        className={
+          rightTab ? "ok-split-panes ok-split-panes--dual" : "ok-split-panes"
+        }
+      >
+        {leftTab && (
+          <DatabasePaneView
+            key={leftTab.id}
+            paneSide="left"
+            isSplit={Boolean(rightTab)}
+            isFocused={!rightTab || splitState.focusedPane === "left"}
+            tab={leftTab}
+            runtime={runtime}
+            connectionsResource={connectionsResource}
+            pendingApprovalsResource={pendingApprovalsResource}
+            queryHistory={queryHistory}
+            snippets={snippets}
+            onRecordHistory={handleRecordHistory}
+            onSaveSnippet={handleSaveSnippet}
+            onDeleteSnippet={handleDeleteSnippet}
+            onFocus={() => onFocusPane("left")}
+            onSetConnection={(conn) => onSetTabConnection(leftTab.id, conn)}
+            onPatchTab={(patch) => onPatchTab(leftTab.id, patch)}
+            onSqlFocusChange={onSqlFocusChange}
+            onRegisterRunSql={onRegisterFocusedRunSql}
+            onTrackRequestStart={onTrackRequestStart}
+            onTrackRequestEnd={onTrackRequestEnd}
+            onAuditBlocked={onAuditBlocked}
+            onRefreshApprovals={onRefreshApprovals}
+            onRefreshWorkload={onRefreshWorkload}
+            onOpenNewConnection={onOpenNewConnection}
+            onOpenAiSide={onOpenAiSide}
+            onJumpToAudit={onJumpToAudit}
+            onOpenApprovals={onOpenApprovals}
+          />
+        )}
+
+        {rightTab && (
+          <DatabasePaneView
+            key={rightTab.id}
+            paneSide="right"
+            isSplit={true}
+            isFocused={splitState.focusedPane === "right"}
+            tab={rightTab}
+            runtime={runtime}
+            connectionsResource={connectionsResource}
+            pendingApprovalsResource={pendingApprovalsResource}
+            queryHistory={queryHistory}
+            snippets={snippets}
+            onRecordHistory={handleRecordHistory}
+            onSaveSnippet={handleSaveSnippet}
+            onDeleteSnippet={handleDeleteSnippet}
+            onFocus={() => onFocusPane("right")}
+            onSetConnection={(conn) => onSetTabConnection(rightTab.id, conn)}
+            onPatchTab={(patch) => onPatchTab(rightTab.id, patch)}
+            onSqlFocusChange={onSqlFocusChange}
+            onRegisterRunSql={onRegisterFocusedRunSql}
+            onTrackRequestStart={onTrackRequestStart}
+            onTrackRequestEnd={onTrackRequestEnd}
+            onAuditBlocked={onAuditBlocked}
+            onRefreshApprovals={onRefreshApprovals}
+            onRefreshWorkload={onRefreshWorkload}
+            onOpenNewConnection={onOpenNewConnection}
+            onOpenAiSide={onOpenAiSide}
+            onJumpToAudit={onJumpToAudit}
+            onOpenApprovals={onOpenApprovals}
+          />
         )}
       </div>
     </div>

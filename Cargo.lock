@@ -3426,8 +3426,11 @@ dependencies = [
 name = "opskeel-app"
 version = "0.1.0"
 dependencies = [
+ "keyring",
+ "opskeel-agent",
  "opskeel-core",
  "opskeel-dispatch",
+ "opskeel-mcp",
  "serde",
  "serde_json",
  "sqlx",

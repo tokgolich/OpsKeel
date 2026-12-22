@@ -28,6 +28,14 @@ const ENTRY_FORBIDDEN: &[&str] = &["opskeel-caps", "opskeel-conn"];
 fn allowed_internal_deps() -> BTreeMap<&'static str, &'static [&'static str]> {
     const CORE: &[&str] = &["opskeel-core"];
     const ENTRY: &[&str] = &["opskeel-core", "opskeel-dispatch"];
+    // 决策 #23：桌面宿主 opskeel-app 托管同级入口 opskeel-agent / opskeel-mcp，
+    // 仍严格受 ENTRY_FORBIDDEN 约束，严禁直接依赖 opskeel-caps / opskeel-conn / opskeel-vault。
+    const DESKTOP_HOST: &[&str] = &[
+        "opskeel-core",
+        "opskeel-dispatch",
+        "opskeel-agent",
+        "opskeel-mcp",
+    ];
     BTreeMap::from([
         ("opskeel-core", &[] as &[&str]),
         ("opskeel-vault", CORE),
@@ -54,7 +62,7 @@ fn allowed_internal_deps() -> BTreeMap<&'static str, &'static [&'static str]> {
         ("opskeel-mcp", ENTRY),
         ("opskeel-acp", ENTRY),
         ("opskeel-cli", ENTRY),
-        ("opskeel-app", ENTRY),
+        ("opskeel-app", DESKTOP_HOST),
         ("xtask", &[]),
     ])
 }
@@ -242,6 +250,35 @@ mod tests {
             ("opskeel-new", &[]),
         ]);
         assert_eq!(check(&graph).len(), 2);
+    }
+
+    #[test]
+    fn desktop_host_may_embed_sibling_entries_but_never_caps_conn_or_vault() {
+        // 决策 #23：桌面宿主允许托管 opskeel-agent 与 opskeel-mcp
+        let ok_graph = graph_of(&[(
+            "opskeel-app",
+            &[
+                "opskeel-core",
+                "opskeel-dispatch",
+                "opskeel-agent",
+                "opskeel-mcp",
+            ],
+        )]);
+        assert!(check(&ok_graph).is_empty());
+
+        // 仍严禁直接依赖 opskeel-vault / opskeel-caps / opskeel-conn
+        for forbidden in ["opskeel-vault", "opskeel-caps", "opskeel-conn"] {
+            let bad_graph = graph_of(&[("opskeel-app", &["opskeel-core", forbidden])]);
+            assert_eq!(
+                check(&bad_graph).len(),
+                1,
+                "opskeel-app → {forbidden} 必须被拒绝"
+            );
+        }
+
+        // 其他入口 crate 仍不得跨依赖同级入口
+        let bad_cli = graph_of(&[("opskeel-cli", &["opskeel-core", "opskeel-agent"])]);
+        assert_eq!(check(&bad_cli).len(), 1);
     }
 
     #[test]

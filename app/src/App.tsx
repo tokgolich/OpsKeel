@@ -12,11 +12,15 @@ import {
   BROWSER_PREVIEW_VERSION_REASON,
   canRestartForUpdate,
   createLatestRequestGuard,
-  createRevisionGuard,
   desktopClient,
   detectRuntime,
+  getRestartBlockingReasons,
   OFFLINE_SERVICE_RESOURCES,
   readAppVersion,
+  type ActiveWorkload,
+  type AgentRunDetail,
+  type AgentRunEventPayload,
+  type AgentRunSummary,
   type ApprovalDecisionAction,
   type ApprovalTab,
   type AuditChainStatus,
@@ -27,44 +31,58 @@ import {
   type ConnectionDetail,
   type ConnectionKind,
   type CreateConnectionPayload,
-  type DatabaseMode,
-  type DatabaseResultTab,
-  type DatabaseSqlTab,
   type McpOverview,
   type McpTab,
+  type ModelProviderView,
   type OverlayState,
   type PageId,
   type PendingApprovalsSnapshot,
+  type PtyEventPayload,
   type ResolvedApprovalRecord,
   type Resource,
   type RuntimeStatus,
-  type SchemaSnapshot,
   type SecretKind,
-  type ServerTab,
   type SettingsSectionId,
   type ShellState,
   type SshConfigEntry,
+  type StreamEventPayload,
+  type TerminalCommandSuggestion,
+  type TunnelSessionInfo,
   type UpdateConnectionPayload,
-  type Workspace,
 } from "./bridge";
 import {
+  addNewTab,
   AiPage,
+  appendSequencedEvent,
   ApprovalsPage,
+  AsciicastPlayerModal,
   AuditPage,
+  closeTab,
+  collectOrphanedSessionsOnSync,
+  collectTabSessions,
   ConnectionsPage,
+  createInitialSplitState,
   DatabasePage,
+  getFocusedTab,
   IconLicenseModal,
+  LegacyImportModal,
   McpGrantModal,
   McpPage,
   ModelConfigModal,
   NewConnectionModal,
+  openConnectionTab,
+  patchTab,
   PortForwardModal,
+  selectTab,
   ServerPage,
+  setTabConnection,
   SettingsPage,
   SshImportModal,
+  syncTabsWithConnections,
+  toggleSplitMode,
   WorkbenchPage,
-  type DatabaseExplainState,
-  type DatabaseQueryState,
+  type SequencedEvent,
+  type SplitWorkspaceState,
 } from "./features";
 import {
   AiSidePanel,
@@ -130,18 +148,6 @@ function unavailableForBrowser<T>(dependency: string): Resource<T> {
   };
 }
 
-const IDLE_QUERY_STATE: DatabaseQueryState = {
-  phase: "idle",
-  response: null,
-  error: null,
-};
-
-const IDLE_EXPLAIN_STATE: DatabaseExplainState = {
-  phase: "idle",
-  response: null,
-  error: null,
-};
-
 export default function App() {
   const initialPrefLoad = useMemo(() => bootstrapPreferencesSync(), []);
   const [preferences, setPreferences] = useState<PreferencesV1>(
@@ -180,7 +186,7 @@ export default function App() {
     Resource<ConnectionDetail[]>
   >(() =>
     shell.runtime === "browser"
-      ? OFFLINE_SERVICE_RESOURCES.connections as Resource<ConnectionDetail[]>
+      ? (OFFLINE_SERVICE_RESOURCES.connections as Resource<ConnectionDetail[]>)
       : { status: "loading" },
   );
   const [pendingApprovalsResource, setPendingApprovalsResource] = useState<
@@ -218,39 +224,66 @@ export default function App() {
       : { status: "loading" },
   );
 
-  // 全局审计写入失败阻断横幅（固定文案，在隐藏底栏时依然全局可见）
+  // 全局告警横幅（审计写入失败阻断 + PTY 录像故障冻结）
   const [auditBlockedBanner, setAuditBlockedBanner] = useState<string | null>(
     null,
   );
+  const [ptyFrozenBanner, setPtyFrozenBanner] = useState<string | null>(null);
 
-  // 工作区内存态与 targetRef + revision 防串数据守卫（B2/B3）
-  const revisionGuardRef = useRef(createRevisionGuard(null));
-  const auditSearchGuardRef = useRef(createLatestRequestGuard());
-  const [workspace, setWorkspace] = useState<Workspace>({
-    targetRef: null,
-    revision: 1,
-    view: "sql",
-    dirty: false,
-    activeRequest: null,
-    sessionRef: null,
-  });
-  const [draftsByTarget, setDraftsByTarget] = useState<Record<string, string>>(
-    {},
+  // 跨连接多标签与左右分屏状态（数据库与服务器各自独立维护）
+  const [dbSplitState, setDbSplitState] = useState<SplitWorkspaceState>(() =>
+    createInitialSplitState("database"),
   );
-  const [schemaResource, setSchemaResource] = useState<
-    Resource<SchemaSnapshot>
-  >(() =>
-    shell.runtime === "browser"
-      ? unavailableForBrowser("db.schema")
-      : { status: "idle" },
+  const dbSplitStateRef = useRef(dbSplitState);
+  dbSplitStateRef.current = dbSplitState;
+  const [serverSplitState, setServerSplitState] = useState<SplitWorkspaceState>(
+    () => createInitialSplitState("server"),
   );
-  const [queryState, setQueryState] =
-    useState<DatabaseQueryState>(IDLE_QUERY_STATE);
-  const [explainState, setExplainState] =
-    useState<DatabaseExplainState>(IDLE_EXPLAIN_STATE);
+  const serverSplitStateRef = useRef(serverSplitState);
+  serverSplitStateRef.current = serverSplitState;
+
+  // 实时会话事件流（单调递增序号包装，滑动窗口裁剪后消费游标永不卡死）、活跃隧道与工作负载
+  const [ptyEvents, setPtyEvents] = useState<SequencedEvent<PtyEventPayload>[]>(
+    [],
+  );
+  const [streamEvents, setStreamEvents] = useState<
+    SequencedEvent<StreamEventPayload>[]
+  >([]);
+  const ptyEventSeqRef = useRef(0);
+  const streamEventSeqRef = useRef(0);
+  const [tunnels, setTunnels] = useState<TunnelSessionInfo[]>([]);
+  const [activeWorkload, setActiveWorkload] = useState<ActiveWorkload | null>(
+    null,
+  );
+  const activeWorkloadRef = useRef<ActiveWorkload | null>(null);
+  activeWorkloadRef.current = activeWorkload;
+
+  // 内置 Agent、BYOK 提供方与跨工作区联动上下文
+  const [modelProviders, setModelProviders] = useState<ModelProviderView[]>([]);
+  const [editingProvider, setEditingProvider] =
+    useState<ModelProviderView | null>(null);
+  const [agentRuns, setAgentRuns] = useState<AgentRunSummary[]>([]);
+  const [agentDetailsByRun, setAgentDetailsByRun] = useState<
+    Record<string, AgentRunDetail>
+  >({});
+  const [activeAgentRunId, setActiveAgentRunId] = useState<string | null>(null);
+  const [agentEventsByRun, setAgentEventsByRun] = useState<
+    Record<string, AgentRunEventPayload[]>
+  >({});
   const [aiDraft, setAiDraft] = useState<string>("");
+  const [capturedExcerpt, setCapturedExcerpt] = useState<{
+    text: string;
+    source: string;
+  } | null>(null);
+  const [pendingSuggestion, setPendingSuggestion] =
+    useState<TerminalCommandSuggestion | null>(null);
+  const [portForwardInitialConnId, setPortForwardInitialConnId] = useState<
+    string | undefined
+  >(undefined);
 
-  // 活跃请求计数与待审批计数（用于联调 T014 useUpdater.canRestart）
+  const auditSearchGuardRef = useRef(createLatestRequestGuard());
+
+  // 活跃请求与待审批计数（联合活跃会话工作负载实时驱动 useUpdater.canRestart）
   const [activeRequestCount, setActiveRequestCount] = useState(0);
   const activeRequestCountRef = useRef(0);
   const pendingApprovalCount =
@@ -269,15 +302,36 @@ export default function App() {
 
   const isMac = useMemo(() => detectIsMacPlatform(), []);
 
-  // T014 更新器联调：有待处理审批或活跃请求时阻止静默重启，停留在 ready-to-restart
+  // T014 + T034 更新器防误重启联调：存在未提交 SQL 事务 / 活跃 PTY / 隧道 / 实时流 / 运行中 Agent / 待审批 / 在途请求时阻止静默重启
   const updater = useUpdater({
     autoCheckOnMount: true,
-    canRestart: () =>
-      canRestartForUpdate({
+    canRestart: () => {
+      const wl = activeWorkloadRef.current;
+      return canRestartForUpdate({
         pendingApprovalCount: pendingApprovalCountRef.current,
         activeRequestCount: activeRequestCountRef.current,
-      }),
+        activeDbTransactionCount: wl?.activeDbTransactionCount ?? 0,
+        activePtySessionCount: wl?.activePtySessionCount ?? 0,
+        activeTunnelCount: wl?.activeTunnelCount ?? 0,
+        activeStreamCount: wl?.activeStreamCount ?? 0,
+        activeAgentRunCount: wl?.activeAgentRunCount ?? 0,
+      });
+    },
   });
+
+  const restartBlockingReasons = useMemo(
+    () =>
+      getRestartBlockingReasons({
+        pendingApprovalCount,
+        activeRequestCount,
+        activeDbTransactionCount: activeWorkload?.activeDbTransactionCount ?? 0,
+        activePtySessionCount: activeWorkload?.activePtySessionCount ?? 0,
+        activeTunnelCount: activeWorkload?.activeTunnelCount ?? 0,
+        activeStreamCount: activeWorkload?.activeStreamCount ?? 0,
+        activeAgentRunCount: activeWorkload?.activeAgentRunCount ?? 0,
+      }),
+    [pendingApprovalCount, activeRequestCount, activeWorkload],
+  );
 
   const resolvedTheme = resolveTheme(preferences.theme, systemPrefersDark);
   const aiSideActive = shell.aiOpen && shell.page !== "ai";
@@ -293,25 +347,13 @@ export default function App() {
     [connectionsResource],
   );
 
-  const selectedDbConnection = useMemo(() => {
-    if (!workspace.targetRef) {
-      return null;
-    }
-    return connections.find((c) => c.ref === workspace.targetRef) ?? null;
-  }, [connections, workspace.targetRef]);
-
-  const currentDraftKey = workspace.targetRef ?? "__unselected__";
-  const sqlDraft = draftsByTarget[currentDraftKey] ?? "";
-
-  const handleSqlDraftChange = useCallback(
-    (next: string) => {
-      setDraftsByTarget((prev) => ({ ...prev, [currentDraftKey]: next }));
-      setWorkspace((prev) => ({
-        ...prev,
-        dirty: next.trim().length > 0,
-      }));
-    },
-    [currentDraftKey],
+  const focusedDbTab = useMemo(
+    () => getFocusedTab(dbSplitState),
+    [dbSplitState],
+  );
+  const focusedServerTab = useMemo(
+    () => getFocusedTab(serverSplitState),
+    [serverSplitState],
   );
 
   const trackRequestStart = useCallback(() => {
@@ -338,12 +380,13 @@ export default function App() {
 
   // ------------------------------------------------------------------ 后端数据刷新函数
   const refreshRuntimeStatus = useCallback(async () => {
-    if (shell.runtime !== "desktop") {
-      return;
-    }
+    if (shell.runtime !== "desktop") return;
     const res = await desktopClient.getRuntimeStatus();
     if (res.ok) {
       setRuntimeStatus({ status: "ready", data: res.data });
+      if (res.data.activeWorkload) {
+        setActiveWorkload(res.data.activeWorkload);
+      }
     } else if (res.unavailable) {
       setRuntimeStatus({
         status: "unavailable",
@@ -360,16 +403,143 @@ export default function App() {
     }
   }, [shell.runtime]);
 
-  const refreshConnections = useCallback(async () => {
-    if (shell.runtime !== "desktop") {
+  const refreshActiveWorkload = useCallback(async () => {
+    if (shell.runtime !== "desktop") return;
+    const res = await desktopClient.getActiveWorkloadStatus();
+    if (res.ok) {
+      setActiveWorkload(res.data);
+    }
+  }, [shell.runtime]);
+
+  const closeOrphanedSessions = useCallback(
+    (dbSessionIds: readonly string[], ptySessionIds: readonly string[]) => {
+      if (
+        shell.runtime !== "desktop" ||
+        (dbSessionIds.length === 0 && ptySessionIds.length === 0)
+      ) {
+        return;
+      }
+      const uniqueDb = Array.from(new Set(dbSessionIds));
+      const uniquePty = Array.from(new Set(ptySessionIds));
+      void Promise.allSettled([
+        ...uniqueDb.map((sid) => desktopClient.closeDbSession(sid)),
+        ...uniquePty.map((sid) => desktopClient.closePtySession(sid)),
+      ]).then(() => {
+        void refreshActiveWorkload();
+      });
+    },
+    [shell.runtime, refreshActiveWorkload],
+  );
+
+  // 连接列表变更（改名/改环境/删除/清空）前先关闭被失效标签持有的后端 DbSession / PtySession，避免孤儿会话锁死更新重启
+  useEffect(() => {
+    if (
+      connectionsResource.status !== "ready" &&
+      connectionsResource.status !== "empty"
+    ) {
       return;
     }
+    const dbOrphans = collectOrphanedSessionsOnSync(
+      dbSplitStateRef.current,
+      connections,
+    );
+    const serverOrphans = collectOrphanedSessionsOnSync(
+      serverSplitStateRef.current,
+      connections,
+    );
+    closeOrphanedSessions(
+      [...dbOrphans.dbSessionIds, ...serverOrphans.dbSessionIds],
+      [...dbOrphans.ptySessionIds, ...serverOrphans.ptySessionIds],
+    );
+    setDbSplitState((prev) => syncTabsWithConnections(prev, connections));
+    setServerSplitState((prev) => syncTabsWithConnections(prev, connections));
+  }, [connectionsResource.status, connections, closeOrphanedSessions]);
+
+  const handleCloseDbTab = useCallback(
+    (tabId: string) => {
+      const { dbSessionId, ptySessionId } = collectTabSessions(
+        dbSplitStateRef.current,
+        tabId,
+      );
+      closeOrphanedSessions(
+        dbSessionId ? [dbSessionId] : [],
+        ptySessionId ? [ptySessionId] : [],
+      );
+      setDbSplitState((prev) => closeTab(prev, tabId, "database"));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleSetDbTabConnection = useCallback(
+    (tabId: string, conn: ConnectionDetail | null) => {
+      const tab = dbSplitStateRef.current.tabs.find((t) => t.id === tabId);
+      if (tab && tab.connectionId !== (conn?.ref ?? null) && tab.dbSessionId) {
+        closeOrphanedSessions([tab.dbSessionId], []);
+      }
+      setDbSplitState((prev) => setTabConnection(prev, tabId, conn));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleCloseServerTab = useCallback(
+    (tabId: string) => {
+      const { dbSessionId, ptySessionId } = collectTabSessions(
+        serverSplitStateRef.current,
+        tabId,
+      );
+      closeOrphanedSessions(
+        dbSessionId ? [dbSessionId] : [],
+        ptySessionId ? [ptySessionId] : [],
+      );
+      setServerSplitState((prev) => closeTab(prev, tabId, "server"));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const handleSetServerTabConnection = useCallback(
+    (tabId: string, conn: ConnectionDetail | null) => {
+      const tab = serverSplitStateRef.current.tabs.find((t) => t.id === tabId);
+      if (tab && tab.connectionId !== (conn?.ref ?? null) && tab.ptySessionId) {
+        closeOrphanedSessions([], [tab.ptySessionId]);
+      }
+      setServerSplitState((prev) => setTabConnection(prev, tabId, conn));
+    },
+    [closeOrphanedSessions],
+  );
+
+  const refreshTunnels = useCallback(async () => {
+    if (shell.runtime !== "desktop") return;
+    const res = await desktopClient.listTunnelSessions();
+    if (res.ok) {
+      setTunnels(res.data);
+    }
+  }, [shell.runtime]);
+
+  const refreshModelProviders = useCallback(async () => {
+    if (shell.runtime !== "desktop") return;
+    const res = await desktopClient.listModelProviders();
+    if (res.ok) {
+      setModelProviders(res.data);
+    }
+  }, [shell.runtime]);
+
+  const refreshAgentRuns = useCallback(async () => {
+    if (shell.runtime !== "desktop") return;
+    const res = await desktopClient.listAgentRuns();
+    if (res.ok) {
+      setAgentRuns(res.data);
+    }
+  }, [shell.runtime]);
+
+  const refreshConnections = useCallback(async () => {
+    if (shell.runtime !== "desktop") return;
     const res = await desktopClient.listConnections();
     if (res.ok) {
       if (res.data.length === 0) {
         setConnectionsResource({
           status: "empty",
-          message: "尚未添加连接，可点击「新建连接」或「导入 ~/.ssh/config」创建。",
+          message:
+            "尚未添加连接，可点击「新建连接」、「导入老工具连接」或「导入 ~/.ssh/config」创建。",
         });
       } else {
         setConnectionsResource({ status: "ready", data: res.data });
@@ -391,9 +561,7 @@ export default function App() {
   }, [shell.runtime]);
 
   const refreshApprovals = useCallback(async () => {
-    if (shell.runtime !== "desktop") {
-      return;
-    }
+    if (shell.runtime !== "desktop") return;
     const [pendingRes, resolvedRes] = await Promise.all([
       desktopClient.listPendingApprovals(),
       desktopClient.listResolvedApprovals(),
@@ -420,9 +588,7 @@ export default function App() {
   }, [shell.runtime]);
 
   const refreshMcp = useCallback(async () => {
-    if (shell.runtime !== "desktop") {
-      return;
-    }
+    if (shell.runtime !== "desktop") return;
     const res = await desktopClient.listMcpGrants({});
     if (res.ok) {
       setMcpResource({ status: "ready", data: res.data });
@@ -444,9 +610,7 @@ export default function App() {
 
   const runAuditSearch = useCallback(
     async (input: AuditSearchInput, append = false) => {
-      if (shell.runtime !== "desktop") {
-        return;
-      }
+      if (shell.runtime !== "desktop") return;
       const reqSeq = auditSearchGuardRef.current.next();
       if (append) {
         setAuditLoadingMore(true);
@@ -458,7 +622,6 @@ export default function App() {
       maybeTriggerAuditBlock(res);
 
       if (!auditSearchGuardRef.current.isLatest(reqSeq)) {
-        // 快速切换筛选或并发刷新时晚返回的旧审计请求：直接丢弃，绝不覆写新筛选结果
         return;
       }
 
@@ -507,9 +670,7 @@ export default function App() {
   );
 
   const runVerifyAuditChain = useCallback(async () => {
-    if (shell.runtime !== "desktop") {
-      return;
-    }
+    if (shell.runtime !== "desktop") return;
     setAuditChainResource({ status: "loading" });
     const res = await desktopClient.verifyAuditChain();
     if (res.ok) {
@@ -530,235 +691,7 @@ export default function App() {
     }
   }, [shell.runtime]);
 
-  // ------------------------------------------------------------------ 数据库目标切换与防串数据调用（B2/B3）
-  const loadSchemaForCurrentTarget = useCallback(
-    async (targetRef: string) => {
-      if (shell.runtime !== "desktop") {
-        return;
-      }
-      const token = revisionGuardRef.current.beginRequest("schema");
-      if (!token) {
-        return;
-      }
-      setSchemaResource({ status: "loading" });
-      trackRequestStart();
-      try {
-        const res = await desktopClient.invokeCapability({
-          capabilityId: "db.schema",
-          targetId: targetRef,
-          params: {},
-          timeoutMs: 15_000,
-        });
-        maybeTriggerAuditBlock(res);
-        if (!revisionGuardRef.current.finishRequest(token)) {
-          return;
-        }
-        if (res.ok && res.data.output.body.type === "json") {
-          setSchemaResource({
-            status: "ready",
-            data: res.data.output.body.value as SchemaSnapshot,
-          });
-        } else if (!res.ok && !res.unavailable) {
-          setSchemaResource({
-            status: "error",
-            code: res.error.code,
-            message: res.error.message,
-            retryable: res.error.retryable,
-          });
-        } else if (!res.ok && res.unavailable) {
-          setSchemaResource({
-            status: "unavailable",
-            reason: res.reason,
-            dependency: res.dependency,
-          });
-        }
-      } finally {
-        trackRequestEnd();
-      }
-    },
-    [shell.runtime, trackRequestStart, trackRequestEnd, maybeTriggerAuditBlock],
-  );
-
-  const selectDatabaseTarget = useCallback(
-    (nextTargetRef: string) => {
-      const nextRev = revisionGuardRef.current.switchTarget(nextTargetRef);
-      setWorkspace((prev) => ({
-        ...prev,
-        targetRef: nextTargetRef,
-        revision: nextRev,
-        activeRequest: null,
-      }));
-      // 切换目标后立刻清空前一个目标的查询结果、执行计划与错误，绝不串数据（B2）
-      setQueryState(IDLE_QUERY_STATE);
-      setExplainState(IDLE_EXPLAIN_STATE);
-      setSchemaResource({ status: "idle" });
-      void loadSchemaForCurrentTarget(nextTargetRef);
-    },
-    [loadSchemaForCurrentTarget],
-  );
-
-  const runDatabaseSql = useCallback(
-    async (overrideSql?: string) => {
-      const targetRef = workspace.targetRef;
-      const sqlToRun = (overrideSql ?? sqlDraft).trim();
-      if (shell.runtime !== "desktop" || !targetRef || !sqlToRun) {
-        return;
-      }
-      const token = revisionGuardRef.current.beginRequest("query");
-      if (!token) {
-        // 防重复点击或 Cmd+Enter 重复提交（B3）
-        return;
-      }
-      setWorkspace((prev) => ({ ...prev, activeRequest: token.requestId }));
-      setQueryState({ phase: "running", response: null, error: null });
-      setShell((prev) => ({
-        ...prev,
-        subview: { ...prev.subview, databaseResultTab: "rows" },
-      }));
-      trackRequestStart();
-      try {
-        const res = await desktopClient.invokeCapability({
-          capabilityId: "db.query",
-          targetId: targetRef,
-          params: { sql: sqlToRun },
-          timeoutMs: 30_000,
-        });
-        maybeTriggerAuditBlock(res);
-        // 刷新审批队列（若刚才进入过审批并已终结）
-        void refreshApprovals();
-
-        if (!revisionGuardRef.current.finishRequest(token)) {
-          // 目标已切换或 revision 已过期：丢弃迟到响应（B2）
-          return;
-        }
-        setWorkspace((prev) =>
-          prev.activeRequest === token.requestId
-            ? { ...prev, activeRequest: null }
-            : prev,
-        );
-
-        if (res.ok) {
-          setQueryState({
-            phase: "ready",
-            response: res.data,
-            error: null,
-          });
-        } else if (res.unavailable) {
-          setQueryState({
-            phase: "error",
-            response: null,
-            error: {
-              code: "UNAVAILABLE",
-              message: res.reason,
-              auditBlocked: false,
-              retryable: false,
-            },
-          });
-        } else if (res.error.auditBlocked) {
-          setQueryState({
-            phase: "audit_blocked",
-            response: null,
-            error: res.error,
-          });
-        } else {
-          setQueryState({
-            phase: "error",
-            response: null,
-            error: res.error,
-          });
-        }
-      } finally {
-        trackRequestEnd();
-      }
-    },
-    [
-      shell.runtime,
-      workspace.targetRef,
-      sqlDraft,
-      trackRequestStart,
-      trackRequestEnd,
-      maybeTriggerAuditBlock,
-      refreshApprovals,
-    ],
-  );
-
-  const explainDatabaseSql = useCallback(
-    async (overrideSql?: string) => {
-      const targetRef = workspace.targetRef;
-      const sqlToRun = (overrideSql ?? sqlDraft).trim();
-      if (shell.runtime !== "desktop" || !targetRef || !sqlToRun) {
-        return;
-      }
-      const token = revisionGuardRef.current.beginRequest("explain");
-      if (!token) {
-        return;
-      }
-      setWorkspace((prev) => ({ ...prev, activeRequest: token.requestId }));
-      setExplainState({ phase: "running", response: null, error: null });
-      setShell((prev) => ({
-        ...prev,
-        subview: { ...prev.subview, databaseResultTab: "plan" },
-      }));
-      trackRequestStart();
-      try {
-        const res = await desktopClient.invokeCapability({
-          capabilityId: "db.explain",
-          targetId: targetRef,
-          params: { sql: sqlToRun },
-          timeoutMs: 5_000,
-        });
-        maybeTriggerAuditBlock(res);
-        if (!revisionGuardRef.current.finishRequest(token)) {
-          return;
-        }
-        setWorkspace((prev) =>
-          prev.activeRequest === token.requestId
-            ? { ...prev, activeRequest: null }
-            : prev,
-        );
-        if (res.ok) {
-          setExplainState({
-            phase: "ready",
-            response: res.data,
-            error: null,
-          });
-        } else if (res.unavailable) {
-          setExplainState({
-            phase: "error",
-            response: null,
-            error: {
-              code: "UNAVAILABLE",
-              message: res.reason,
-              auditBlocked: false,
-              retryable: false,
-            },
-          });
-        } else {
-          setExplainState({
-            phase: res.error.auditBlocked ? "audit_blocked" : "error",
-            response: null,
-            error: res.error,
-          });
-        }
-      } finally {
-        trackRequestEnd();
-      }
-    },
-    [
-      shell.runtime,
-      workspace.targetRef,
-      sqlDraft,
-      trackRequestStart,
-      trackRequestEnd,
-      maybeTriggerAuditBlock,
-    ],
-  );
-
-  runSqlActionRef.current = () => {
-    void runDatabaseSql();
-  };
-
-  // ------------------------------------------------------------------ 生命周期与事件订阅
+  // ------------------------------------------------------------------ 生命周期与全量 6 类事件订阅
   useEffect(() => {
     applyPreferencesToDocument(preferences, resolvedTheme);
   }, [preferences, resolvedTheme]);
@@ -779,52 +712,124 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
-    const handleResize = () => {
-      setWindowWidth(window.innerWidth);
-    };
+    if (typeof window === "undefined") return;
+    const handleResize = () => setWindowWidth(window.innerWidth);
     window.addEventListener("resize", handleResize);
     return () => window.removeEventListener("resize", handleResize);
   }, []);
 
-  // 启动独立读取版本、后端状态、连接、审批与 MCP 授权，并订阅轻量审批推送
   useEffect(() => {
     if (shell.runtime === "browser") {
       return;
     }
     let cancelled = false;
     void readAppVersion().then((result) => {
-      if (!cancelled) {
-        setVersionResource(result);
-      }
+      if (!cancelled) setVersionResource(result);
     });
     void refreshRuntimeStatus();
     void refreshConnections();
     void refreshApprovals();
     void refreshMcp();
+    void refreshModelProviders();
+    void refreshAgentRuns();
+    void refreshTunnels();
+    void refreshActiveWorkload();
     void runAuditSearch({ limit: 30 }, false);
 
-    let unlisten: (() => void) | null = null;
-    void desktopClient
-      .subscribeApprovalChanged(() => {
-        if (!cancelled) {
-          // 仅刷新待办角标与队列，绝不抢占当前输入焦点（frontend-shell.md §3）
-          void refreshApprovals();
-        }
-      })
-      .then((fn) => {
+    const unlisteners: Array<() => void> = [];
+    const register = (promise: Promise<() => void>) => {
+      void promise.then((fn) => {
         if (cancelled) {
           fn();
         } else {
-          unlisten = fn;
+          unlisteners.push(fn);
         }
       });
+    };
+
+    register(
+      desktopClient.subscribeApprovalChanged(() => {
+        if (!cancelled) void refreshApprovals();
+      }),
+    );
+    register(
+      desktopClient.subscribePtyEvent((payload) => {
+        if (cancelled) return;
+        const seq = ++ptyEventSeqRef.current;
+        setPtyEvents((prev) => appendSequencedEvent(prev, seq, payload, 800));
+        if (payload.kind === "recording_frozen") {
+          setPtyFrozenBanner(
+            payload.reason ??
+              `PTY 会话 ${payload.sessionId.slice(0, 8)} 发生录像故障，已强制冻结终端输入。`,
+          );
+        }
+      }),
+    );
+    register(
+      desktopClient.subscribeStreamEvent((payload) => {
+        if (cancelled) return;
+        const seq = ++streamEventSeqRef.current;
+        setStreamEvents((prev) =>
+          appendSequencedEvent(prev, seq, payload, 1500),
+        );
+      }),
+    );
+    register(
+      desktopClient.subscribeSessionAlert((payload) => {
+        if (cancelled) return;
+        const msg =
+          payload.kind === "pty_recording_frozen"
+            ? `${payload.connection_name} (${payload.session_id.slice(0, 8)}): ${payload.reason}`
+            : `会话审计写入失败 (${payload.session_type}): ${payload.detail}`;
+        setPtyFrozenBanner(msg);
+        void refreshActiveWorkload();
+      }),
+    );
+    register(
+      desktopClient.subscribeAgentEvent((payload) => {
+        if (cancelled) return;
+        setAgentEventsByRun((prev) => ({
+          ...prev,
+          [payload.runId]: [...(prev[payload.runId] ?? []), payload],
+        }));
+        if (payload.event.type === "tool_call_awaiting_approval") {
+          void refreshApprovals();
+        }
+      }),
+    );
+    register(
+      desktopClient.subscribeAgentFinished((finished) => {
+        if (cancelled) return;
+        setAgentDetailsByRun((prev) => ({
+          ...prev,
+          [finished.runId]: finished.detail,
+        }));
+        setAgentRuns((prev) => {
+          const exists = prev.some((r) => r.runId === finished.detail.runId);
+          if (exists) {
+            return prev.map((r) =>
+              r.runId === finished.detail.runId ? finished.detail : r,
+            );
+          }
+          return [finished.detail, ...prev];
+        });
+        void refreshActiveWorkload();
+        void refreshApprovals();
+      }),
+    );
+
+    const workloadTimer = window.setInterval(() => {
+      if (!cancelled) {
+        void refreshActiveWorkload();
+      }
+    }, 15_000);
 
     return () => {
       cancelled = true;
-      unlisten?.();
+      window.clearInterval(workloadTimer);
+      for (const un of unlisteners) {
+        un();
+      }
     };
   }, [
     shell.runtime,
@@ -832,10 +837,14 @@ export default function App() {
     refreshConnections,
     refreshApprovals,
     refreshMcp,
+    refreshModelProviders,
+    refreshAgentRuns,
+    refreshTunnels,
+    refreshActiveWorkload,
     runAuditSearch,
   ]);
 
-  // 当任意待审批项临近自然过期时，安排单次定时器自动刷新队列，防止角标残留并解除 T014 更新重启阻断
+  // 待审批自然过期自动刷新
   useEffect(() => {
     if (
       shell.runtime !== "desktop" ||
@@ -857,11 +866,9 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [shell.runtime, pendingApprovalsResource, refreshApprovals]);
 
-  // 同步白名单路由哈希（严禁写入任何连接详情、原文或凭据）
+  // 同步白名单路由哈希
   useEffect(() => {
-    if (typeof window === "undefined") {
-      return;
-    }
+    if (typeof window === "undefined") return;
     const nextHash = formatSafeRouteHash(
       shell.page,
       shell.page === "settings" ? shell.subview.settings : undefined,
@@ -880,11 +887,7 @@ export default function App() {
     setPreferences((prev) => {
       const next = sanitizePreferences({ ...prev, ...patch });
       const saved = savePreferences(next);
-      if (!saved.ok) {
-        setPreferencesWarning(saved.warning);
-      } else {
-        setPreferencesWarning(null);
-      }
+      setPreferencesWarning(saved.ok ? null : saved.warning);
       return next;
     });
   }, []);
@@ -910,12 +913,13 @@ export default function App() {
         aiOpen: page === "ai" ? false : prev.aiOpen,
       }));
       if (shell.runtime === "desktop") {
-        if (page === "approvals") {
-          void refreshApprovals();
-        } else if (page === "mcp") {
-          void refreshMcp();
-        } else if (page === "connections") {
-          void refreshConnections();
+        if (page === "approvals") void refreshApprovals();
+        else if (page === "mcp") void refreshMcp();
+        else if (page === "connections") void refreshConnections();
+        else if (page === "server") void refreshTunnels();
+        else if (page === "ai") {
+          void refreshModelProviders();
+          void refreshAgentRuns();
         } else if (page === "audit" && auditResource.status === "idle") {
           void runAuditSearch({ limit: 50 }, false);
         }
@@ -926,6 +930,9 @@ export default function App() {
       refreshApprovals,
       refreshMcp,
       refreshConnections,
+      refreshTunnels,
+      refreshModelProviders,
+      refreshAgentRuns,
       runAuditSearch,
       auditResource.status,
     ],
@@ -941,16 +948,11 @@ export default function App() {
   }, []);
 
   const setOverlay = useCallback((overlay: OverlayState) => {
-    setShell((prev) => ({
-      ...prev,
-      overlay,
-    }));
+    setShell((prev) => ({ ...prev, overlay }));
   }, []);
 
   const openAiSide = useCallback(() => {
-    if (shell.page === "ai") {
-      return;
-    }
+    if (shell.page === "ai") return;
     if (typeof document !== "undefined") {
       aiReturnFocusRef.current =
         document.activeElement instanceof HTMLElement
@@ -975,14 +977,9 @@ export default function App() {
   }, []);
 
   const toggleAiSide = useCallback(() => {
-    if (shell.page === "ai") {
-      return;
-    }
-    if (shell.aiOpen) {
-      closeAiSide();
-    } else {
-      openAiSide();
-    }
+    if (shell.page === "ai") return;
+    if (shell.aiOpen) closeAiSide();
+    else openAiSide();
   }, [shell.page, shell.aiOpen, closeAiSide, openAiSide]);
 
   const openNewConnection = useCallback(
@@ -997,11 +994,7 @@ export default function App() {
   const jumpToAuditByInvocationId = useCallback(
     (invocationId: string) => {
       setHighlightInvocationId(invocationId);
-      setShell((prev) => ({
-        ...prev,
-        page: "audit",
-        overlay: null,
-      }));
+      setShell((prev) => ({ ...prev, page: "audit", overlay: null }));
       if (shell.runtime === "desktop") {
         void runAuditSearch({ limit: 100 }, false);
       }
@@ -1009,91 +1002,159 @@ export default function App() {
     [shell.runtime, runAuditSearch],
   );
 
-  const openConnectionInWorkspace = useCallback(
-    (conn: ConnectionDetail) => {
-      if (
-        conn.kind === "sqlite" ||
-        conn.kind === "mysql" ||
-        conn.kind === "postgresql"
-      ) {
-        setShell((prev) => ({
-          ...prev,
-          page: "database",
-          subview: { ...prev.subview, databaseMode: "sql" },
-          overlay: null,
-        }));
-        selectDatabaseTarget(conn.ref);
-      } else {
-        navigatePage("connections");
+  // 打开连接：SQL / Redis 进数据库多标签工作区，SSH 进服务器多标签工作区
+  const openConnectionInWorkspace = useCallback((conn: ConnectionDetail) => {
+    if (conn.kind === "ssh") {
+      setServerSplitState((prev) => openConnectionTab(prev, "server", conn));
+      setShell((prev) => ({ ...prev, page: "server", overlay: null }));
+    } else {
+      setDbSplitState((prev) => openConnectionTab(prev, "database", conn));
+      setShell((prev) => ({
+        ...prev,
+        page: "database",
+        subview: {
+          ...prev.subview,
+          databaseMode: conn.kind === "redis" ? "redis" : "sql",
+        },
+        overlay: null,
+      }));
+    }
+  }, []);
+
+  // ------------------------------------------------------------------ 内置 Agent 任务控制
+  const handleStartAgentRun = useCallback(
+    async (input: {
+      goal: string;
+      providerId?: string;
+      defaultTargetId?: string | null;
+      unattended: boolean;
+    }) => {
+      const res = await desktopClient.startAgentRun(input);
+      maybeTriggerAuditBlock(res);
+      if (!res.ok) {
+        throw new Error(res.unavailable ? res.reason : res.error.message);
       }
+      const started = res.data;
+      const summary: AgentRunSummary = {
+        runId: started.runId,
+        sessionId: started.sessionId,
+        providerId: started.providerId,
+        model: started.model,
+        goal: input.goal,
+        targetId: input.defaultTargetId ?? null,
+        unattended: input.unattended,
+        status: "running",
+        stopReason: null,
+        stepsExecuted: 0,
+        usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+        startedAt: new Date().toISOString(),
+        finishedAt: null,
+        error: null,
+      };
+      setAgentRuns((prev) => [
+        summary,
+        ...prev.filter((r) => r.runId !== started.runId),
+      ]);
+      setActiveAgentRunId(started.runId);
+      setAiDraft("");
+      void refreshActiveWorkload();
     },
-    [selectDatabaseTarget, navigatePage],
+    [maybeTriggerAuditBlock, refreshActiveWorkload],
   );
 
-  // 连接 CRUD 包装（完成后刷新列表并在删除当前目标时重置工作区 revision）
+  const handleStopAgentRun = useCallback(
+    async (runId: string, reason: string) => {
+      await desktopClient.stopAgentRun({ runId, takeover: true, reason });
+      void refreshAgentRuns();
+      void refreshActiveWorkload();
+    },
+    [refreshAgentRuns, refreshActiveWorkload],
+  );
+
+  const handleSelectAgentRun = useCallback(
+    (runId: string) => {
+      setActiveAgentRunId(runId);
+      if (shell.runtime === "desktop" && !agentDetailsByRun[runId]) {
+        void desktopClient.getAgentRun(runId).then((res) => {
+          if (res.ok) {
+            setAgentDetailsByRun((prev) => ({ ...prev, [runId]: res.data }));
+          }
+        });
+      }
+    },
+    [shell.runtime, agentDetailsByRun],
+  );
+
+  const activeProvider = useMemo(
+    () => modelProviders.find((p) => p.isActive) ?? modelProviders[0] ?? null,
+    [modelProviders],
+  );
+
+  const activeAgentRun = useMemo(
+    () =>
+      agentRuns.find((r) => r.runId === activeAgentRunId) ??
+      agentRuns[0] ??
+      null,
+    [agentRuns, activeAgentRunId],
+  );
+
+  const handleQuickSendFromSidePanel = useCallback(() => {
+    if (!activeProvider || !aiDraft.trim()) return;
+    const focusedConnId =
+      shell.page === "database"
+        ? focusedDbTab.connectionId
+        : shell.page === "server"
+          ? focusedServerTab.connectionId
+          : null;
+    const fullGoal = capturedExcerpt
+      ? `${aiDraft.trim()}\n\n[附：脱敏终端/日志摘录 (${capturedExcerpt.source})]\n${capturedExcerpt.text}`
+      : aiDraft.trim();
+    void handleStartAgentRun({
+      goal: fullGoal,
+      providerId: activeProvider.id,
+      defaultTargetId: focusedConnId,
+      unattended: false,
+    }).catch(() => {
+      // 错误会在完整 AI 页展示
+    });
+  }, [
+    activeProvider,
+    aiDraft,
+    shell.page,
+    focusedDbTab.connectionId,
+    focusedServerTab.connectionId,
+    capturedExcerpt,
+    handleStartAgentRun,
+  ]);
+
+  // ------------------------------------------------------------------ 连接与审批与 MCP CRUD 包装
   const handleCreateConnection = useCallback(
     async (payload: CreateConnectionPayload) => {
       const res = await desktopClient.createConnection(payload);
-      if (res.ok) {
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
     [refreshConnections],
   );
 
-  const invalidateActiveDatabaseTarget = useCallback(
-    (targetRef: string) => {
-      const nextRev = revisionGuardRef.current.bumpRevision();
-      setWorkspace((prev) =>
-        prev.targetRef === targetRef
-          ? { ...prev, revision: nextRev, activeRequest: null }
-          : prev,
-      );
-      setQueryState(IDLE_QUERY_STATE);
-      setExplainState(IDLE_EXPLAIN_STATE);
-      setSchemaResource({ status: "idle" });
-      void loadSchemaForCurrentTarget(targetRef);
-    },
-    [loadSchemaForCurrentTarget],
-  );
-
   const handleUpdateConnection = useCallback(
     async (payload: UpdateConnectionPayload) => {
       const res = await desktopClient.updateConnection(payload);
-      if (res.ok) {
-        if (workspace.targetRef === payload.connectionId) {
-          // 目标连接元数据变更：递增 revision、清空旧查询结果并重载表结构（B2）
-          invalidateActiveDatabaseTarget(payload.connectionId);
-        }
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
-    [workspace.targetRef, invalidateActiveDatabaseTarget, refreshConnections],
+    [refreshConnections],
   );
 
   const handleDeleteConnection = useCallback(
     async (connectionId: string) => {
       const res = await desktopClient.deleteConnection(connectionId);
       if (res.ok) {
-        if (workspace.targetRef === connectionId) {
-          const rev = revisionGuardRef.current.switchTarget(null);
-          setWorkspace((prev) => ({
-            ...prev,
-            targetRef: null,
-            revision: rev,
-            activeRequest: null,
-          }));
-          setSchemaResource({ status: "idle" });
-          setQueryState(IDLE_QUERY_STATE);
-          setExplainState(IDLE_EXPLAIN_STATE);
-        }
         await Promise.all([refreshConnections(), refreshMcp()]);
       }
       return res;
     },
-    [workspace.targetRef, refreshConnections, refreshMcp],
+    [refreshConnections, refreshMcp],
   );
 
   const handleSetSecret = useCallback(
@@ -1103,9 +1164,7 @@ export default function App() {
         kind,
         secret,
       });
-      if (res.ok) {
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
     [refreshConnections],
@@ -1117,18 +1176,15 @@ export default function App() {
         connectionId,
         kind,
       });
-      if (res.ok) {
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
     [refreshConnections],
   );
 
   const handlePreviewEnvChanges = useCallback(
-    (updates: Array<{ connectionId: string; target: BackendEnvironment }>) => {
-      return desktopClient.previewEnvironmentChanges(updates);
-    },
+    (updates: Array<{ connectionId: string; target: BackendEnvironment }>) =>
+      desktopClient.previewEnvironmentChanges(updates),
     [],
   );
 
@@ -1138,35 +1194,16 @@ export default function App() {
     ) => {
       const res = await desktopClient.batchSetConnectionEnvironment(updates);
       maybeTriggerAuditBlock(res);
-      if (res.ok) {
-        const activeRef = workspace.targetRef;
-        const activeTargetChanged =
-          activeRef !== null &&
-          res.data.items.some(
-            (item) => item.changed && item.connection_ref.id === activeRef,
-          );
-        if (activeRef && activeTargetChanged) {
-          // 当前工作区连接环境标签发生变更：递增 revision 并清空旧环境结果与缓存（B2）
-          invalidateActiveDatabaseTarget(activeRef);
-        }
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
-    [
-      workspace.targetRef,
-      invalidateActiveDatabaseTarget,
-      refreshConnections,
-      maybeTriggerAuditBlock,
-    ],
+    [refreshConnections, maybeTriggerAuditBlock],
   );
 
   const handleImportSsh = useCallback(
     async (entries: SshConfigEntry[]) => {
       const res = await desktopClient.importSshEntries(entries);
-      if (res.ok) {
-        await refreshConnections();
-      }
+      if (res.ok) await refreshConnections();
       return res;
     },
     [refreshConnections],
@@ -1187,7 +1224,7 @@ export default function App() {
     [refreshApprovals],
   );
 
-  const handleGrantMcp = useCallback(
+  const handleGrantMcpReadOnly = useCallback(
     async (input: {
       client: string;
       connectionId?: string | null;
@@ -1195,9 +1232,25 @@ export default function App() {
       note?: string | null;
     }) => {
       const res = await desktopClient.grantMcpReadOnly(input);
-      if (res.ok) {
-        await refreshMcp();
-      }
+      if (res.ok) await refreshMcp();
+      return res;
+    },
+    [refreshMcp],
+  );
+
+  const handleGrantMcpCapability = useCallback(
+    async (input: {
+      client: string;
+      connectionId: string;
+      capabilityId: string;
+      expiresInMinutes?: number | null;
+      note?: string | null;
+    }) => {
+      const res = await desktopClient.grantMcpCapability({
+        ...input,
+        writeMode: true,
+      });
+      if (res.ok) await refreshMcp();
       return res;
     },
     [refreshMcp],
@@ -1206,9 +1259,7 @@ export default function App() {
   const handleRevokeMcpGrant = useCallback(
     async (grantId: string) => {
       const res = await desktopClient.revokeMcpGrant(grantId);
-      if (res.ok) {
-        await refreshMcp();
-      }
+      if (res.ok) await refreshMcp();
       return res;
     },
     [refreshMcp],
@@ -1217,11 +1268,9 @@ export default function App() {
   const canExecuteSqlNow =
     shell.runtime === "desktop" &&
     shell.page === "database" &&
-    shell.subview.databaseMode === "sql" &&
-    selectedDbConnection !== null &&
-    selectedDbConnection.permission !== "unknown" &&
-    sqlDraft.trim().length > 0 &&
-    workspace.activeRequest === null;
+    focusedDbTab.databaseMode === "sql" &&
+    focusedDbTab.connectionId !== null &&
+    focusedDbTab.sqlDraft.trim().length > 0;
 
   // 全局键盘快捷键与护栏
   useEffect(() => {
@@ -1246,10 +1295,7 @@ export default function App() {
         },
       );
 
-      if (!command) {
-        return;
-      }
-
+      if (!command) return;
       event.preventDefault();
       switch (command.type) {
         case "close-overlay":
@@ -1304,11 +1350,8 @@ export default function App() {
           break;
         case "select-connection": {
           const conn = connections.find((c) => c.ref === action.connectionRef);
-          if (conn) {
-            openConnectionInWorkspace(conn);
-          } else {
-            navigatePage("connections");
-          }
+          if (conn) openConnectionInWorkspace(conn);
+          else navigatePage("connections");
           break;
         }
         case "toggle-theme":
@@ -1349,21 +1392,22 @@ export default function App() {
     hasUpdaterNotification ||
     preferencesWarning !== null ||
     auditBlockedBanner !== null ||
+    ptyFrozenBanner !== null ||
     pendingApprovalCount > 0;
 
   const aiContextLabel = useMemo(() => {
     if (shell.page === "database") {
-      return selectedDbConnection
-        ? `数据库 · ${selectedDbConnection.name}`
-        : shell.subview.databaseMode === "redis"
-          ? "Redis（未选目标）"
-          : "数据库（未选目标）";
+      return focusedDbTab.connectionId
+        ? `数据库 · ${focusedDbTab.title}`
+        : "数据库（未选目标）";
     }
     if (shell.page === "server") {
-      return "服务器（未连接主机）";
+      return focusedServerTab.connectionId
+        ? `服务器 · ${focusedServerTab.title}`
+        : "服务器（未连接主机）";
     }
     return getPageLabel(shell.page);
-  }, [shell.page, shell.subview.databaseMode, selectedDbConnection]);
+  }, [shell.page, focusedDbTab, focusedServerTab]);
 
   const shellStyle = {
     "--shell-rail-w": `${layout.railWidth}px`,
@@ -1417,6 +1461,7 @@ export default function App() {
         />
 
         {(auditBlockedBanner ||
+          ptyFrozenBanner ||
           hasUpdaterNotification ||
           preferencesWarning) && (
           <div className="ok-top-alerts" aria-label="全局状态与安全告警区">
@@ -1448,7 +1493,41 @@ export default function App() {
                 </div>
               </div>
             )}
-            <UpdateBanner updater={updater} />
+
+            {ptyFrozenBanner && (
+              <div className="ok-audit-block-banner" role="alert">
+                <div className="ok-row ok-min-w-0">
+                  <Icon
+                    name="TriangleAlert"
+                    size={16}
+                    className="ok-error-text"
+                  />
+                  <strong>终端录像故障冻结告警：{ptyFrozenBanner}</strong>
+                </div>
+                <div className="ok-tools">
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--secondary ok-btn--sm"
+                    onClick={() => navigatePage("server")}
+                  >
+                    查看服务器终端
+                  </button>
+                  <button
+                    type="button"
+                    className="ok-btn ok-btn--ghost ok-btn--sm"
+                    onClick={() => setPtyFrozenBanner(null)}
+                  >
+                    关闭提示
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <UpdateBanner
+              updater={updater}
+              blockingReasons={restartBlockingReasons}
+            />
+
             {preferencesWarning && (
               <div className="ok-pref-banner" role="status">
                 <div className="ok-row ok-min-w-0">
@@ -1480,6 +1559,7 @@ export default function App() {
                 connectionsResource={connectionsResource}
                 recentAuditResource={auditResource}
                 pendingApprovalsResource={pendingApprovalsResource}
+                activeWorkload={activeWorkload}
                 onNavigatePage={navigatePage}
                 onNavigateSettings={navigateSettings}
                 onOpenNewConnection={() => openNewConnection()}
@@ -1488,6 +1568,7 @@ export default function App() {
                 onRefreshWorkbench={() => {
                   void refreshConnections();
                   void refreshApprovals();
+                  void refreshActiveWorkload();
                   void runAuditSearch({ limit: 30 }, false);
                 }}
               />
@@ -1500,6 +1581,7 @@ export default function App() {
                 onRefresh={() => void refreshConnections()}
                 onOpenNewConnection={openNewConnection}
                 onOpenSshImport={() => setOverlay({ kind: "ssh-import" })}
+                onOpenLegacyImport={() => setOverlay({ kind: "legacy-import" })}
                 onOpenSecuritySettings={() => navigateSettings("security")}
                 onOpenInDatabase={openConnectionInWorkspace}
                 onUpdateConnection={handleUpdateConnection}
@@ -1514,48 +1596,42 @@ export default function App() {
             {shell.page === "database" && (
               <DatabasePage
                 runtime={shell.runtime}
-                mode={shell.subview.databaseMode}
-                sqlTab={shell.subview.databaseTab}
-                resultTab={shell.subview.databaseResultTab}
-                workspace={workspace}
-                sqlDraft={sqlDraft}
+                splitState={dbSplitState}
                 connectionsResource={connectionsResource}
-                selectedConnection={selectedDbConnection}
-                schemaResource={schemaResource}
-                queryState={queryState}
-                explainState={explainState}
                 pendingApprovalsResource={pendingApprovalsResource}
-                onModeChange={(databaseMode: DatabaseMode) =>
-                  setShell((prev) => ({
-                    ...prev,
-                    subview: { ...prev.subview, databaseMode },
-                  }))
+                onSelectTab={(tabId) =>
+                  setDbSplitState((prev) => selectTab(prev, tabId))
                 }
-                onSqlTabChange={(databaseTab: DatabaseSqlTab) =>
-                  setShell((prev) => ({
-                    ...prev,
-                    subview: { ...prev.subview, databaseTab },
-                  }))
+                onCloseTab={handleCloseDbTab}
+                onAddTab={() =>
+                  setDbSplitState((prev) => addNewTab(prev, "database"))
                 }
-                onResultTabChange={(databaseResultTab: DatabaseResultTab) =>
-                  setShell((prev) => ({
-                    ...prev,
-                    subview: { ...prev.subview, databaseResultTab },
-                  }))
+                onToggleSplit={() =>
+                  setDbSplitState((prev) => toggleSplitMode(prev, "database"))
                 }
-                onSqlDraftChange={handleSqlDraftChange}
+                onFocusPane={(focusedPane) =>
+                  setDbSplitState((prev) => ({ ...prev, focusedPane }))
+                }
+                onSetTabConnection={handleSetDbTabConnection}
+                onPatchTab={(tabId, patch) =>
+                  setDbSplitState((prev) => patchTab(prev, tabId, patch))
+                }
                 onSqlFocusChange={(focused) => {
                   isSqlFocusedRef.current = focused;
                 }}
-                onSelectConnection={selectDatabaseTarget}
-                onRefreshSchema={() => {
-                  if (workspace.targetRef) {
-                    void loadSchemaForCurrentTarget(workspace.targetRef);
-                  }
+                onRegisterFocusedRunSql={(runner) => {
+                  runSqlActionRef.current = runner;
                 }}
-                onRunSql={(sql) => void runDatabaseSql(sql)}
-                onExplainSql={(sql) => void explainDatabaseSql(sql)}
-                onOpenNewConnection={() => openNewConnection("sqlite")}
+                onTrackRequestStart={trackRequestStart}
+                onTrackRequestEnd={trackRequestEnd}
+                onAuditBlocked={() =>
+                  setAuditBlockedBanner(AUDIT_WRITE_FAILED_BANNER)
+                }
+                onRefreshApprovals={() => void refreshApprovals()}
+                onRefreshWorkload={() => void refreshActiveWorkload()}
+                onOpenNewConnection={(kind) =>
+                  openNewConnection(kind ?? "sqlite")
+                }
                 onOpenAiSide={openAiSide}
                 onJumpToAudit={jumpToAuditByInvocationId}
                 onOpenApprovals={() => navigatePage("approvals")}
@@ -1564,31 +1640,90 @@ export default function App() {
 
             {shell.page === "server" && (
               <ServerPage
-                activeTab={shell.subview.serverTab}
-                onTabChange={(serverTab: ServerTab) =>
-                  setShell((prev) => ({
-                    ...prev,
-                    subview: { ...prev.subview, serverTab },
-                  }))
+                runtime={shell.runtime}
+                splitState={serverSplitState}
+                resolvedTheme={resolvedTheme}
+                codeFontSize={preferences.codeFontSize}
+                connectionsResource={connectionsResource}
+                ptyEvents={ptyEvents}
+                streamEvents={streamEvents}
+                tunnels={tunnels}
+                pendingSuggestion={pendingSuggestion}
+                onSelectTab={(tabId) =>
+                  setServerSplitState((prev) => selectTab(prev, tabId))
+                }
+                onCloseTab={handleCloseServerTab}
+                onAddTab={() =>
+                  setServerSplitState((prev) => addNewTab(prev, "server"))
+                }
+                onToggleSplit={() =>
+                  setServerSplitState((prev) => toggleSplitMode(prev, "server"))
+                }
+                onFocusPane={(focusedPane) =>
+                  setServerSplitState((prev) => ({ ...prev, focusedPane }))
+                }
+                onSetTabConnection={handleSetServerTabConnection}
+                onPatchTab={(tabId, patch) =>
+                  setServerSplitState((prev) => patchTab(prev, tabId, patch))
                 }
                 onTerminalFocusChange={(focused) => {
                   isTerminalFocusedRef.current = focused;
                 }}
                 onOpenNewConnection={() => openNewConnection("ssh")}
-                onOpenPortForwardModal={() =>
-                  setOverlay({ kind: "port-forward" })
+                onOpenPortForwardModal={(connId) => {
+                  setPortForwardInitialConnId(connId);
+                  setOverlay({ kind: "port-forward" });
+                }}
+                onOpenRecordingPlayer={(sessionId) =>
+                  setOverlay({ kind: "recording-player", sessionId })
                 }
+                onSendTerminalExcerptToAi={(text, source) => {
+                  setCapturedExcerpt({ text, source });
+                }}
+                onClearPendingSuggestion={() => setPendingSuggestion(null)}
                 onOpenAiSide={openAiSide}
+                onJumpToAudit={jumpToAuditByInvocationId}
+                onRefreshApprovals={() => void refreshApprovals()}
+                onRefreshTunnels={() => void refreshTunnels()}
+                onRefreshWorkload={() => void refreshActiveWorkload()}
+                onAuditBlocked={() =>
+                  setAuditBlockedBanner(AUDIT_WRITE_FAILED_BANNER)
+                }
               />
             )}
 
             {shell.page === "ai" && (
               <AiPage
+                runtime={shell.runtime}
                 contextLabel={aiContextLabel}
                 draft={aiDraft}
+                connections={connections}
+                providers={modelProviders}
+                runs={agentRuns}
+                runDetailsById={agentDetailsByRun}
+                activeRunId={activeAgentRunId}
+                eventsByRun={agentEventsByRun}
+                capturedExcerpt={capturedExcerpt}
                 onDraftChange={setAiDraft}
-                onClearDraft={() => setAiDraft("")}
+                onClearDraft={() => {
+                  setAiDraft("");
+                  setActiveAgentRunId(null);
+                }}
+                onClearCapturedExcerpt={() => setCapturedExcerpt(null)}
+                onSelectRun={handleSelectAgentRun}
+                onStartRun={handleStartAgentRun}
+                onStopRun={handleStopAgentRun}
+                onDeliverSuggestionToServer={(suggestion) => {
+                  setPendingSuggestion(suggestion);
+                  navigatePage("server");
+                }}
+                onOpenModelConfig={() => {
+                  setEditingProvider(null);
+                  setOverlay({ kind: "model-config" });
+                }}
                 onOpenModelSettings={() => navigateSettings("ai")}
+                onOpenApprovals={() => navigatePage("approvals")}
+                onJumpToAudit={jumpToAuditByInvocationId}
               />
             )}
 
@@ -1626,6 +1761,9 @@ export default function App() {
                 onLoadMore={(input) => void runAuditSearch(input, true)}
                 onVerifyChain={() => void runVerifyAuditChain()}
                 onClearHighlight={() => setHighlightInvocationId(null)}
+                onOpenRecordingPlayer={(sessionId) =>
+                  setOverlay({ kind: "recording-player", sessionId })
+                }
               />
             )}
 
@@ -1658,6 +1796,10 @@ export default function App() {
                 versionResource={versionResource}
                 updater={updater}
                 isMac={isMac}
+                providers={modelProviders}
+                activeWorkload={activeWorkload}
+                restartBlockingReasons={restartBlockingReasons}
+                onRefreshProviders={() => void refreshModelProviders()}
                 onSelectSection={(settings: SettingsSectionId) =>
                   setShell((prev) => ({
                     ...prev,
@@ -1668,7 +1810,10 @@ export default function App() {
                 onResetPreferences={resetPreferences}
                 onDismissPreferencesWarning={() => setPreferencesWarning(null)}
                 onNavigatePage={navigatePage}
-                onOpenModelConfig={() => setOverlay({ kind: "model-config" })}
+                onOpenModelConfig={(editing) => {
+                  setEditingProvider(editing ?? null);
+                  setOverlay({ kind: "model-config" });
+                }}
                 onOpenIconLicense={() => setOverlay({ kind: "icon-license" })}
               />
             )}
@@ -1676,14 +1821,34 @@ export default function App() {
 
           <AiSidePanel
             mode={layout.aiMode}
+            runtime={shell.runtime}
             currentPage={shell.page}
             contextLabel={aiContextLabel}
             draft={aiDraft}
             showStatusBar={preferences.showStatus}
+            activeProvider={activeProvider}
+            activeRun={activeAgentRun}
+            activeRunDetail={
+              activeAgentRun
+                ? (agentDetailsByRun[activeAgentRun.runId] ?? null)
+                : null
+            }
+            activeRunEvents={
+              activeAgentRun
+                ? (agentEventsByRun[activeAgentRun.runId] ?? [])
+                : []
+            }
+            capturedExcerpt={capturedExcerpt}
             onDraftChange={setAiDraft}
+            onSendQuick={handleQuickSendFromSidePanel}
+            onStopRun={(runId) =>
+              void handleStopAgentRun(runId, "侧栏人工停止")
+            }
+            onClearCapturedExcerpt={() => setCapturedExcerpt(null)}
             onClose={closeAiSide}
             onExpandFullPage={() => navigatePage("ai")}
             onOpenModelSettings={() => navigateSettings("ai")}
+            onOpenApprovals={() => navigatePage("approvals")}
           />
         </main>
 
@@ -1730,6 +1895,22 @@ export default function App() {
         />
       )}
 
+      {shell.overlay?.kind === "legacy-import" && (
+        <LegacyImportModal
+          runtime={shell.runtime}
+          onImported={() => void refreshConnections()}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+
+      {shell.overlay?.kind === "recording-player" && (
+        <AsciicastPlayerModal
+          runtime={shell.runtime}
+          sessionId={shell.overlay.sessionId}
+          onClose={() => setOverlay(null)}
+        />
+      )}
+
       {shell.overlay?.kind === "notifications" && (
         <NotificationsDrawer
           runtime={shell.runtime}
@@ -1746,18 +1927,36 @@ export default function App() {
       )}
 
       {shell.overlay?.kind === "port-forward" && (
-        <PortForwardModal onClose={() => setOverlay(null)} />
+        <PortForwardModal
+          runtime={shell.runtime}
+          connections={connections}
+          initialConnectionId={portForwardInitialConnId}
+          onCreated={() => {
+            void refreshTunnels();
+            void refreshActiveWorkload();
+          }}
+          onClose={() => setOverlay(null)}
+        />
       )}
 
       {shell.overlay?.kind === "model-config" && (
-        <ModelConfigModal onClose={() => setOverlay(null)} />
+        <ModelConfigModal
+          runtime={shell.runtime}
+          editing={editingProvider}
+          onSaved={() => void refreshModelProviders()}
+          onClose={() => {
+            setEditingProvider(null);
+            setOverlay(null);
+          }}
+        />
       )}
 
       {shell.overlay?.kind === "mcp-grant" && (
         <McpGrantModal
           runtime={shell.runtime}
           connections={connections}
-          onCreateGrant={handleGrantMcp}
+          onCreateReadOnlyGrant={handleGrantMcpReadOnly}
+          onCreateWriteGrant={handleGrantMcpCapability}
           onClose={() => setOverlay(null)}
         />
       )}
