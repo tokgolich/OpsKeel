@@ -8,16 +8,43 @@
 //!   3. 擦除常见键值对形式口令（`password=...`、`pwd=...`、`token=...` 等）；
 //!   4. 对认证失败类错误直接收敛为安全固定提示，避免驱动回显凭据上下文。
 
+use std::fmt;
 use std::time::Duration;
 
 use opskeel_core::{CapError, Uuid};
 use opskeel_vault::{ConnectionKind, VaultError};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::types::DbEngine;
 
 /// 敏感信息脱敏占位文本。
 pub const REDACTED: &str = "[REDACTED]";
+
+/// SSH `known_hosts` 主机密钥被拒绝的具体原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum HostKeyRejectReason {
+    /// 目标主机公钥未在 `known_hosts` 中记录（需人工核对指纹后确认信任）。
+    Unknown,
+    /// 目标主机公钥与 `known_hosts` 中已记录密钥不匹配（疑似中间人攻击或服务端重装密钥）。
+    Changed {
+        /// 发生冲突的 `known_hosts` 行号（从 1 开始）。
+        line: Option<usize>,
+    },
+}
+
+impl fmt::Display for HostKeyRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HostKeyRejectReason::Unknown => f.write_str("未知主机密钥"),
+            HostKeyRejectReason::Changed { line: Some(line) } => {
+                write!(f, "主机密钥已变更（known_hosts 第 {line} 行冲突）")
+            }
+            HostKeyRejectReason::Changed { line: None } => f.write_str("主机密钥已变更"),
+        }
+    }
+}
 
 /// `opskeel-conn` 统一安全错误类型（`Display` 与 `Debug` 绝不含明文凭据或带口令 DSN）。
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -123,6 +150,102 @@ pub enum ConnError {
     /// 连接池已关闭。
     #[error("数据库连接池已关闭")]
     PoolClosed,
+
+    /// 有状态会话（数据库事务会话、PTY 或端口转发隧道）已关闭或取消。
+    #[error("会话已关闭：{detail}")]
+    SessionClosed {
+        /// 详情说明。
+        detail: String,
+    },
+
+    /// 有状态会话状态转换不合法（例如未开启事务时调用 commit/savepoint）。
+    #[error("会话状态不合法：{detail}")]
+    SessionState {
+        /// 详情说明。
+        detail: String,
+    },
+
+    /// 写前预览不可用或被安全规则拒绝（例如生产环境禁止写事务试跑预览）。
+    #[error("写前预览不可用：{detail}")]
+    PreviewUnavailable {
+        /// 详情说明。
+        detail: String,
+    },
+
+    /// Redis 认证失败（已收敛，绝不回显密码）。
+    #[error("Redis 认证失败：{detail}")]
+    RedisAuthFailed {
+        /// 已收敛脱敏的说明。
+        detail: String,
+    },
+
+    /// Redis 建连或网络通信失败（已脱敏）。
+    #[error("Redis 连接失败：{detail}")]
+    RedisConnectFailed {
+        /// 已脱敏的错误说明。
+        detail: String,
+    },
+
+    /// Redis 命令执行失败（已脱敏）。
+    #[error("Redis 命令执行失败：{detail}")]
+    RedisCommandFailed {
+        /// 已脱敏的错误说明。
+        detail: String,
+    },
+
+    /// SSH 主机密钥未通过 `known_hosts` 严格校验（附算法与 SHA-256 指纹供人工核验）。
+    #[error(
+        "SSH 主机 {host}:{port} 密钥校验未通过（{reason}，算法 {algorithm}，指纹 {fingerprint}）"
+    )]
+    SshHostKeyUntrusted {
+        /// 目标主机名或 IP。
+        host: String,
+        /// 目标端口。
+        port: u16,
+        /// 公钥算法名（如 `ssh-ed25519`）。
+        algorithm: String,
+        /// 公钥 SHA-256 指纹（如 `SHA256:...`）。
+        fingerprint: String,
+        /// 拒绝原因（未知或已变更）。
+        reason: HostKeyRejectReason,
+    },
+
+    /// SSH 认证失败（密码/私钥/agent/MFA 未通过，凭据细节已隐藏）。
+    #[error("SSH 认证失败：{detail}")]
+    SshAuthFailed {
+        /// 已收敛脱敏的说明。
+        detail: String,
+    },
+
+    /// SSH 建连、跳板链路或传输层失败（已脱敏）。
+    #[error("SSH 连接失败：{detail}")]
+    SshConnectFailed {
+        /// 已脱敏的错误说明。
+        detail: String,
+    },
+
+    /// SSH 通道操作（exec / PTY / 转发）失败（已脱敏）。
+    #[error("SSH 通道操作失败：{detail}")]
+    SshChannelFailed {
+        /// 已脱敏的错误说明。
+        detail: String,
+    },
+
+    /// SFTP 文件系统操作失败（已脱敏）。
+    #[error("SFTP 操作失败：{detail}")]
+    SftpFailed {
+        /// 已脱敏的错误说明。
+        detail: String,
+    },
+
+    /// 托管端口转发绑定地址被安全边界拒绝或绑定失败（例如默认禁止绑定 `0.0.0.0`）。
+    #[error("端口转发绑定地址 '{addr}' 被拒绝：{reason}")]
+    TunnelBindRejected {
+        /// 请求绑定的地址。
+        addr: String,
+        /// 拒绝或失败原因。
+        reason: String,
+    },
 }
 
 impl ConnError {
@@ -137,10 +260,22 @@ impl ConnError {
             | ConnError::Vault { .. }
             | ConnError::AuthFailed { .. }
             | ConnError::ConnectFailed { .. }
-            | ConnError::PoolClosed => CapError::Connection(self.to_string()),
+            | ConnError::PoolClosed
+            | ConnError::SessionClosed { .. }
+            | ConnError::RedisAuthFailed { .. }
+            | ConnError::RedisConnectFailed { .. }
+            | ConnError::SshHostKeyUntrusted { .. }
+            | ConnError::SshAuthFailed { .. }
+            | ConnError::SshConnectFailed { .. }
+            | ConnError::TunnelBindRejected { .. } => CapError::Connection(self.to_string()),
             ConnError::ReadOnlyViolation { .. }
             | ConnError::QueryFailed { .. }
-            | ConnError::DecodeFailed { .. } => CapError::Execution(self.to_string()),
+            | ConnError::DecodeFailed { .. }
+            | ConnError::SessionState { .. }
+            | ConnError::PreviewUnavailable { .. }
+            | ConnError::RedisCommandFailed { .. }
+            | ConnError::SshChannelFailed { .. }
+            | ConnError::SftpFailed { .. } => CapError::Execution(self.to_string()),
         }
     }
 }
@@ -443,14 +578,11 @@ fn redact_uri_credentials(input: &str) -> String {
 }
 
 /// 在 URI 片段 `user:pass@host:port/db` 中定位 userinfo 结尾的 `@`。
+///
+/// 始终优先取当前 URI token 内最后一个 `@`（且前后非空），确保当密码本身包含
+/// 未转义的 `@`、`/`、`?`、`#`、`=` 等特殊字符、且调用侧已丢弃明文凭据（`secrets = &[]`）时，
+/// 仍能将整段口令彻底脱敏而不泄露后半截明文。
 fn find_authority_at_end(segment: &str) -> Option<usize> {
-    // 优先在首个 '/'、'?'、'#' 之前查找最后一个 '@'；若密码中包含 '/' 等字符，
-    // 则进一步检查后续是否形如 `@host...`（允许最后一个 '@' 之后不含空白）。
-    let path_cut = segment.find(['/', '?', '#']).unwrap_or(segment.len());
-    if let Some(at_pos) = segment[..path_cut].rfind('@') {
-        return Some(at_pos);
-    }
-    // 密码里可能直接含未编码的 `/` / `?` / `#`，再尝试整个片段中查找 `@` 且前后非空。
     segment
         .rfind('@')
         .filter(|&at_pos| at_pos > 0 && at_pos + 1 < segment.len())
@@ -470,14 +602,18 @@ fn redact_kv_credentials(input: &str) -> String {
     ];
 
     let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
 
     while i < bytes.len() {
         // 仅在单词边界开始匹配键名，避免误伤普通标识符（如 `my_password_policy`）。
         let at_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
-        if at_boundary && let Some(matched_key) = KEYS.iter().find(|k| lower[i..].starts_with(**k))
+        if at_boundary
+            && let Some(matched_key) = KEYS.iter().find(|k| {
+                bytes
+                    .get(i..i + k.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(k.as_bytes()))
+            })
         {
             let mut sep = i + matched_key.len();
             // 兼容 JSON / 引号键名：`"password": "secret"` 或 `'token': 'xyz'`。
@@ -506,7 +642,10 @@ fn redact_kv_credentials(input: &str) -> String {
                     let mut end = val_start + 1;
                     while end < bytes.len() {
                         if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                            end += 2;
+                            // 跳过反斜杠及其后一个完整 UTF-8 字符，确保绝不落在多字节字符内部。
+                            let next_len =
+                                input[end + 1..].chars().next().map_or(0, char::len_utf8);
+                            end += 1 + next_len;
                             continue;
                         }
                         if bytes[end] == quote {
@@ -579,6 +718,18 @@ mod tests {
             cleaned,
             "failed to open postgresql://admin:[REDACTED]@127.0.0.1:5432/app?sslmode=prefer"
         );
+
+        // 即使 secrets 为空，密码内包含未转义的 `@`、`/`、`?`、`#`、`&` 也绝不得泄露后半截。
+        let tricky = "err redis://ops:P@core9988/?#&@127.0.0.1:6379/0";
+        let cleaned_tricky = sanitize_message(tricky, &[]);
+        assert!(
+            !cleaned_tricky.contains("core9988"),
+            "含 @/?#& 密码的未知 DSN 泄露明文：{cleaned_tricky}"
+        );
+        assert_eq!(
+            cleaned_tricky,
+            "err redis://ops:[REDACTED]@127.0.0.1:6379/0"
+        );
     }
 
     #[test]
@@ -591,6 +742,18 @@ mod tests {
         );
         assert!(!cleaned.contains("Tok_8812"), "残留 JSON token：{cleaned}");
         assert!(cleaned.contains(REDACTED));
+
+        // 含中文多字节转义序列的未闭合/闭合引号凭据也不得 panic 且必须完整脱敏。
+        let utf8_raw = "中文前缀 password=\"abc\\中xyz\" token=秘密值99";
+        let utf8_clean = sanitize_message(utf8_raw, &[]);
+        assert!(
+            !utf8_clean.contains("abc\\中xyz"),
+            "残留中文转义口令：{utf8_clean}"
+        );
+        assert!(
+            !utf8_clean.contains("秘密值99"),
+            "残留中文 token：{utf8_clean}"
+        );
     }
 
     #[test]

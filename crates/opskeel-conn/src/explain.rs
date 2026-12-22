@@ -125,7 +125,7 @@ fn is_mysql_executable_comment(engine: DbEngine, bytes: &[u8], i: usize) -> bool
 ///
 /// - MySQL 可执行版本注释 `/*!...*/` 不会被跳过，而是作为有效 SQL 正文保留；
 /// - 遇未闭合块注释立即报错。
-fn skip_ws_and_comments(engine: DbEngine, mut input: &str) -> Result<&str, ConnError> {
+pub(crate) fn skip_ws_and_comments(engine: DbEngine, mut input: &str) -> Result<&str, ConnError> {
     loop {
         input = input.trim_start();
         let bytes = input.as_bytes();

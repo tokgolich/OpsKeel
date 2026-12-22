@@ -17,25 +17,23 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::fmt;
-use std::future::Future;
-use std::path::PathBuf;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use opskeel_core::{ConnectionRef, Environment, Uuid};
-use opskeel_vault::{
-    ConnectionKind, ConnectionRecord, ConnectionSummary, ResolvedConnection, SecretStore, Vault,
-    VaultError,
-};
+use opskeel_core::{ConnectionRef, Uuid};
+use opskeel_vault::{ConnectionSummary, SecretStore, Vault};
 use serde_json::Value;
 use sqlx::mysql::MySqlPool;
 use sqlx::postgres::PgPool;
 use sqlx::sqlite::SqlitePool;
 use sqlx::{AssertSqlSafe, Column, Executor, SqlSafeStr, Statement, TypeInfo};
-use time::OffsetDateTime;
 use tokio::sync::RwLock;
 
+use crate::db_session::DbSessionHandle;
+use crate::db_write::{
+    DbExportStream, execute_write_on_pool, preview_dml_on_pool, snapshot_rows_by_pk_on_pool,
+    start_export_stream,
+};
 use crate::decode::{
     decode_mysql_row, decode_pg_row, decode_sqlite_row, mysql_columns, pg_columns, sqlite_columns,
 };
@@ -44,12 +42,19 @@ use crate::explain::{
     build_explain_sql, build_mysql_fallback_explain_sql, ensure_single_statement,
     is_safe_mysql_text_protocol_fallback, parse_explain_output,
 };
-use crate::pool::{ConnectionFingerprint, ReadOnlyDbPool, connect_readonly_pool};
+use crate::pool::{
+    ConnectionFingerprint, ReadOnlyDbPool, WritableDbPool, connect_readonly_pool,
+    connect_readonly_pool_with_override, connect_writable_pool,
+};
 use crate::schema::{inspect_mysql_schema, inspect_pg_schema, inspect_sqlite_schema};
 use crate::types::{
-    DbEngine, DbPoolConfig, ExplainFormat, ExplainPlan, MAX_EXPLAIN_TIMEOUT, QueryColumn,
-    QueryResult, SchemaFilter, SchemaSnapshot,
+    DbEndpointOverride, DbEngine, DbExportRequest, DbPoolConfig, DbSessionMode, DmlPreviewRequest,
+    DmlPreviewResult, ExplainFormat, ExplainPlan, MAX_EXPLAIN_TIMEOUT, PkRowSnapshot,
+    PkSnapshotRequest, QueryColumn, QueryResult, SchemaFilter, SchemaSnapshot, WriteResult,
 };
+use crate::vault_bridge::{StaticSqliteVaultBridge, VaultBridge};
+
+pub use crate::vault_bridge::LocalSqliteEntry;
 
 /// 给引擎级中断（SQLite `progress_handler` / PG `statement_timeout` / MySQL `max_execution_time`）
 /// 预留的外层宽限窗口，优先让引擎完成干净中断与资源清理，再由外层强取消并销毁连接。
@@ -57,8 +62,6 @@ pub(crate) const ENGINE_CANCEL_GRACE: Duration = Duration::from_millis(150);
 
 /// 强超时或清理失败后关闭脏连接的最长等待时长。
 pub(crate) const CLOSE_GRACE: Duration = Duration::from_millis(200);
-
-type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// 单次底层引擎流式查询返回的列元数据、行数据与截断标记。
 struct RawQueryRows {
@@ -99,177 +102,7 @@ fn is_decode_aborted(err: &sqlx::Error) -> bool {
     matches!(err, sqlx::Error::Decode(inner) if inner.is::<DecodeAborted>())
 }
 
-/// 私有 Vault 桥接 trait：将 `Vault<S>` 类型擦除，使 `opskeel-caps` 无需依赖 `opskeel-vault` 即可持有
-/// [`DbConnectionManager`]，同时彻底阻止上层访问凭据存储接口。
-trait VaultBridge: Send + Sync {
-    fn list_summaries(&self) -> BoxFuture<'_, Result<Vec<ConnectionSummary>, VaultError>>;
-    fn get_summary(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionSummary, VaultError>>;
-    fn get_connection(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionRecord, VaultError>>;
-    fn resolve_for_connect(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ResolvedConnection, VaultError>>;
-}
-
-impl<S: SecretStore + 'static> VaultBridge for Vault<S> {
-    fn list_summaries(&self) -> BoxFuture<'_, Result<Vec<ConnectionSummary>, VaultError>> {
-        Box::pin(Vault::list_summaries(self))
-    }
-
-    fn get_summary(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionSummary, VaultError>> {
-        Box::pin(Vault::get_summary(self, conn))
-    }
-
-    fn get_connection(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionRecord, VaultError>> {
-        Box::pin(Vault::get_connection(self, conn))
-    }
-
-    fn resolve_for_connect(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ResolvedConnection, VaultError>> {
-        Box::pin(Vault::resolve_for_connect(self, conn))
-    }
-}
-
-/// 本地只读 SQLite 连接条目（不含任何凭据，供无需直接依赖 `opskeel-vault` 的调用方或集成测试构造只读管理器）。
-///
-/// 建连时仍完全经过既有 `build_sqlite_readonly_options` 校验（强制 `SQLITE_OPEN_READONLY`、
-/// 禁止 `:memory:` 与 `file:` URI、要求普通文件存在）。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalSqliteEntry {
-    /// 连接引用（UUID v7）。
-    pub connection_ref: ConnectionRef,
-    /// 连接名称。
-    pub name: String,
-    /// 环境标签。
-    pub environment: Environment,
-    /// 本地 SQLite 数据库文件路径。
-    pub file_path: PathBuf,
-}
-
-impl LocalSqliteEntry {
-    /// 构造本地只读 SQLite 连接条目。
-    pub fn new(
-        connection_ref: ConnectionRef,
-        name: impl Into<String>,
-        environment: Environment,
-        file_path: impl Into<PathBuf>,
-    ) -> Self {
-        Self {
-            connection_ref,
-            name: name.into(),
-            environment,
-            file_path: file_path.into(),
-        }
-    }
-}
-
-/// 仅供 [`DbConnectionManager::from_local_sqlite`] 使用的静态本地 SQLite 只读桥接实现（绝不含凭据）。
-struct StaticSqliteVaultBridge {
-    ordered: Vec<ConnectionRecord>,
-    by_id: HashMap<Uuid, ConnectionRecord>,
-}
-
-impl StaticSqliteVaultBridge {
-    fn from_entries(entries: impl IntoIterator<Item = LocalSqliteEntry>) -> Self {
-        let now = OffsetDateTime::now_utc();
-        let mut ordered: Vec<ConnectionRecord> = Vec::new();
-        let mut by_id = HashMap::new();
-        for entry in entries {
-            let file_path = entry.file_path.to_str().map(str::to_owned);
-            let record = ConnectionRecord {
-                id: entry.connection_ref.id,
-                name: entry.name,
-                kind: ConnectionKind::Sqlite,
-                host: None,
-                port: None,
-                database: None,
-                username: None,
-                file_path,
-                ssh_options: None,
-                environment: entry.environment,
-                has_secret: false,
-                created_at: now,
-                updated_at: now,
-            };
-            if let Some(existing) = ordered.iter_mut().find(|r| r.id == record.id) {
-                *existing = record.clone();
-            } else {
-                ordered.push(record.clone());
-            }
-            by_id.insert(record.id, record);
-        }
-        Self { ordered, by_id }
-    }
-}
-
-impl VaultBridge for StaticSqliteVaultBridge {
-    fn list_summaries(&self) -> BoxFuture<'_, Result<Vec<ConnectionSummary>, VaultError>> {
-        let summaries = self
-            .ordered
-            .iter()
-            .map(ConnectionRecord::to_summary)
-            .collect();
-        Box::pin(async move { Ok(summaries) })
-    }
-
-    fn get_summary(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionSummary, VaultError>> {
-        let res = self
-            .by_id
-            .get(&conn.id)
-            .map(ConnectionRecord::to_summary)
-            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
-        Box::pin(async move { res })
-    }
-
-    fn get_connection(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ConnectionRecord, VaultError>> {
-        let res = self
-            .by_id
-            .get(&conn.id)
-            .cloned()
-            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
-        Box::pin(async move { res })
-    }
-
-    fn resolve_for_connect(
-        &self,
-        conn: ConnectionRef,
-    ) -> BoxFuture<'_, Result<ResolvedConnection, VaultError>> {
-        let res = self
-            .by_id
-            .get(&conn.id)
-            .cloned()
-            .map(|record| ResolvedConnection {
-                record,
-                password: None,
-                ssh_passphrase: None,
-                token: None,
-            })
-            .ok_or(VaultError::ConnectionNotFound { id: conn.id });
-        Box::pin(async move { res })
-    }
-}
-
-/// 缓存的单个连接池条目。
+/// 缓存的单个只读连接池条目。
 #[derive(Clone)]
 struct CachedPool {
     fingerprint: ConnectionFingerprint,
@@ -285,22 +118,41 @@ impl fmt::Debug for CachedPool {
     }
 }
 
-/// 统一只读数据库连接池管理器与查询原语入口。
+/// 缓存的单个受控可写连接池条目（仅在写/事务路径按需构建，与只读连接池严格隔离）。
+#[derive(Clone)]
+struct CachedWritablePool {
+    fingerprint: ConnectionFingerprint,
+    pool: WritableDbPool,
+}
+
+impl fmt::Debug for CachedWritablePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedWritablePool")
+            .field("fingerprint", &self.fingerprint)
+            .field("pool", &self.pool)
+            .finish()
+    }
+}
+
+/// 统一数据库连接池管理器与查询/受控写/事务会话原语入口。
 ///
-/// 内部按 [`ConnectionRef`] 复用只读连接池；若连接元数据发生更新则自动失效并重建，
+/// 内部按 [`ConnectionRef`] 分别复用只读连接池与按需构建的可写连接池；若连接元数据发生更新则自动失效并重建，
 /// 也可通过 [`DbConnectionManager::invalidate`] 显式清理缓存。
 pub struct DbConnectionManager {
     vault: Arc<dyn VaultBridge>,
     config: DbPoolConfig,
     pools: RwLock<HashMap<Uuid, CachedPool>>,
+    write_pools: RwLock<HashMap<Uuid, CachedWritablePool>>,
 }
 
 impl fmt::Debug for DbConnectionManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let cached_count = self.pools.try_read().map(|g| g.len()).unwrap_or(0);
+        let write_cached_count = self.write_pools.try_read().map(|g| g.len()).unwrap_or(0);
         f.debug_struct("DbConnectionManager")
             .field("config", &self.config)
             .field("cached_pools", &cached_count)
+            .field("cached_write_pools", &write_cached_count)
             .finish()
     }
 }
@@ -349,6 +201,7 @@ impl DbConnectionManager {
             vault,
             config,
             pools: RwLock::new(HashMap::new()),
+            write_pools: RwLock::new(HashMap::new()),
         }
     }
 
@@ -389,24 +242,38 @@ impl DbConnectionManager {
         })
     }
 
-    /// 显式失效并关闭指定连接的缓存只读连接池（例如用户在 Vault 更新密码后调用）。
+    /// 显式失效并关闭指定连接的缓存只读与可写连接池（例如用户在 Vault 更新密码后调用）。
     pub async fn invalidate(&self, conn_ref: ConnectionRef) {
-        let removed = {
+        let removed_ro = {
             let mut guard = self.pools.write().await;
             guard.remove(&conn_ref.id)
         };
-        if let Some(entry) = removed {
+        let removed_rw = {
+            let mut guard = self.write_pools.write().await;
+            guard.remove(&conn_ref.id)
+        };
+        if let Some(entry) = removed_ro {
+            entry.pool.close().await;
+        }
+        if let Some(entry) = removed_rw {
             entry.pool.close().await;
         }
     }
 
-    /// 关闭所有已缓存的只读连接池。
+    /// 关闭所有已缓存的只读与可写连接池。
     pub async fn close(&self) {
-        let entries: Vec<CachedPool> = {
+        let ro_entries: Vec<CachedPool> = {
             let mut guard = self.pools.write().await;
             guard.drain().map(|(_, v)| v).collect()
         };
-        for entry in entries {
+        let rw_entries: Vec<CachedWritablePool> = {
+            let mut guard = self.write_pools.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        for entry in ro_entries {
+            entry.pool.close().await;
+        }
+        for entry in rw_entries {
             entry.pool.close().await;
         }
     }
@@ -592,6 +459,252 @@ impl DbConnectionManager {
             }
             ReadOnlyDbPool::Postgres(p) => inspect_pg_schema(p, effective_filter, timeout).await,
         }
+    }
+
+    /// 在受控可写连接池上执行单条写 SQL 语句（仅限经策略引擎放行/审批后由上层调用），返回受影响行数与耗时。
+    pub async fn execute_write(
+        &self,
+        conn_ref: ConnectionRef,
+        sql: &str,
+        timeout: Option<Duration>,
+    ) -> Result<WriteResult, ConnError> {
+        if sql.trim().is_empty() {
+            return Err(ConnError::InvalidInput {
+                detail: "SQL 不能为空".into(),
+            });
+        }
+        let effective_timeout = resolve_timeout(timeout, self.config.default_query_timeout)?;
+        let pool = self.get_or_connect_writable(conn_ref).await?;
+        execute_write_on_pool(&pool, sql, effective_timeout).await
+    }
+
+    /// 在非生产环境下开启独立事务试跑单条 DML 抽样前后行差异并强制 `ROLLBACK`（超时 ≤ 5 秒，零副作用）。
+    ///
+    /// - 对 `Environment::Prod` 与 `Environment::Unknown` 直接返回 [`ConnError::PreviewUnavailable`]；
+    /// - 若处于已开启的 [`DbSessionHandle`] 事务中，请改调用 [`DbSessionHandle::preview_dml`]（严格使用 `SAVEPOINT`）。
+    pub async fn preview_dml_in_tx(
+        &self,
+        conn_ref: ConnectionRef,
+        request: &DmlPreviewRequest,
+    ) -> Result<DmlPreviewResult, ConnError> {
+        let record = self.vault.get_connection(conn_ref).await?;
+        let env = record.effective_environment();
+        if env.is_prod_like() {
+            return Err(ConnError::PreviewUnavailable {
+                detail:
+                    "生产或未标注环境默认禁止在写事务内试跑 DML 预览，请改用只读 EXPLAIN 估算预览"
+                        .into(),
+            });
+        }
+        let pool = self.get_or_connect_writable(conn_ref).await?;
+        preview_dml_on_pool(&pool, env, request).await
+    }
+
+    /// 打开独占单连接的有状态 SQL 会话 [`DbSessionHandle`]（支持手动事务、`SAVEPOINT`、取消与 Drop 自动回滚）。
+    pub async fn open_session(
+        &self,
+        conn_ref: ConnectionRef,
+        mode: DbSessionMode,
+    ) -> Result<DbSessionHandle, ConnError> {
+        let record = self.vault.get_connection(conn_ref).await?;
+        let env = record.effective_environment();
+        match mode {
+            DbSessionMode::ReadOnly => {
+                let pool = self.get_or_connect(conn_ref).await?;
+                DbSessionHandle::open_readonly(conn_ref, env, &pool, self.config.clone()).await
+            }
+            DbSessionMode::ReadWrite => {
+                let pool = self.get_or_connect_writable(conn_ref).await?;
+                DbSessionHandle::open_readwrite(conn_ref, env, &pool, self.config.clone()).await
+            }
+        }
+    }
+
+    /// 单表主键有界行快照读取（供上层生成带并发值校验的回滚 SQL 草稿，运行于只读连接池）。
+    pub async fn snapshot_rows_by_pk(
+        &self,
+        conn_ref: ConnectionRef,
+        request: &PkSnapshotRequest,
+    ) -> Result<PkRowSnapshot, ConnError> {
+        let filter = SchemaFilter {
+            database: request.schema.clone(),
+            table_pattern: Some(request.table.clone()),
+            include_views: false,
+            include_system_schemas: false,
+        };
+        let schema_snapshot = self.inspect_schema(conn_ref, Some(&filter)).await?;
+        let pool = self.get_or_connect(conn_ref).await?;
+        snapshot_rows_by_pk_on_pool(&pool, &schema_snapshot, request).await
+    }
+
+    /// 在只读连接池上启动流式分批导出读取原语（支持消费者逐批拉取与提前 Drop 取消）。
+    pub async fn export_query_stream(
+        &self,
+        conn_ref: ConnectionRef,
+        request: &DbExportRequest,
+    ) -> Result<DbExportStream, ConnError> {
+        let pool = self.get_or_connect(conn_ref).await?;
+        start_export_stream(pool, request)
+    }
+
+    /// 经由 DB-over-SSH 本地环回转发端点执行只读查询（保持 Vault 凭据与只读保护不变，不污染主连接池缓存）。
+    pub async fn query_readonly_over_endpoint(
+        &self,
+        conn_ref: ConnectionRef,
+        endpoint: &DbEndpointOverride,
+        sql: &str,
+        timeout: Option<Duration>,
+        max_rows: Option<usize>,
+    ) -> Result<QueryResult, ConnError> {
+        if sql.trim().is_empty() {
+            return Err(ConnError::InvalidInput {
+                detail: "SQL 不能为空".into(),
+            });
+        }
+        let effective_timeout = resolve_timeout(timeout, self.config.default_query_timeout)?;
+        let effective_max_rows = resolve_max_rows(
+            max_rows,
+            self.config.default_max_rows,
+            self.config.hard_max_rows,
+        )?;
+        let resolved = self.vault.resolve_for_connect(conn_ref).await?;
+        let pool =
+            connect_readonly_pool_with_override(resolved, &self.config, Some(endpoint)).await?;
+        let single_sql = ensure_single_statement(pool.engine(), sql)?;
+        let started = Instant::now();
+
+        let raw_res = match &pool {
+            ReadOnlyDbPool::Sqlite(p) => {
+                exec_sqlite_query(
+                    p,
+                    &single_sql,
+                    "query_readonly",
+                    effective_timeout,
+                    effective_max_rows,
+                )
+                .await
+            }
+            ReadOnlyDbPool::Mysql { pool: p, .. } => {
+                exec_mysql_query(
+                    p,
+                    &single_sql,
+                    "query_readonly",
+                    effective_timeout,
+                    effective_max_rows,
+                )
+                .await
+            }
+            ReadOnlyDbPool::Postgres(p) => {
+                exec_pg_query(
+                    p,
+                    &single_sql,
+                    "query_readonly",
+                    effective_timeout,
+                    effective_max_rows,
+                )
+                .await
+            }
+        };
+        let engine = pool.engine();
+        pool.close().await;
+        let raw = raw_res?;
+        let row_count = raw.rows.len();
+        Ok(QueryResult {
+            engine,
+            columns: raw.columns,
+            rows: raw.rows,
+            row_count,
+            truncated: raw.truncated,
+            max_rows: effective_max_rows,
+            duration_ms: duration_to_ms(started.elapsed()),
+        })
+    }
+
+    /// 经由 DB-over-SSH 本地环回转发端点执行单条受控写语句。
+    pub async fn execute_write_over_endpoint(
+        &self,
+        conn_ref: ConnectionRef,
+        endpoint: &DbEndpointOverride,
+        sql: &str,
+        timeout: Option<Duration>,
+    ) -> Result<WriteResult, ConnError> {
+        if sql.trim().is_empty() {
+            return Err(ConnError::InvalidInput {
+                detail: "SQL 不能为空".into(),
+            });
+        }
+        let effective_timeout = resolve_timeout(timeout, self.config.default_query_timeout)?;
+        let resolved = self.vault.resolve_for_connect(conn_ref).await?;
+        let pool = connect_writable_pool(resolved, &self.config, Some(endpoint)).await?;
+        let res = execute_write_on_pool(&pool, sql, effective_timeout).await;
+        pool.close().await;
+        res
+    }
+
+    /// 经由 DB-over-SSH 本地环回转发端点打开独占事务会话。
+    pub async fn open_session_over_endpoint(
+        &self,
+        conn_ref: ConnectionRef,
+        endpoint: &DbEndpointOverride,
+        mode: DbSessionMode,
+    ) -> Result<DbSessionHandle, ConnError> {
+        let resolved = self.vault.resolve_for_connect(conn_ref).await?;
+        let env = resolved.record.effective_environment();
+        match mode {
+            DbSessionMode::ReadOnly => {
+                let pool =
+                    connect_readonly_pool_with_override(resolved, &self.config, Some(endpoint))
+                        .await?;
+                DbSessionHandle::open_readonly(conn_ref, env, &pool, self.config.clone()).await
+            }
+            DbSessionMode::ReadWrite => {
+                let pool = connect_writable_pool(resolved, &self.config, Some(endpoint)).await?;
+                DbSessionHandle::open_readwrite(conn_ref, env, &pool, self.config.clone()).await
+            }
+        }
+    }
+
+    /// 按 `ConnectionRef` 获取已缓存的可写连接池（仅在受控写/事务路径按需创建）。
+    async fn get_or_connect_writable(
+        &self,
+        conn_ref: ConnectionRef,
+    ) -> Result<WritableDbPool, ConnError> {
+        let record = self.vault.get_connection(conn_ref).await?;
+        let engine =
+            DbEngine::from_connection_kind(record.kind).ok_or(ConnError::UnsupportedKind {
+                connection_id: record.id,
+                kind: record.kind,
+                expected: "sqlite / mysql / postgres",
+            })?;
+        let fingerprint = ConnectionFingerprint::from_record(&record, engine);
+
+        {
+            let guard = self.write_pools.read().await;
+            if let Some(cached) = guard.get(&conn_ref.id)
+                && cached.fingerprint == fingerprint
+            {
+                return Ok(cached.pool.clone());
+            }
+        }
+
+        let resolved = self.vault.resolve_for_connect(conn_ref).await?;
+        let fresh_pool = connect_writable_pool(resolved, &self.config, None).await?;
+
+        let old = {
+            let mut guard = self.write_pools.write().await;
+            guard.insert(
+                conn_ref.id,
+                CachedWritablePool {
+                    fingerprint,
+                    pool: fresh_pool.clone(),
+                },
+            )
+        };
+        if let Some(old_entry) = old {
+            old_entry.pool.close().await;
+        }
+
+        Ok(fresh_pool)
     }
 
     /// 按 `ConnectionRef` 获取已缓存的只读连接池；若不存在或元数据已更新则从 Vault 取凭据重建后立即丢弃明文。
@@ -1286,6 +1399,8 @@ async fn describe_pg_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opskeel_core::Environment;
+    use opskeel_vault::ConnectionKind;
 
     fn assert_send_sync<T: Send + Sync>() {}
 

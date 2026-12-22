@@ -8,6 +8,23 @@ publish.workspace = true
 [dependencies]
 opskeel-core.workspace = true
 opskeel-vault.workspace = true
+base64 = "0.22.1"
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+redis = { version = "1.8.5", default-features = false, features = ["tokio-comp"] }
+russh = { version = "0.66.2", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 # 仅启用三类关系型数据库驱动、tokio 运行时、纯 Rust TLS（原生根证书）及基础类型解码；不启用 macros/migrate。
@@ -23,7 +40,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 ] }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
-tokio = { version = "1.54.2", features = ["sync", "time"] }
+tokio = { version = "1.54.2", features = ["sync", "time", "net", "io-util", "rt"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 
 [dev-dependencies]

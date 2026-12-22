@@ -22,7 +22,8 @@ use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgSslMode};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
 use crate::error::{ConnError, duration_to_ms, map_sqlx_error};
-use crate::types::{DbEngine, DbPoolConfig};
+use crate::types::{DbEndpointOverride, DbEngine, DbPoolConfig};
+use crate::vault_bridge::collect_secret_slices;
 
 /// 内部只读数据库连接池枚举。
 ///
@@ -101,10 +102,76 @@ impl ConnectionFingerprint {
     }
 }
 
+/// 内部受控可写数据库连接池枚举（仅由经上层放行的写路径与事务会话按需构建）。
+///
+/// 刻意手动实现 [`fmt::Debug`]，绝不输出底层 `ConnectOptions` 或任何凭据信息。
+#[derive(Clone)]
+pub(crate) enum WritableDbPool {
+    Sqlite(SqlitePool),
+    Mysql {
+        pool: MySqlPool,
+        default_database: Option<String>,
+    },
+    Postgres(PgPool),
+}
+
+impl WritableDbPool {
+    pub(crate) fn engine(&self) -> DbEngine {
+        match self {
+            WritableDbPool::Sqlite(_) => DbEngine::Sqlite,
+            WritableDbPool::Mysql { .. } => DbEngine::Mysql,
+            WritableDbPool::Postgres(_) => DbEngine::Postgres,
+        }
+    }
+
+    pub(crate) async fn close(&self) {
+        match self {
+            WritableDbPool::Sqlite(p) => p.close().await,
+            WritableDbPool::Mysql { pool, .. } => pool.close().await,
+            WritableDbPool::Postgres(p) => p.close().await,
+        }
+    }
+}
+
+impl fmt::Debug for WritableDbPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WritableDbPool::Sqlite(p) => f
+                .debug_struct("WritableDbPool::Sqlite")
+                .field("size", &p.size())
+                .field("idle", &p.num_idle())
+                .finish(),
+            WritableDbPool::Mysql {
+                pool,
+                default_database,
+            } => f
+                .debug_struct("WritableDbPool::Mysql")
+                .field("default_database", default_database)
+                .field("size", &pool.size())
+                .field("idle", &pool.num_idle())
+                .finish(),
+            WritableDbPool::Postgres(p) => f
+                .debug_struct("WritableDbPool::Postgres")
+                .field("size", &p.size())
+                .field("idle", &p.num_idle())
+                .finish(),
+        }
+    }
+}
+
 /// 消费 [`ResolvedConnection`] 组装对应引擎的只读连接池，完成后立即丢弃全部明文凭据。
 pub(crate) async fn connect_readonly_pool(
     resolved: ResolvedConnection,
     config: &DbPoolConfig,
+) -> Result<ReadOnlyDbPool, ConnError> {
+    connect_readonly_pool_with_override(resolved, config, None).await
+}
+
+/// 支持可选本地隧道端点覆写的只读连接池构建器（用于 DB-over-SSH 只读访问）。
+pub(crate) async fn connect_readonly_pool_with_override(
+    resolved: ResolvedConnection,
+    config: &DbPoolConfig,
+    endpoint_override: Option<&DbEndpointOverride>,
 ) -> Result<ReadOnlyDbPool, ConnError> {
     let engine =
         DbEngine::from_connection_kind(resolved.record.kind).ok_or(ConnError::UnsupportedKind {
@@ -120,18 +187,25 @@ pub(crate) async fn connect_readonly_pool(
 
     let outcome = match engine {
         DbEngine::Sqlite => {
-            connect_sqlite(
-                &resolved.record,
-                max_conns,
-                connect_timeout,
-                config.idle_timeout,
-                &secrets,
-            )
-            .await
+            if endpoint_override.is_some() {
+                Err(ConnError::InvalidConfig {
+                    detail: "SQLite 为本地文件数据库，不支持 SSH TCP 隧道端点覆写".into(),
+                })
+            } else {
+                connect_sqlite(
+                    &resolved.record,
+                    max_conns,
+                    connect_timeout,
+                    config.idle_timeout,
+                    &secrets,
+                )
+                .await
+            }
         }
         DbEngine::Mysql => {
             connect_mysql(
                 &resolved,
+                endpoint_override,
                 max_conns,
                 connect_timeout,
                 config.idle_timeout,
@@ -142,6 +216,7 @@ pub(crate) async fn connect_readonly_pool(
         DbEngine::Postgres => {
             connect_postgres(
                 &resolved,
+                endpoint_override,
                 max_conns,
                 connect_timeout,
                 config.idle_timeout,
@@ -157,30 +232,89 @@ pub(crate) async fn connect_readonly_pool(
     outcome
 }
 
-fn collect_secret_slices(resolved: &ResolvedConnection) -> Vec<&str> {
-    let mut out = Vec::new();
-    if let Some(p) = resolved.password.as_ref()
-        && !p.is_empty()
-    {
-        out.push(p.expose_secret());
-    }
-    if let Some(p) = resolved.ssh_passphrase.as_ref()
-        && !p.is_empty()
-    {
-        out.push(p.expose_secret());
-    }
-    if let Some(t) = resolved.token.as_ref()
-        && !t.is_empty()
-    {
-        out.push(t.expose_secret());
-    }
-    out
+/// 消费 [`ResolvedConnection`] 组装受控可写连接池（仅限经上层审批/放行的写与事务路径），完成后立即丢弃明文。
+pub(crate) async fn connect_writable_pool(
+    resolved: ResolvedConnection,
+    config: &DbPoolConfig,
+    endpoint_override: Option<&DbEndpointOverride>,
+) -> Result<WritableDbPool, ConnError> {
+    let engine =
+        DbEngine::from_connection_kind(resolved.record.kind).ok_or(ConnError::UnsupportedKind {
+            connection_id: resolved.record.id,
+            kind: resolved.record.kind,
+            expected: "sqlite / mysql / postgres",
+        })?;
+
+    let secrets = collect_secret_slices(&resolved);
+    let connect_timeout = config.connect_timeout;
+    let max_conns = config.max_connections.max(1);
+
+    let outcome = match engine {
+        DbEngine::Sqlite => {
+            if endpoint_override.is_some() {
+                Err(ConnError::InvalidConfig {
+                    detail: "SQLite 为本地文件数据库，不支持 SSH TCP 隧道端点覆写".into(),
+                })
+            } else {
+                connect_sqlite_writable(
+                    &resolved.record,
+                    max_conns,
+                    connect_timeout,
+                    config.idle_timeout,
+                    &secrets,
+                )
+                .await
+            }
+        }
+        DbEngine::Mysql => {
+            connect_mysql_writable(
+                &resolved,
+                endpoint_override,
+                max_conns,
+                connect_timeout,
+                config.idle_timeout,
+                &secrets,
+            )
+            .await
+        }
+        DbEngine::Postgres => {
+            connect_postgres_writable(
+                &resolved,
+                endpoint_override,
+                max_conns,
+                connect_timeout,
+                config.idle_timeout,
+                &secrets,
+            )
+            .await
+        }
+    };
+
+    drop(secrets);
+    drop(resolved);
+    outcome
 }
 
 /// 组装 SQLite 只读选项：强制 `SQLITE_OPEN_READONLY`（不可被后续 SQL 改回），禁止创建新文件。
 pub(crate) fn build_sqlite_readonly_options(
     file_path: &str,
     busy_timeout: Duration,
+) -> Result<SqliteConnectOptions, ConnError> {
+    build_sqlite_options_inner(file_path, busy_timeout, true)
+}
+
+/// 组装 SQLite 受控可写选项：同样禁止 `:memory:` 与 `file:` URI，要求既有普通文件存在。
+pub(crate) fn build_sqlite_writable_options(
+    file_path: &str,
+    busy_timeout: Duration,
+) -> Result<SqliteConnectOptions, ConnError> {
+    build_sqlite_options_inner(file_path, busy_timeout, false)
+}
+
+fn build_sqlite_options_inner(
+    file_path: &str,
+    busy_timeout: Duration,
+    read_only: bool,
 ) -> Result<SqliteConnectOptions, ConnError> {
     let trimmed = file_path.trim();
     if trimmed.is_empty() {
@@ -190,12 +324,12 @@ pub(crate) fn build_sqlite_readonly_options(
     }
     if trimmed.eq_ignore_ascii_case(":memory:") {
         return Err(ConnError::InvalidConfig {
-            detail: "SQLite 只读连接不支持无文件的 :memory: 路径".into(),
+            detail: "SQLite 连接不支持无文件的 :memory: 路径".into(),
         });
     }
     if trimmed.to_ascii_lowercase().starts_with("file:") {
         return Err(ConnError::InvalidConfig {
-            detail: "SQLite 连接必须使用本地文件路径，不允许传入 file: URI 覆盖只读打开标志".into(),
+            detail: "SQLite 连接必须使用本地文件路径，不允许传入 file: URI 覆盖打开标志".into(),
         });
     }
     let path = Path::new(trimmed);
@@ -207,7 +341,7 @@ pub(crate) fn build_sqlite_readonly_options(
     }
     Ok(SqliteConnectOptions::new()
         .filename(path)
-        .read_only(true)
+        .read_only(read_only)
         .create_if_missing(false)
         .busy_timeout(busy_timeout))
 }
@@ -250,23 +384,68 @@ async fn connect_sqlite(
     }
 }
 
+async fn connect_sqlite_writable(
+    record: &ConnectionRecord,
+    max_conns: u32,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    secrets: &[&str],
+) -> Result<WritableDbPool, ConnError> {
+    let file_path = record
+        .file_path
+        .as_deref()
+        .ok_or_else(|| ConnError::InvalidConfig {
+            detail: "SQLite 连接缺少 file_path".into(),
+        })?;
+    let opts = build_sqlite_writable_options(file_path, connect_timeout)?;
+
+    let pool_fut = SqlitePoolOptions::new()
+        .max_connections(max_conns)
+        .acquire_timeout(connect_timeout)
+        .idle_timeout(Some(idle_timeout))
+        .connect_with(opts);
+
+    match tokio::time::timeout(connect_timeout, pool_fut).await {
+        Ok(Ok(pool)) => Ok(WritableDbPool::Sqlite(pool)),
+        Ok(Err(err)) => Err(map_sqlx_error(
+            DbEngine::Sqlite,
+            "connect",
+            connect_timeout,
+            false,
+            &err,
+            secrets,
+        )),
+        Err(_) => Err(ConnError::Timeout {
+            operation: "connect",
+            timeout_ms: duration_to_ms(connect_timeout),
+        }),
+    }
+}
+
 /// 组装 MySQL 结构化连接选项（绝不拼装含明文密码的 DSN 字符串）。
 pub(crate) fn build_mysql_connect_options(
     resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
 ) -> Result<MySqlConnectOptions, ConnError> {
-    let host = resolved
-        .record
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ConnError::InvalidConfig {
-            detail: "MySQL 连接缺少 host".into(),
-        })?;
+    let (host, port) = match endpoint_override {
+        Some(ov) => (ov.host.as_str(), ov.port),
+        None => {
+            let h = resolved
+                .record
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnError::InvalidConfig {
+                    detail: "MySQL 连接缺少 host".into(),
+                })?;
+            (h, resolved.record.port.unwrap_or(3306))
+        }
+    };
 
     let mut opts = MySqlConnectOptions::new()
         .host(host)
-        .port(resolved.record.port.unwrap_or(3306))
+        .port(port)
         .ssl_mode(MySqlSslMode::Preferred);
 
     if let Some(user) = resolved.record.username.as_deref() {
@@ -284,12 +463,13 @@ pub(crate) fn build_mysql_connect_options(
 
 async fn connect_mysql(
     resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
     max_conns: u32,
     connect_timeout: Duration,
     idle_timeout: Duration,
     secrets: &[&str],
 ) -> Result<ReadOnlyDbPool, ConnError> {
-    let opts = build_mysql_connect_options(resolved)?;
+    let opts = build_mysql_connect_options(resolved, endpoint_override)?;
     let default_database = resolved.record.database.clone();
 
     // ADR-001 §2.4：MySQL 每次建连后在会话层强制设置 `SET SESSION TRANSACTION READ ONLY`。
@@ -328,27 +508,79 @@ async fn connect_mysql(
     }
 }
 
-/// 组装 PostgreSQL 结构化连接选项：禁用 `.pgpass` 隐式凭据，并设置 `default_transaction_read_only=on`。
+async fn connect_mysql_writable(
+    resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
+    max_conns: u32,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    secrets: &[&str],
+) -> Result<WritableDbPool, ConnError> {
+    let opts = build_mysql_connect_options(resolved, endpoint_override)?;
+    let default_database = resolved.record.database.clone();
+
+    let pool_fut = MySqlPoolOptions::new()
+        .max_connections(max_conns)
+        .acquire_timeout(connect_timeout)
+        .idle_timeout(Some(idle_timeout))
+        .connect_with(opts);
+
+    match tokio::time::timeout(connect_timeout, pool_fut).await {
+        Ok(Ok(pool)) => Ok(WritableDbPool::Mysql {
+            pool,
+            default_database,
+        }),
+        Ok(Err(err)) => Err(map_sqlx_error(
+            DbEngine::Mysql,
+            "connect",
+            connect_timeout,
+            false,
+            &err,
+            secrets,
+        )),
+        Err(_) => Err(ConnError::Timeout {
+            operation: "connect",
+            timeout_ms: duration_to_ms(connect_timeout),
+        }),
+    }
+}
+
+/// 组装 PostgreSQL 结构化只读连接选项：禁用 `.pgpass` 隐式凭据，并设置 `default_transaction_read_only=on`。
 pub(crate) fn build_pg_connect_options(
     resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
+    read_only: bool,
 ) -> Result<PgConnectOptions, ConnError> {
-    let host = resolved
-        .record
-        .host
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| ConnError::InvalidConfig {
-            detail: "PostgreSQL 连接缺少 host".into(),
-        })?;
+    let (host, port) = match endpoint_override {
+        Some(ov) => (ov.host.as_str(), ov.port),
+        None => {
+            let h = resolved
+                .record
+                .host
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ConnError::InvalidConfig {
+                    detail: "PostgreSQL 连接缺少 host".into(),
+                })?;
+            (h, resolved.record.port.unwrap_or(5432))
+        }
+    };
 
     // 使用 new_without_pgpass() 确保凭据严格来自 Vault，不意外读取宿主机 ~/.pgpass。
     let mut opts = PgConnectOptions::new_without_pgpass()
         .host(host)
-        .port(resolved.record.port.unwrap_or(5432))
-        .application_name("opskeel-readonly")
-        .ssl_mode(PgSslMode::Prefer)
-        .options([("default_transaction_read_only", "on")]);
+        .port(port)
+        .application_name(if read_only {
+            "opskeel-readonly"
+        } else {
+            "opskeel-write"
+        })
+        .ssl_mode(PgSslMode::Prefer);
+
+    if read_only {
+        opts = opts.options([("default_transaction_read_only", "on")]);
+    }
 
     if let Some(user) = resolved.record.username.as_deref() {
         opts = opts.username(user);
@@ -365,12 +597,13 @@ pub(crate) fn build_pg_connect_options(
 
 async fn connect_postgres(
     resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
     max_conns: u32,
     connect_timeout: Duration,
     idle_timeout: Duration,
     secrets: &[&str],
 ) -> Result<ReadOnlyDbPool, ConnError> {
-    let opts = build_pg_connect_options(resolved)?;
+    let opts = build_pg_connect_options(resolved, endpoint_override, true)?;
 
     let pool_fut = PgPoolOptions::new()
         .max_connections(max_conns)
@@ -380,6 +613,39 @@ async fn connect_postgres(
 
     match tokio::time::timeout(connect_timeout, pool_fut).await {
         Ok(Ok(pool)) => Ok(ReadOnlyDbPool::Postgres(pool)),
+        Ok(Err(err)) => Err(map_sqlx_error(
+            DbEngine::Postgres,
+            "connect",
+            connect_timeout,
+            false,
+            &err,
+            secrets,
+        )),
+        Err(_) => Err(ConnError::Timeout {
+            operation: "connect",
+            timeout_ms: duration_to_ms(connect_timeout),
+        }),
+    }
+}
+
+async fn connect_postgres_writable(
+    resolved: &ResolvedConnection,
+    endpoint_override: Option<&DbEndpointOverride>,
+    max_conns: u32,
+    connect_timeout: Duration,
+    idle_timeout: Duration,
+    secrets: &[&str],
+) -> Result<WritableDbPool, ConnError> {
+    let opts = build_pg_connect_options(resolved, endpoint_override, false)?;
+
+    let pool_fut = PgPoolOptions::new()
+        .max_connections(max_conns)
+        .acquire_timeout(connect_timeout)
+        .idle_timeout(Some(idle_timeout))
+        .connect_with(opts);
+
+    match tokio::time::timeout(connect_timeout, pool_fut).await {
+        Ok(Ok(pool)) => Ok(WritableDbPool::Postgres(pool)),
         Ok(Err(err)) => Err(map_sqlx_error(
             DbEngine::Postgres,
             "connect",
@@ -429,7 +695,8 @@ mod tests {
             ssh_passphrase: None,
             token: None,
         };
-        let opts = build_pg_connect_options(&resolved).expect("pg options should build");
+        let opts =
+            build_pg_connect_options(&resolved, None, true).expect("pg options should build");
         assert_eq!(opts.get_host(), "127.0.0.1");
         assert_eq!(opts.get_port(), 5432);
         assert_eq!(opts.get_username(), "test");
@@ -450,7 +717,8 @@ mod tests {
             ssh_passphrase: None,
             token: None,
         };
-        let opts = build_mysql_connect_options(&resolved).expect("mysql options should build");
+        let opts =
+            build_mysql_connect_options(&resolved, None).expect("mysql options should build");
         assert_eq!(opts.get_host(), "127.0.0.1");
         assert_eq!(opts.get_port(), 3306);
         assert_eq!(opts.get_username(), "test");
