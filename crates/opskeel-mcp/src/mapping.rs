@@ -9,12 +9,54 @@
 use std::sync::Arc;
 
 use opskeel_core::{CapabilityId, CapabilitySpec, ConnectionRef, Domain, Effect, Uuid, Value};
-use opskeel_dispatch::{CAP_DB_LIST_CONNECTIONS, Dispatcher};
+use opskeel_dispatch::{
+    CAP_DB_LIST_CONNECTIONS, CAP_META_AUDIT_SEARCH, CAP_META_IMPORT_LEGACY,
+    CAP_META_SET_ENVIRONMENT, Dispatcher, is_mcp_forbidden_capability,
+};
 use rmcp::model::{JsonObject, Tool, ToolAnnotations};
 use serde_json::{Map, json};
 
 /// MCP 工具参数中用于指定目标连接引用的标准字段名。
 pub const PARAM_CONNECTION_ID: &str = "connection_id";
+
+/// 静态与动态判断能力 ID 或 MCP 工具名（支持 `.` 与 `_` 两种形态）是否永久禁止向外部 MCP 暴露或放行。
+///
+/// 覆盖范围（契约 §12、§14；ADR-002 §2.1–§2.2）：
+/// - `meta.audit_search` / `meta.set_environment` / `meta.import_legacy`（含下划线形态）；
+/// - 全部人工独占会话与流控制：`session.*` / `session_*`（含 `session_db_*`、`session_pty_*`、
+///   `session_tunnel_*`、`session_stream_*` 等）；
+/// - 全部端口转发隧道：`ssh.tunnel_*` / `ssh_tunnel_*`、`ssh.tunnel.*`、`tunnel.*` / `tunnel_*`；
+/// - 全部交互终端：`pty.*` / `pty_*`、`terminal.*` / `terminal_*`。
+pub fn is_mcp_permanently_forbidden(name_or_id: &str) -> bool {
+    let normalized = name_or_id.trim().to_ascii_lowercase();
+    if let Ok(cap_id) = CapabilityId::new(normalized.as_str())
+        && is_mcp_forbidden_capability(&cap_id)
+    {
+        return true;
+    }
+
+    let meta_audit_tool = CAP_META_AUDIT_SEARCH.replace('.', "_");
+    let meta_env_tool = CAP_META_SET_ENVIRONMENT.replace('.', "_");
+    let meta_import_tool = CAP_META_IMPORT_LEGACY.replace('.', "_");
+
+    normalized == CAP_META_AUDIT_SEARCH
+        || normalized == meta_audit_tool
+        || normalized == CAP_META_SET_ENVIRONMENT
+        || normalized == meta_env_tool
+        || normalized == CAP_META_IMPORT_LEGACY
+        || normalized == meta_import_tool
+        || normalized.starts_with("session.")
+        || normalized.starts_with("session_")
+        || normalized.starts_with("ssh.tunnel_")
+        || normalized.starts_with("ssh_tunnel_")
+        || normalized.starts_with("ssh.tunnel.")
+        || normalized.starts_with("tunnel.")
+        || normalized.starts_with("tunnel_")
+        || normalized.starts_with("pty.")
+        || normalized.starts_with("pty_")
+        || normalized.starts_with("terminal.")
+        || normalized.starts_with("terminal_")
+}
 
 /// 将 OpsKeel 能力 ID 映射为 MCP 工具名（`.` 替换为 `_`）。
 ///
@@ -118,7 +160,7 @@ fn build_input_schema(spec: &CapabilitySpec, has_bound_connection: bool) -> Json
                     json!({
                         "type": "string",
                         "format": "uuid",
-                        "description": "目标连接引用 ID（UUID v7，可通过 db_list_connections 获取 ref.id；环境由 OpsKeel 连接库权威解析，调用方不可指定）"
+                        "description": "目标连接引用 ID（UUID v7，可通过 db_list_connections 获取 ref.id；查询 Redis/SSH 连接时请传 include_non_db=true；环境由 OpsKeel 连接库权威解析，调用方不可指定）"
                     }),
                 );
             }
@@ -234,13 +276,112 @@ mod tests {
         for (cap, tool) in [
             ("db.list_connections", "db_list_connections"),
             ("db.schema", "db_schema"),
-            ("db.query", "db_query"),
             ("db.explain", "db_explain"),
+            ("db.query", "db_query"),
+            ("db.edit_rows", "db_edit_rows"),
+            ("db.export", "db_export"),
+            ("db.import", "db_import"),
+            ("redis.scan", "redis_scan"),
+            ("redis.get", "redis_get"),
+            ("redis.command", "redis_command"),
+            ("ssh.exec", "ssh_exec"),
+            ("ssh.tail_log", "ssh_tail_log"),
+            ("sftp.list", "sftp_list"),
+            ("sftp.read", "sftp_read"),
             ("sftp.write", "sftp_write"),
             ("ssh.tunnel_open", "ssh_tunnel_open"),
         ] {
             let id = CapabilityId::new(cap).unwrap();
             assert_eq!(capability_id_to_tool_name(&id), tool);
+        }
+    }
+
+    #[test]
+    fn permanently_forbidden_guard_blocks_all_meta_session_tunnel_and_pty_variants() {
+        for forbidden in [
+            "meta.audit_search",
+            "meta_audit_search",
+            "META_AUDIT_SEARCH",
+            "meta.set_environment",
+            "meta_set_environment",
+            "meta.import_legacy",
+            "meta_import_legacy",
+            "session.open",
+            "session_open",
+            "session.close",
+            "session_close",
+            "session.cancel",
+            "session_cancel",
+            "session.db_open",
+            "session_db_open",
+            "session.db_query",
+            "session_db_query",
+            "session.pty_open",
+            "session_pty_open",
+            "session.pty_write",
+            "session_pty_write",
+            "session.tunnel_open",
+            "session_tunnel_open",
+            "session.stream_open",
+            "session_stream_open",
+            "ssh.tunnel_open",
+            "ssh_tunnel_open",
+            "ssh.tunnel_close",
+            "ssh_tunnel_close",
+            "ssh.tunnel_list",
+            "ssh_tunnel_list",
+            "tunnel.open",
+            "tunnel_open",
+            "pty.open",
+            "pty_open",
+            "pty.write",
+            "pty_write",
+            "terminal.send_keys",
+            "terminal_send_keys",
+        ] {
+            assert!(
+                is_mcp_permanently_forbidden(forbidden),
+                "必须永久禁止 MCP 暴露或放行 {forbidden}"
+            );
+        }
+
+        // 全部 15 项合法 MVP 能力（点分与下划线两种形态）均不应被误伤
+        for allowed in [
+            "db.list_connections",
+            "db_list_connections",
+            "db.schema",
+            "db_schema",
+            "db.explain",
+            "db_explain",
+            "db.query",
+            "db_query",
+            "db.edit_rows",
+            "db_edit_rows",
+            "db.export",
+            "db_export",
+            "db.import",
+            "db_import",
+            "redis.scan",
+            "redis_scan",
+            "redis.get",
+            "redis_get",
+            "redis.command",
+            "redis_command",
+            "ssh.exec",
+            "ssh_exec",
+            "ssh.tail_log",
+            "ssh_tail_log",
+            "sftp.list",
+            "sftp_list",
+            "sftp.read",
+            "sftp_read",
+            "sftp.write",
+            "sftp_write",
+        ] {
+            assert!(
+                !is_mcp_permanently_forbidden(allowed),
+                "合法 MVP 能力 {allowed} 不应被误判为永久禁止项"
+            );
         }
     }
 

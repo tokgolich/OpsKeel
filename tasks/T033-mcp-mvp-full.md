@@ -42,6 +42,7 @@ reviewer:
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
+- 2026-12-22｜antigravity｜在独立分支 `agent/antigravity/T033` 完成全量实施与验证：(1) 全入口默认能力集切换为 `MvpFull` 并保留 `DispatcherConfig::alpha_readonly()` 及 `db_caps.query` 兼容合并，同步更新 `mvp_sessions_e2e.rs` 与 `opskeel-agent/src/provider.rs`（#110 批准扩展）；(2) 完善 `opskeel-mcp` 全部 15 项 MVP 能力映射/注解及 `is_mcp_permanently_forbidden` 静动态双重守卫，补齐基于本机 SQLite、127.0.0.1 嵌入式 SSH/SFTP 与 RESP2 Redis 的双工 JSON-RPC 2.0 端到端协议测试；(3) 对齐 `cli/src/exec.rs`（#110 批准扩展）全部 MVP 子命令 Schema 并升级 `cli/tests/cli_e2e.rs`；(4) 全套四项 `--locked` 门禁（`fmt`/`clippy -D warnings`/`test --workspace` 449 passed/`xtask check-deps`）全绿，摘要存入 `outputs/T033/acceptance-run.txt`，0 新增外部包、0 `unsafe`/0 `#[allow]`，待 Reviewer 独立复查。
 
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 

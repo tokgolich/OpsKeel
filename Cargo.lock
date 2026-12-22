@@ -3549,6 +3549,8 @@ dependencies = [
  "opskeel-core",
  "opskeel-dispatch",
  "rmcp",
+ "russh",
+ "russh-sftp",
  "serde",
  "serde_json",
  "sqlx",

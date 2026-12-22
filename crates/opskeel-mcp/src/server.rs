@@ -34,7 +34,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 
 use crate::error::McpServerError;
-use crate::mapping::{extract_target_and_params, resolve_capability_id, spec_to_mcp_tool};
+use crate::mapping::{
+    extract_target_and_params, is_mcp_permanently_forbidden, resolve_capability_id,
+    spec_to_mcp_tool,
+};
 
 /// 无法从注册中心查到能力时的回退超时时长（仅用于未注册能力的拒绝审计构造）。
 const FALLBACK_INVOKE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,8 +90,11 @@ impl McpServerConfig {
             server_name: "opskeel-mcp".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
             instructions: Some(
-                "OpsKeel 安全开发运维 MCP Server（默认只读）。所有调用均经统一策略引擎、敏感列脱敏与防篡改审计；\
-                 请先调用 db_list_connections 获取连接 ref.id，再以 connection_id 调用查询类工具。"
+                "OpsKeel 安全开发运维 MCP Server（默认只读，覆盖 Database / Redis / SSH / SFTP）。\
+                 所有调用均经统一策略引擎、敏感列与凭据脱敏及防篡改审计；\
+                 请先调用 db_list_connections 获取连接 ref.id（查看 Redis / SSH 连接请传 include_non_db=true），\
+                 再以 connection_id 调用目标工具；写/执行能力需由用户在桌面端按客户端 × 单一连接显式授权，\
+                 交互终端（PTY）与端口转发隧道永不对 MCP 开放。"
                     .to_owned(),
             ),
         }
@@ -208,7 +214,7 @@ impl OpskeelMcpServer {
                         effective_target,
                     )
                     .into_iter()
-                    .filter(|spec| !is_mcp_forbidden_capability(&spec.id))
+                    .filter(|spec| !is_mcp_permanently_forbidden(spec.id.as_str()))
                     .collect()
             }
             McpGrantMode::ClientDynamic { .. } => {
@@ -223,7 +229,7 @@ impl OpskeelMcpServer {
                     .list_capabilities()
                     .into_iter()
                     .filter(|spec| {
-                        if is_mcp_forbidden_capability(&spec.id) {
+                        if is_mcp_permanently_forbidden(spec.id.as_str()) {
                             return false;
                         }
                         active_grants
@@ -302,13 +308,22 @@ impl OpskeelMcpServer {
         {
             return Uuid::nil();
         }
+        // 双重永久禁止守卫：若能力命中 MCP 扩展禁止清单（如 pty.* / terminal.*）但未在底层
+        // `is_mcp_forbidden_capability` 中声明，则无论 PinnedGrant 还是 ClientDynamic 均强制降为
+        // `Uuid::nil()`，确保经 `Dispatcher` 第 3b 步硬拒并落审计，绝不放行。
+        if let Some(spec) = spec
+            && is_mcp_permanently_forbidden(spec.id.as_str())
+            && !is_mcp_forbidden_capability(&spec.id)
+        {
+            return Uuid::nil();
+        }
         match self.config.grant_mode {
             McpGrantMode::PinnedGrant(grant_id) => grant_id,
             McpGrantMode::ClientDynamic { fallback_grant } => {
                 let Some(spec) = spec else {
                     return fallback_grant;
                 };
-                if is_mcp_forbidden_capability(&spec.id) {
+                if is_mcp_permanently_forbidden(spec.id.as_str()) {
                     return fallback_grant;
                 }
                 let active_grants = self
@@ -320,8 +335,11 @@ impl OpskeelMcpServer {
     }
 
     async fn execute_tool_call(&self, request: CallToolRequestParams) -> CallToolResult {
-        let capability_id = resolve_capability_id(&self.dispatcher, request.name.as_ref());
+        let raw_name = request.name.as_ref();
+        let capability_id = resolve_capability_id(&self.dispatcher, raw_name);
         let spec = self.dispatcher.get_capability_spec(&capability_id);
+        let forbidden =
+            is_mcp_permanently_forbidden(raw_name) || is_mcp_permanently_forbidden(&capability_id);
 
         let (target, params) = match extract_target_and_params(
             spec.as_ref(),
@@ -329,6 +347,14 @@ impl OpskeelMcpServer {
             self.config.bound_connection,
         ) {
             Ok(parsed) => parsed,
+            Err(_) if forbidden => {
+                // 对永久禁止能力即便客户端传入畸形 connection_id，也不绕过 Dispatcher，
+                // 仍交由 Dispatcher 统一拒绝并落审计。
+                (
+                    self.config.bound_connection,
+                    Value::Object(Default::default()),
+                )
+            }
             Err(message) => {
                 return encode_error_result("invalid_params", &capability_id, &message);
             }
@@ -405,7 +431,7 @@ fn grant_exposes_spec_in_list(
     spec: &CapabilitySpec,
     bound_connection: Option<ConnectionRef>,
 ) -> bool {
-    if !grant.active || is_mcp_forbidden_capability(&spec.id) {
+    if !grant.active || is_mcp_permanently_forbidden(spec.id.as_str()) {
         return false;
     }
 
@@ -590,5 +616,54 @@ mod tests {
         assert!(info.capabilities.resources.is_none());
         assert!(info.capabilities.prompts.is_none());
         assert!(info.instructions.is_some());
+    }
+
+    #[tokio::test]
+    async fn default_mvp_readonly_exposes_exact_10_read_tools_and_hides_writes_and_meta() {
+        let dispatcher = Arc::new(
+            Dispatcher::open_in_memory(DispatcherConfig::default())
+                .await
+                .unwrap(),
+        );
+        let (server, _grant) = OpskeelMcpServer::new_read_only(dispatcher, "claude-code").unwrap();
+        let tools = server.visible_tools();
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "db_explain",
+                "db_export",
+                "db_list_connections",
+                "db_query",
+                "db_schema",
+                "redis_get",
+                "redis_scan",
+                "sftp_list",
+                "sftp_read",
+                "ssh_tail_log",
+            ],
+            "MvpFull 默认只读模式必须精确暴露全部 10 项 Effect::Read 能力"
+        );
+        for tool in &tools {
+            let ann = tool.annotations.as_ref().expect("必须设置 ToolAnnotations");
+            assert_eq!(ann.read_only_hint, Some(true));
+            assert_eq!(ann.destructive_hint, Some(false));
+        }
+        for hidden in [
+            "db_edit_rows",
+            "db_import",
+            "redis_command",
+            "ssh_exec",
+            "sftp_write",
+            "meta_audit_search",
+            "session_pty_open",
+            "ssh_tunnel_open",
+            "pty_write",
+        ] {
+            assert!(
+                server.get_tool(hidden).is_none(),
+                "默认只读模式绝不暴露 {hidden}"
+            );
+        }
     }
 }

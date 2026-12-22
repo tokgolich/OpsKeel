@@ -1742,7 +1742,6 @@ mod tests {
             ("terminal.send_keys", Domain::Ssh, Effect::Exec),
             ("ssh.tunnel_open", Domain::Ssh, Effect::Admin),
             ("meta.set_environment", Domain::Meta, Effect::Admin),
-            ("ssh.exec", Domain::Ssh, Effect::Exec),
         ] {
             dispatcher
                 .register_capability(Arc::new(DummyCap::new(id, domain, effect)))

@@ -13,8 +13,10 @@ use std::time::Duration;
 
 use opskeel_core::{CapabilityId, ConnectionRef, InvokeRequest, Principal, Uuid, Value};
 use opskeel_dispatch::{
-    AuditFilter, AuditRecordView, CAP_DB_EXPLAIN, CAP_DB_LIST_CONNECTIONS, CAP_DB_QUERY,
-    CAP_DB_SCHEMA, ChainVerification, Dispatcher, MAX_PAGE_SIZE, read_anchor_file,
+    AuditFilter, AuditRecordView, CAP_DB_EDIT_ROWS, CAP_DB_EXPLAIN, CAP_DB_EXPORT, CAP_DB_IMPORT,
+    CAP_DB_LIST_CONNECTIONS, CAP_DB_QUERY, CAP_DB_SCHEMA, CAP_REDIS_COMMAND, CAP_REDIS_GET,
+    CAP_REDIS_SCAN, CAP_SFTP_LIST, CAP_SFTP_READ, CAP_SFTP_WRITE, CAP_SSH_EXEC, CAP_SSH_TAIL_LOG,
+    ChainVerification, ConnectionKind, Dispatcher, MAX_PAGE_SIZE, read_anchor_file,
     write_anchor_file,
 };
 use serde_json::{Map, json};
@@ -284,12 +286,12 @@ async fn execute_db_edit_rows(
     let mut map = Map::new();
     map.insert("table".into(), Value::String(args.table.clone()));
     if let Some(ref db) = args.database {
-        map.insert("database".into(), Value::String(db.clone()));
+        map.insert("schema".into(), Value::String(db.clone()));
     }
-    map.insert("changes".into(), changes_value);
+    map.insert("edits".into(), changes_value);
     invoke_capability(
         dispatcher,
-        "db.edit_rows",
+        CAP_DB_EDIT_ROWS,
         Value::Object(map),
         principal,
         Some(target),
@@ -308,26 +310,55 @@ async fn execute_db_export(
         return Err(CliError::InvalidArg("--limit 必须大于 0".into()));
     }
     let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+    let conn_kind = dispatcher
+        .get_connection(target)
+        .await
+        .ok()
+        .map(|rec| rec.kind);
+
     let mut map = Map::new();
-    if let Some(ref table) = args.table {
-        if table.trim().is_empty() {
-            return Err(CliError::InvalidArg("--table 不能为空".into()));
+    let export_sql = match (&args.sql, &args.table) {
+        (Some(sql), _) => {
+            if sql.trim().is_empty() {
+                return Err(CliError::InvalidArg("--sql 不能为空".into()));
+            }
+            if let Some(ref table) = args.table {
+                let (schema, tbl) = parse_table_ref(table)?;
+                if let Some(s) = schema {
+                    map.insert("schema".into(), Value::String(s));
+                }
+                map.insert("table_name".into(), Value::String(tbl));
+            }
+            sql.clone()
         }
-        map.insert("table".into(), Value::String(table.clone()));
-    }
-    if let Some(ref sql) = args.sql {
-        if sql.trim().is_empty() {
-            return Err(CliError::InvalidArg("--sql 不能为空".into()));
+        (None, Some(table)) => {
+            let (schema, tbl) = parse_table_ref(table)?;
+            let quoted = format_qualified_table(conn_kind, schema.as_deref(), &tbl);
+            if args.format.as_str() == "sql" {
+                if let Some(s) = schema {
+                    map.insert("schema".into(), Value::String(s));
+                }
+                map.insert("table_name".into(), Value::String(tbl));
+            }
+            format!("SELECT * FROM {quoted}")
         }
-        map.insert("sql".into(), Value::String(sql.clone()));
-    }
+        (None, None) => {
+            return Err(CliError::InvalidArg(
+                "必须通过 --table 或 --sql 二选一指定导出数据源".into(),
+            ));
+        }
+    };
+    map.insert("sql".into(), Value::String(export_sql));
     map.insert(
         "format".into(),
         Value::String(args.format.as_str().to_owned()),
     );
-    map.insert("redact".into(), Value::Bool(!args.no_export_redact));
+    map.insert(
+        "redact_sensitive".into(),
+        Value::Bool(!args.no_export_redact),
+    );
     if let Some(limit) = args.limit {
-        map.insert("limit".into(), json!(limit));
+        map.insert("max_rows".into(), json!(limit));
     }
 
     let request = InvokeRequest {
@@ -337,7 +368,7 @@ async fn execute_db_export(
         timeout,
     };
     let result = dispatcher
-        .invoke("db.export", Value::Object(map), request)
+        .invoke(CAP_DB_EXPORT, Value::Object(map), request)
         .await?;
 
     let written_file = if let Some(ref path) = args.output {
@@ -352,10 +383,60 @@ async fn execute_db_export(
     };
 
     Ok(CommandOutput::Invoke {
-        capability: "db.export".to_owned(),
+        capability: CAP_DB_EXPORT.to_owned(),
         result: Box::new(result),
         written_file,
     })
+}
+
+fn parse_table_ref(raw: &str) -> Result<(Option<String>, String), CliError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::InvalidArg("--table 不能为空".into()));
+    }
+    if trimmed.contains('\0')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains(';')
+    {
+        return Err(CliError::InvalidArg(
+            "--table 包含非法控制字符或分号".into(),
+        ));
+    }
+    if let Some((schema, table)) = trimmed.split_once('.') {
+        let s = schema.trim();
+        let t = table.trim();
+        if s.is_empty() || t.is_empty() || t.contains('.') {
+            return Err(CliError::InvalidArg(
+                "--table 格式非法，仅支持 `table` 或 `schema.table`".into(),
+            ));
+        }
+        Ok((Some(s.to_owned()), t.to_owned()))
+    } else {
+        Ok((None, trimmed.to_owned()))
+    }
+}
+
+fn quote_sql_ident(kind: Option<ConnectionKind>, ident: &str) -> String {
+    match kind {
+        Some(ConnectionKind::Mysql) => format!("`{}`", ident.replace('`', "``")),
+        _ => format!("\"{}\"", ident.replace('"', "\"\"")),
+    }
+}
+
+fn format_qualified_table(
+    kind: Option<ConnectionKind>,
+    schema: Option<&str>,
+    table: &str,
+) -> String {
+    match schema {
+        Some(s) => format!(
+            "{}.{}",
+            quote_sql_ident(kind, s),
+            quote_sql_ident(kind, table)
+        ),
+        None => quote_sql_ident(kind, table),
+    }
 }
 
 async fn execute_db_import(
@@ -384,7 +465,7 @@ async fn execute_db_import(
     }
     invoke_capability(
         dispatcher,
-        "db.import",
+        CAP_DB_IMPORT,
         Value::Object(map),
         principal,
         Some(target),
@@ -414,7 +495,7 @@ async fn execute_redis(
             });
             invoke_capability(
                 dispatcher,
-                "redis.scan",
+                CAP_REDIS_SCAN,
                 params,
                 principal,
                 Some(target),
@@ -427,13 +508,14 @@ async fn execute_redis(
                 return Err(CliError::InvalidArg("Redis 键名不能为空".into()));
             }
             let target = resolve_connection_ref(dispatcher, &args.conn).await?;
+            let decode_mode = if args.decode { "auto" } else { "raw" };
             let params = json!({
                 "key": args.key,
-                "decode": args.decode,
+                "decode_mode": decode_mode,
             });
             invoke_capability(
                 dispatcher,
-                "redis.get",
+                CAP_REDIS_GET,
                 params,
                 principal,
                 Some(target),
@@ -451,7 +533,7 @@ async fn execute_redis(
             });
             invoke_capability(
                 dispatcher,
-                "redis.command",
+                CAP_REDIS_COMMAND,
                 params,
                 principal,
                 Some(target),
@@ -489,7 +571,7 @@ async fn execute_ssh(
             }
             invoke_capability(
                 dispatcher,
-                "ssh.exec",
+                CAP_SSH_EXEC,
                 Value::Object(map),
                 principal,
                 Some(target),
@@ -519,7 +601,7 @@ async fn execute_ssh(
             }
             invoke_capability(
                 dispatcher,
-                "ssh.tail_log",
+                CAP_SSH_TAIL_LOG,
                 Value::Object(map),
                 principal,
                 Some(target),
@@ -546,7 +628,7 @@ async fn execute_sftp(
             let target = resolve_connection_ref(dispatcher, &args.conn).await?;
             invoke_capability(
                 dispatcher,
-                "sftp.list",
+                CAP_SFTP_LIST,
                 json!({ "path": args.path }),
                 principal,
                 Some(target),
@@ -569,7 +651,7 @@ async fn execute_sftp(
             }
             invoke_capability(
                 dispatcher,
-                "sftp.read",
+                CAP_SFTP_READ,
                 Value::Object(map),
                 principal,
                 Some(target),
@@ -593,7 +675,7 @@ async fn execute_sftp(
             let target = resolve_connection_ref(dispatcher, &args.conn).await?;
             invoke_capability(
                 dispatcher,
-                "sftp.write",
+                CAP_SFTP_WRITE,
                 json!({
                     "path": args.path,
                     "content": content,
@@ -808,5 +890,36 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_table_ref_and_quote_prevent_sql_injection() {
+        assert_eq!(
+            parse_table_ref("users").unwrap(),
+            (None, "users".to_owned())
+        );
+        assert_eq!(
+            parse_table_ref("public.users").unwrap(),
+            (Some("public".to_owned()), "users".to_owned())
+        );
+        assert_eq!(
+            format_qualified_table(Some(ConnectionKind::Sqlite), Some("main"), "user\"s"),
+            "\"main\".\"user\"\"s\""
+        );
+        assert_eq!(
+            format_qualified_table(Some(ConnectionKind::Mysql), None, "ord`ers"),
+            "`ord``ers`"
+        );
+        for bad in [
+            "",
+            "   ",
+            "users; DROP TABLE users",
+            "a\nb",
+            "a.b.c",
+            ".users",
+            "users.",
+        ] {
+            assert!(parse_table_ref(bad).is_err(), "非法表名 `{bad}` 必须被拒绝");
+        }
     }
 }
