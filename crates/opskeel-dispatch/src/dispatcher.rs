@@ -73,22 +73,22 @@ use crate::risk_adapter::{OpskeelSqlRiskAssessor, opskeel_risk_assessors};
 use crate::sessions::{SessionConfig, SessionManager, SessionManagerDeps};
 use crate::vault_facade::VaultFacade;
 
-/// `Dispatcher` 装配的能力集合档位（保证 T032 与下游既有 alpha 测试零冲突衔接）。
+/// `Dispatcher` 装配的能力集合档位（全入口默认 [`Self::MvpFull`]，同时保留 [`Self::AlphaReadOnly`] 供显式兼容）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CapabilityBundle {
     /// `v0.1-alpha` 数据库只读 4 项能力（`db.list_connections`/`db.schema`/`db.explain`/`db.query`）+ `meta.audit_search`。
-    /// T032 阶段暂为默认档位，后续 T033 将统一切换为 [`Self::MvpFull`]。
-    #[default]
+    /// 保留供 alpha 专用测试经 [`DispatcherConfig::alpha_readonly`] 显式选用。
     AlphaReadOnly,
     /// 开源完整 MVP 全量 15 项能力（`db.*` 7 项、`redis.*` 3 项、`ssh.*` 2 项、`sftp.*` 3 项）+ `meta.audit_search`。
+    #[default]
     MvpFull,
 }
 
 /// `Dispatcher` 组装配置。
 #[derive(Debug, Clone)]
 pub struct DispatcherConfig {
-    /// 能力集合装配档位（T032 阶段默认 `AlphaReadOnly`，经 [`Self::mvp`] 启用全量 15+ 能力）。
+    /// 能力集合装配档位（默认 `MvpFull` 全量 15+ 能力；可经 [`Self::alpha_readonly`] 显式切换回 alpha 只读档位）。
     pub capability_bundle: CapabilityBundle,
     /// 数据库连接池配置（同时用于只读池与受控可写/事务池）。
     pub db_pool: DbPoolConfig,
@@ -145,7 +145,7 @@ impl DispatcherConfig {
 
 impl Default for DispatcherConfig {
     fn default() -> Self {
-        Self::alpha_readonly()
+        Self::mvp()
     }
 }
 
@@ -412,13 +412,39 @@ impl Dispatcher {
             }
             CapabilityBundle::MvpFull => {
                 let assessors = opskeel_risk_assessors();
-                for cap in mvp_capabilities(
-                    db_manager,
-                    redis_manager,
-                    ssh_manager,
-                    assessors,
-                    config.mvp_caps,
-                ) {
+                let mut mvp_caps = config.mvp_caps;
+                // 向后兼容：若调用方使用 `DispatcherConfig { db_caps: ..., ..Default::default() }`
+                // 仅覆写了 `db_caps.query` 的限流/超时参数而未单独改动 `mvp_caps.query`，
+                // 则自动同步非默认查询配置（保留 MvpFull 的受控写执行开关 `allow_writes`）。
+                let default_alpha_query = DbCapabilitiesConfig::default().query;
+                let default_mvp_query = MvpCapabilitiesConfig::default().query;
+                if config.db_caps.query != default_alpha_query
+                    && mvp_caps.query == default_mvp_query
+                {
+                    if config.db_caps.query.auto_limit_rows != default_alpha_query.auto_limit_rows {
+                        mvp_caps.query.auto_limit_rows = config.db_caps.query.auto_limit_rows;
+                    }
+                    if config.db_caps.query.default_timeout != default_alpha_query.default_timeout {
+                        mvp_caps.query.default_timeout = config.db_caps.query.default_timeout;
+                    }
+                    if config.db_caps.query.preview_timeout != default_alpha_query.preview_timeout {
+                        mvp_caps.query.preview_timeout = config.db_caps.query.preview_timeout;
+                    }
+                    if config.db_caps.query.rollback_max_rows
+                        != default_alpha_query.rollback_max_rows
+                    {
+                        mvp_caps.query.rollback_max_rows = config.db_caps.query.rollback_max_rows;
+                    }
+                    if config.db_caps.query.preview_sample_limit
+                        != default_alpha_query.preview_sample_limit
+                    {
+                        mvp_caps.query.preview_sample_limit =
+                            config.db_caps.query.preview_sample_limit;
+                    }
+                }
+                for cap in
+                    mvp_capabilities(db_manager, redis_manager, ssh_manager, assessors, mvp_caps)
+                {
                     dispatcher.register_capability(cap)?;
                 }
             }

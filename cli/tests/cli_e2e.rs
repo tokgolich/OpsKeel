@@ -8,8 +8,8 @@
 //!    审计分别记录 `cli:tty` 与 `cli:notty`）；
 //! 4. `audit search` / `audit verify`（完整通过与篡改后退出码 4）/ `audit anchor-export` / `audit anchor-verify`；
 //! 5. `mcp grants` 只读查看（空态、有效过滤、`--all`、`--client`）；
-//! 6. 退出码 2（参数/连接不存在/缺失文件）、退出码 3（策略越界 `policy.toml` / 策略拒绝 / 无桌面拒绝）、
-//!    退出码 4（审计链断裂 / 尚未注册的 Wave B 能力经 `Dispatcher` 落 `meta.unknown` 审计）。
+//! 6. 退出码 2（参数/连接不存在/缺失文件/Schema 校验失败）、退出码 3（策略越界 `policy.toml` / 策略拒绝 / 无桌面拒绝）、
+//!    退出码 4（审计链断裂 / 未知能力经 `Dispatcher` 落 `meta.unknown` 审计），并覆盖全部已注册 MVP 扩展能力。
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output as ProcessOutput};
@@ -18,11 +18,15 @@ use std::time::Duration;
 use clap::Parser;
 use opskeel_cli::cli::{Cli, DomainCommand, McpAction, McpGrantsArgs};
 use opskeel_cli::config::DataPaths;
-use opskeel_cli::error::{EXIT_ARG_OR_CONN, EXIT_EXEC_OR_AUDIT, EXIT_OK, EXIT_POLICY_OR_APPROVAL};
+use opskeel_cli::error::{
+    CliError, EXIT_ARG_OR_CONN, EXIT_EXEC_OR_AUDIT, EXIT_OK, EXIT_POLICY_OR_APPROVAL,
+};
 use opskeel_cli::exec::execute_command;
 use opskeel_cli::format::render_error;
-use opskeel_core::{Environment, Principal, Uuid, Value};
-use opskeel_dispatch::{ConnectionKind, Dispatcher, DispatcherConfig, NewConnection, SecretString};
+use opskeel_core::{Environment, InvokeRequest, Principal, Uuid, Value};
+use opskeel_dispatch::{
+    CAP_META_UNKNOWN, ConnectionKind, Dispatcher, DispatcherConfig, NewConnection, SecretString,
+};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 const SENTINEL_CONN_SECRET: &str = "OPSKEEL_SENTINEL_SECRET_NEVER_LEAK_T030!";
@@ -693,7 +697,7 @@ async fn tty_true_is_still_automated_and_logged_as_cli_tty() {
 }
 
 #[tokio::test]
-async fn exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_wave_b_caps() {
+async fn exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_mvp_caps() {
     let sb = CliSandbox::setup("exit-codes").await;
 
     // 退出码 2：连接名不存在
@@ -774,8 +778,138 @@ async fn exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_wa
     assert_eq!(bad_utf8_val["ok"], false);
     assert_eq!(bad_utf8_val["error"]["code"], "invalid_argument");
 
-    // 退出码 4：Wave B/C 尚未注册的扩展能力（redis / ssh / sftp / db.edit_rows / db.export / db.import）
-    // 全部走 Dispatcher::invoke，记入 meta.unknown 审计并返回 unknown_capability
+    // 真实已注册 MVP 扩展能力 CLI 端到端校验（默认已装配 MvpFull 全部 15 项能力）
+    // 1) db export（生产带 WHERE 且 --limit <= 1000 为 L0 脱敏导出 → 退出码 0；同时验证 --output 落盘与 dev --table 导出）
+    let export_file = sb.data_dir.join("prod-users-export.json");
+    let export_file_str = export_file.to_string_lossy().to_string();
+    let export_prod_ok = sb.run_bin(&[
+        "db",
+        "export",
+        "--conn",
+        "prod-sqlite",
+        "--sql",
+        "SELECT id, name, password, api_token, note FROM users WHERE id <= 3 ORDER BY id",
+        "--format",
+        "json",
+        "--limit",
+        "10",
+        "--output",
+        &export_file_str,
+        "--json",
+    ]);
+    assert_eq!(
+        export_prod_ok.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "生产有界只读 db export 应返回退出码 0，stderr={}\nstdout={}",
+        String::from_utf8_lossy(&export_prod_ok.stderr),
+        String::from_utf8_lossy(&export_prod_ok.stdout)
+    );
+    assert_no_secret_leak(&export_prod_ok);
+    let export_val = parse_stdout_json(&export_prod_ok);
+    assert_eq!(export_val["ok"], true);
+    assert_eq!(export_val["command"], "db.export");
+    assert_eq!(export_val["risk_level"], "L0");
+    let exported_text = export_val["output"]["body"]["text"]
+        .as_str()
+        .expect("db.export 应返回文本导出结果");
+    let exported_rows: Vec<Value> =
+        serde_json::from_str(exported_text).expect("JSON 导出内容应为合法数组");
+    assert_eq!(exported_rows.len(), 3);
+    assert_eq!(exported_rows[0]["name"], "user-1");
+    assert_eq!(exported_rows[0]["password"], "***");
+    assert_eq!(exported_rows[0]["api_token"], "***");
+    let file_text = std::fs::read_to_string(&export_file).expect("读取导出文件失败");
+    assert!(!file_text.contains("SECRET_PASS_T030_ROW_"));
+    assert!(!file_text.contains(SENTINEL_JWT));
+
+    // dev-sqlite 经 --table + --limit 导出（L1 自动主体开发环境放行且强制脱敏）→ 退出码 0
+    let export_dev_table = sb.run_bin(&[
+        "db",
+        "export",
+        "--conn",
+        "dev-sqlite",
+        "--table",
+        "users",
+        "--format",
+        "csv",
+        "--limit",
+        "5",
+        "--json",
+    ]);
+    assert_eq!(export_dev_table.status.code(), Some(i32::from(EXIT_OK)));
+    assert_no_secret_leak(&export_dev_table);
+    let dev_csv = parse_stdout_json(&export_dev_table)["output"]["body"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(dev_csv.starts_with("id,name,password,api_token,note"));
+    assert_eq!(dev_csv.lines().count(), 6, "表头 + 5 行限行");
+
+    // prod-sqlite 经 --table 无 WHERE 导出（L1 生产需桌面审批，无桌面在线 → 退出码 3）
+    let export_prod_scan = sb.run_bin(&[
+        "db",
+        "export",
+        "--conn",
+        "prod-sqlite",
+        "--table",
+        "users",
+        "--format",
+        "csv",
+        "--json",
+    ]);
+    assert_eq!(
+        export_prod_scan.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL))
+    );
+    assert_eq!(
+        parse_stdout_json(&export_prod_scan)["error"]["code"],
+        "desktop_offline"
+    );
+
+    // 2) db edit-rows 与 db import 在生产连接被策略硬拒（退出码 3）且审计留痕 cli:notty
+    let edit_rows_prod = sb.run_bin(&[
+        "db",
+        "edit-rows",
+        "--conn",
+        "prod-sqlite",
+        "--table",
+        "users",
+        "--changes",
+        r#"[{"op":"update","primary_key":{"id":1},"values":{"name":"hacked"}}]"#,
+        "--json",
+    ]);
+    assert_eq!(
+        edit_rows_prod.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL)),
+        "生产 db edit-rows 必须被策略硬拒返回退出码 3，stdout={}",
+        String::from_utf8_lossy(&edit_rows_prod.stdout)
+    );
+    assert_eq!(
+        parse_stdout_json(&edit_rows_prod)["error"]["code"],
+        "policy_denied"
+    );
+
+    // 非法 edits Schema 仍返回参数错误（退出码 2）并写审计
+    let edit_rows_bad_schema = sb.run_bin(&[
+        "db",
+        "edit-rows",
+        "--conn",
+        "prod-sqlite",
+        "--table",
+        "users",
+        "--changes",
+        r#"[{"bad_field":1}]"#,
+        "--json",
+    ]);
+    assert_eq!(
+        edit_rows_bad_schema.status.code(),
+        Some(i32::from(EXIT_ARG_OR_CONN))
+    );
+    assert_eq!(
+        parse_stdout_json(&edit_rows_bad_schema)["error"]["code"],
+        "invalid_params"
+    );
+
     let seed_sql = sb.data_dir.join("seed-import.sql");
     std::fs::write(
         &seed_sql,
@@ -784,136 +918,244 @@ async fn exit_codes_for_args_missing_conn_policy_violation_tampered_audit_and_wa
     .expect("写入导入夹具失败");
     let seed_sql_str = seed_sql.to_string_lossy().to_string();
 
-    let wave_b_commands: Vec<Vec<&str>> = vec![
-        vec![
-            "redis",
-            "scan",
-            "--conn",
-            "prod-sqlite",
-            "--pattern",
-            "u:*",
-            "--json",
-        ],
-        vec![
-            "redis",
-            "get",
-            "--conn",
-            "prod-sqlite",
-            "u:1",
-            "--decode",
-            "--json",
-        ],
-        vec![
-            "redis",
-            "command",
-            "--conn",
-            "prod-sqlite",
-            "GET",
-            "u:1",
-            "--json",
-        ],
-        vec!["ssh", "exec", "--conn", "prod-sqlite", "uname -a", "--json"],
-        vec![
-            "ssh",
-            "tail-log",
-            "--conn",
-            "prod-sqlite",
-            "/var/log/app.log",
-            "--lines",
-            "20",
-            "--json",
-        ],
-        vec![
-            "sftp",
-            "list",
-            "--conn",
-            "prod-sqlite",
-            "/var/log",
-            "--json",
-        ],
-        vec![
-            "sftp",
-            "read",
-            "--conn",
-            "prod-sqlite",
-            "/etc/hosts",
-            "--json",
-        ],
-        vec![
-            "sftp",
-            "write",
-            "--conn",
-            "prod-sqlite",
-            "/tmp/x.txt",
-            "--content",
-            "hi",
-            "--json",
-        ],
-        vec![
-            "db",
-            "edit-rows",
-            "--conn",
-            "prod-sqlite",
-            "--table",
-            "users",
-            "--changes",
-            "[]",
-            "--json",
-        ],
-        vec![
-            "db",
-            "export",
-            "--conn",
-            "prod-sqlite",
-            "--table",
-            "users",
-            "--format",
-            "csv",
-            "--json",
-        ],
-        vec![
-            "db",
-            "import",
-            "--conn",
-            "prod-sqlite",
-            "--input",
-            &seed_sql_str,
-            "--format",
-            "sql",
-            "--json",
-        ],
+    let import_prod = sb.run_bin(&[
+        "db",
+        "import",
+        "--conn",
+        "prod-sqlite",
+        "--input",
+        &seed_sql_str,
+        "--format",
+        "sql",
+        "--json",
+    ]);
+    assert_eq!(
+        import_prod.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL)),
+        "生产 db import 必须被策略硬拒返回退出码 3，stdout={}",
+        String::from_utf8_lossy(&import_prod.stdout)
+    );
+    assert_eq!(
+        parse_stdout_json(&import_prod)["error"]["code"],
+        "policy_denied"
+    );
+
+    // 3) 跨连接类型（对 SQLite 连接调用 redis / ssh / sftp）：
+    //    能力 assess 判定连接类型不匹配返回 ParseFailed(L3)，在 Prod 硬拒 policy_denied（退出码 3），
+    //    在 Dev 无桌面审批时返回 desktop_offline（退出码 3），且全部写入各自能力的 cli:notty 审计。
+    let cross_kind_prod_commands: Vec<(&str, Vec<&str>)> = vec![
+        (
+            "redis.scan",
+            vec![
+                "redis",
+                "scan",
+                "--conn",
+                "prod-sqlite",
+                "--pattern",
+                "u:*",
+                "--json",
+            ],
+        ),
+        (
+            "redis.get",
+            vec![
+                "redis",
+                "get",
+                "--conn",
+                "prod-sqlite",
+                "u:1",
+                "--decode",
+                "--json",
+            ],
+        ),
+        (
+            "redis.command",
+            vec![
+                "redis",
+                "command",
+                "--conn",
+                "prod-sqlite",
+                "GET",
+                "u:1",
+                "--json",
+            ],
+        ),
+        (
+            "ssh.exec",
+            vec!["ssh", "exec", "--conn", "prod-sqlite", "uname -a", "--json"],
+        ),
+        (
+            "ssh.tail_log",
+            vec![
+                "ssh",
+                "tail-log",
+                "--conn",
+                "prod-sqlite",
+                "/var/log/app.log",
+                "--lines",
+                "20",
+                "--json",
+            ],
+        ),
+        (
+            "sftp.list",
+            vec![
+                "sftp",
+                "list",
+                "--conn",
+                "prod-sqlite",
+                "/var/log",
+                "--json",
+            ],
+        ),
+        (
+            "sftp.read",
+            vec![
+                "sftp",
+                "read",
+                "--conn",
+                "prod-sqlite",
+                "/etc/hosts",
+                "--json",
+            ],
+        ),
+        (
+            "sftp.write",
+            vec![
+                "sftp",
+                "write",
+                "--conn",
+                "prod-sqlite",
+                "/tmp/x.txt",
+                "--content",
+                "hi",
+                "--json",
+            ],
+        ),
     ];
-    for argv in &wave_b_commands {
+    for (cap_id, argv) in &cross_kind_prod_commands {
         let out = sb.run_bin(argv);
         assert_eq!(
             out.status.code(),
-            Some(i32::from(EXIT_EXEC_OR_AUDIT)),
-            "命令 {argv:?} 应返回退出码 4，实际：{:?}\nstdout={}\nstderr={}",
+            Some(i32::from(EXIT_POLICY_OR_APPROVAL)),
+            "跨连接类型调用 {cap_id} ({argv:?}) 在生产连接应返回退出码 3，实际：{:?}\nstdout={}\nstderr={}",
             out.status.code(),
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         let val = parse_stdout_json(&out);
         assert_eq!(val["ok"], false);
-        assert_eq!(val["error"]["code"], "unknown_capability");
+        assert_eq!(val["error"]["code"], "policy_denied");
     }
 
-    // 确认这些未注册能力均写入了 meta.unknown 审计记录
+    // 在 dev-sqlite（非生产）上验证跨连接类型 L3 行为：
+    // - ssh.exec（supports_preview=true）跨连接无法预览按契约 §7 由 L3 升档 L4 → policy_denied（退出码 3）；
+    // - ssh.tail_log（supports_preview=false）L3 进入审批，无桌面审批在线 → desktop_offline（退出码 3）。
+    let cross_kind_dev_exec =
+        sb.run_bin(&["ssh", "exec", "--conn", "dev-sqlite", "uname -a", "--json"]);
+    assert_eq!(
+        cross_kind_dev_exec.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL))
+    );
+    assert_eq!(
+        parse_stdout_json(&cross_kind_dev_exec)["error"]["code"],
+        "policy_denied"
+    );
+
+    let cross_kind_dev_tail = sb.run_bin(&[
+        "ssh",
+        "tail-log",
+        "--conn",
+        "dev-sqlite",
+        "/var/log/app.log",
+        "--lines",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(
+        cross_kind_dev_tail.status.code(),
+        Some(i32::from(EXIT_POLICY_OR_APPROVAL))
+    );
+    assert_eq!(
+        parse_stdout_json(&cross_kind_dev_tail)["error"]["code"],
+        "desktop_offline"
+    );
+
+    // 确认 db.edit_rows / db.import / redis.* / ssh.* / sftp.* 拒绝记录均准确写入 cli:notty 审计
+    for cap_id in [
+        "db.edit_rows",
+        "db.import",
+        "redis.scan",
+        "redis.get",
+        "redis.command",
+        "ssh.exec",
+        "ssh.tail_log",
+        "sftp.list",
+        "sftp.read",
+        "sftp.write",
+    ] {
+        let audit_out = sb.run_bin(&[
+            "audit",
+            "search",
+            "--capability",
+            cap_id,
+            "--decision",
+            "denied",
+            "--limit",
+            "10",
+            "--json",
+        ]);
+        assert_eq!(audit_out.status.code(), Some(i32::from(EXIT_OK)));
+        let val = parse_stdout_json(&audit_out);
+        let recs = val["records"].as_array().expect("records 应为数组");
+        assert!(!recs.is_empty(), "能力 {cap_id} 的拒审调用必须写入审计日志");
+        assert!(
+            recs.iter().all(|r| r["principal_label"] == "cli:notty"),
+            "CLI 非交互管道调用审计必须标注 cli:notty"
+        );
+    }
+
+    // 4) 保留真正的未知能力断言：经 Dispatcher::invoke 拒绝记入 meta.unknown 并映射为退出码 4
+    {
+        let paths = DataPaths::from_dir(sb.data_dir.clone());
+        let dispatcher = Dispatcher::open_with_memory_secrets(
+            &paths.vault_db,
+            &paths.audit_db,
+            DispatcherConfig::default(),
+        )
+        .await
+        .expect("打开沙箱 Dispatcher 失败");
+        let unknown_err = dispatcher
+            .invoke(
+                "ghost.nonexistent_cap",
+                serde_json::json!({}),
+                InvokeRequest {
+                    principal: Principal::Cli { tty: false },
+                    target: None,
+                    parent: None,
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+            .expect_err("未知能力必须被 Dispatcher 拒绝");
+        let cli_err = CliError::from(unknown_err);
+        assert_eq!(cli_err.exit_code(), EXIT_EXEC_OR_AUDIT);
+        assert_eq!(cli_err.error_code(), "unknown_capability");
+        dispatcher.shutdown().await;
+    }
+
     let unknown_audit = sb.run_bin(&[
         "audit",
         "search",
         "--capability",
-        "meta.unknown",
+        CAP_META_UNKNOWN,
         "--limit",
         "20",
         "--json",
     ]);
     assert_eq!(unknown_audit.status.code(), Some(i32::from(EXIT_OK)));
     let unknown_val = parse_stdout_json(&unknown_audit);
-    assert_eq!(
-        unknown_val["count"].as_u64(),
-        Some(wave_b_commands.len() as u64)
-    );
+    assert_eq!(unknown_val["count"].as_u64(), Some(1));
 
     // 退出码 4：先导出外部锚点，再模拟链尾截断，`audit anchor-verify` 必须检出截断并返回退出码 4
     let anchor_str = sb.anchor_path.to_string_lossy().to_string();

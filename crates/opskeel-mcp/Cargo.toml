@@ -17,10 +17,25 @@ tokio = { version = "1.54.2", features = ["io-util", "sync", "time"] }
 uuid = { version = "1.29.3", features = ["v7", "serde"] }
 
 [dev-dependencies]
-# 复用 workspace 已锁定的异步 trait 与 SQLite 驱动，用于本地沙箱集成测试（严禁新增未批准依赖或越权依赖内部 crate）。
+# 复用 workspace 已锁定的异步 trait、SQLite 驱动与 russh/russh-sftp（零新增第三方包），
+# 用于本机 SQLite 沙箱、127.0.0.1 嵌入式 SSH/SFTP 与微型 RESP2 Redis 协议端到端测试（严禁越权依赖内部 crate）。
 async-trait = "0.1.92"
+russh = { version = "0.66.2", default-features = false, features = [
+    "flate2",
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+russh-sftp = "4.0.0"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio"] }
-tokio = { version = "1.54.2", features = ["io-util", "macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [lints]
 workspace = true

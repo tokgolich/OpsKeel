@@ -1022,12 +1022,32 @@ async fn read_resp_command<R: tokio::io::AsyncBufRead + Unpin>(
     Some(out)
 }
 
-// ========================================================================= 1. MvpFull 装配与 Alpha 默认零冲突
+// ========================================================================= 1. MvpFull 默认装配与 AlphaReadOnly 显式兼容
 
 #[tokio::test]
-async fn mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_default() {
-    // 默认档位暂保持 AlphaReadOnly（确保下游 T023/T030 零冲突）
-    let alpha = Dispatcher::open_in_memory(DispatcherConfig::default())
+async fn mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_explicit_opt_in() {
+    // T033 起全入口默认能力集正式切换为 MvpFull（15 项 MVP 能力 + meta.audit_search = 16 项）
+    assert_eq!(CapabilityBundle::default(), CapabilityBundle::MvpFull);
+    let default_dispatcher = Dispatcher::open_in_memory(DispatcherConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        default_dispatcher.capability_bundle(),
+        CapabilityBundle::MvpFull
+    );
+    let default_ids: Vec<String> = default_dispatcher
+        .list_capabilities()
+        .into_iter()
+        .map(|s| s.id.as_str().to_owned())
+        .collect();
+    assert_eq!(
+        default_ids.len(),
+        16,
+        "Default 应直接装配全部 15 项 MVP 能力 + meta.audit_search"
+    );
+
+    // 显式保留 alpha_readonly() 构造器，仅装配 4 项 alpha 只读能力 + meta.audit_search = 5 项
+    let alpha = Dispatcher::open_in_memory(DispatcherConfig::alpha_readonly())
         .await
         .unwrap();
     assert_eq!(alpha.capability_bundle(), CapabilityBundle::AlphaReadOnly);
@@ -1037,11 +1057,14 @@ async fn mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_default() 
         .map(|s| s.id.as_str().to_owned())
         .collect();
     assert_eq!(alpha_ids.len(), 5);
+    assert!(alpha_ids.contains(&CAP_DB_LIST_CONNECTIONS.to_owned()));
+    assert!(alpha_ids.contains(&CAP_DB_SCHEMA.to_owned()));
+    assert!(alpha_ids.contains(&CAP_DB_EXPLAIN.to_owned()));
     assert!(alpha_ids.contains(&CAP_DB_QUERY.to_owned()));
     assert!(alpha_ids.contains(&CAP_META_AUDIT_SEARCH.to_owned()));
     assert!(!alpha_ids.contains(&CAP_SSH_EXEC.to_owned()));
 
-    // MvpFull 档位一键注册全部 15 项 MVP 能力 + meta.audit_search = 16 项
+    // MvpFull 档位（与 Default 一致）一键注册全部 15 项 MVP 能力 + meta.audit_search = 16 项
     let mvp = Dispatcher::open_in_memory(DispatcherConfig::mvp())
         .await
         .unwrap();
@@ -1051,6 +1074,10 @@ async fn mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_default() 
         .into_iter()
         .map(|s| s.id.as_str().to_owned())
         .collect();
+    assert_eq!(
+        default_ids, mvp_ids,
+        "Default 与 mvp() 注册能力集必须完全一致"
+    );
     assert_eq!(
         mvp_ids.len(),
         16,

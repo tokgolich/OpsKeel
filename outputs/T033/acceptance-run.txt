@@ -1,0 +1,61 @@
+# T033 验收实跑摘要（opskeel-mcp 全量能力适配、会话/隧道隔离守卫与全入口默认 MvpFull 切换）
+
+- 日期：2026-12-22
+- 分支：`agent/antigravity/T033`（基于 `main` `71b5b2c`）
+- 负责 Agent：`antigravity`（swarm: `mcp-mvp-dev`）
+- 变更范围：
+  - `crates/opskeel-mcp/`（`Cargo.toml`、`src/lib.rs`、`src/mapping.rs`、`src/server.rs`、`tests/mcp_e2e.rs`）
+  - `crates/opskeel-dispatch/src/dispatcher.rs`、`crates/opskeel-dispatch/tests/mvp_sessions_e2e.rs`
+  - `crates/opskeel-agent/src/provider.rs`（看板 #110 批准扩展 `write_scope`）
+  - `cli/src/exec.rs`（看板 #110 批准扩展 `write_scope`）、`cli/tests/cli_e2e.rs`
+  - `outputs/T033/acceptance-run.txt`
+  - `tasks/T033-mcp-mvp-full.md`（仅追加进度记录，未勾选验收复选框）
+  - `Cargo.lock`（仅同步 `opskeel-mcp` `[dev-dependencies]` 复用 workspace 已锁定的 `russh` 与 `russh-sftp` 两条依赖边，0 新增第三方包）
+
+## 1. 核心交付内容
+
+1. **全入口默认能力集正式切换为 `MvpFull`**：
+   - `crates/opskeel-dispatch/src/dispatcher.rs`：将 `CapabilityBundle` 的 `#[default]` 由 `AlphaReadOnly` 切换为 `MvpFull`，`DispatcherConfig::default()` 改为返回 `Self::mvp()`，使 GUI / 内置 Agent / MCP / CLI 四入口默认开箱装配全部 15 项 MVP 能力 + `meta.audit_search`（共 16 项）；保留 `DispatcherConfig::alpha_readonly()` 显式构造器，并在 `MvpFull` 分支向后兼容同步调用方覆写的 `db_caps.query` 限流/超时参数；
+   - `crates/opskeel-dispatch/tests/mvp_sessions_e2e.rs`：更新 `mvp_bundle_registers_all_16_capabilities_and_preserves_alpha_explicit_opt_in`，验证 `CapabilityBundle::default() == MvpFull`、`DispatcherConfig::default()` 注册全部 16 项能力，且 `DispatcherConfig::alpha_readonly()` 仍返回 4 项 alpha 只读能力 + `meta.audit_search`；
+   - `crates/opskeel-agent/src/provider.rs`：移除单测 `build_agent_tools_excludes_human_only_sessions_and_injects_connection_id` 中与默认 `MvpFull` 冲突的冗余模拟 `ssh.exec` 注册，直接使用真实 `ssh.exec` 验证。
+2. **`opskeel-mcp` 全量 MVP 能力映射与静态/动态永久隔离守卫**：
+   - 核验并完善全部 15 项 MVP 能力工具名映射（`.` → `_`）、JSON Schema（仅需目标的连接型能力自动注入 `connection_id`，绝不接受/透传环境字段）与 `ToolAnnotations`；
+   - 默认只读模式下 `tools/list` 精确暴露全部 10 项 `Effect::Read` 能力：`db_explain`、`db_export`、`db_list_connections`、`db_query`、`db_schema`、`redis_get`、`redis_scan`、`sftp_list`、`sftp_read`、`ssh_tail_log`（全部 `readOnlyHint: true, destructiveHint: false`）；
+   - 5 项非只读能力（`db_edit_rows`、`db_import`、`redis_command`、`ssh_exec`、`sftp_write`）默认完全隐藏，仅按「客户端 × 单一连接」显式授予 `McpGrant` 后实时可见，撤权后下一次 `tools/list` 与 `tools/call` 即刻失效；
+   - 新增并导出 `is_mcp_permanently_forbidden`，静态与动态双重封堵 `meta.audit_search` / `meta.set_environment` / `meta.import_legacy`、`session.*` / `session_*`（含 `session_db_*`/`session_pty_*`/`session_tunnel_*`/`session_stream_*`）、`ssh.tunnel_*` / `ssh_tunnel_*`、`tunnel.*` / `tunnel_*`、`pty.*` / `pty_*`、`terminal.*` / `terminal_*` 全部 `.` 与 `_` 形态；任何强调用（含畸形 `connection_id` 或纵深测试注册的禁止能力）一律经 `Dispatcher::invoke` 硬拒并写入审计（0 绕过、0 吞审计）。
+3. **双工 JSON-RPC 2.0 端到端协议测试（`crates/opskeel-mcp/tests/mcp_e2e.rs`）**：
+   - 复用 workspace 已锁定 `russh` / `russh-sftp` 搭建本机 `127.0.0.1:0` 嵌入式 SSH/SFTP 服务器（动态 Ed25519 主机密钥 + 严格 `known_hosts` 校验）、轻量纯 Rust RESP2 Redis 服务器（带认证密码哨兵）与临时 SQLite 沙箱，无模拟桩实跑全量 MVP 工具：
+     - 覆盖 `db_list_connections(include_non_db=true)`、`db_export`（强脱敏/限行/拒写 SQL）、`redis_scan`、`redis_get`（解码+脱敏）、`sftp_list`、`sftp_read`、`ssh_tail_log`（grep+日志 token 脱敏）；
+     - 覆盖全部 5 项非只读能力（`sftp_write`/`ssh_exec`/`db_edit_rows`/`db_import`/`redis_command`）的未授权强调用拒审落审计、单连接显式授权真实执行、跨连接隔离拒绝、生产环境策略硬拒（含 L4 `FLUSHALL` 与生产 `db_edit_rows`）及撤权后即刻失效；
+     - 覆盖永久禁止项（`meta_audit_search`/`meta.audit_search`/`session_pty_open`/`session.pty_open`/`session_db_open`/`session_tunnel_open`/`session_stream_open`/`ssh_tunnel_open`/`ssh.tunnel_open`/`pty_write`/`pty.write`）全部硬拒并写入审计；
+     - 全量往返 JSON-RPC 报文与审计记录零凭据/零敏感明文泄露 + 审计哈希链完整校验。
+4. **CLI 参数 Schema 对齐与端到端校验升级（`cli/src/exec.rs`、`cli/tests/cli_e2e.rs`）**：
+   - 对齐 `cli/src/exec.rs` 中全部 15 项 MVP 子命令发往 `Dispatcher` 的 JSON 字段至 `opskeel-caps` `#[serde(deny_unknown_fields)]` Schema（`db.edit_rows`: `database`→`schema`、`changes`→`edits`；`db.export`: `redact`→`redact_sensitive`、`limit`→`max_rows`、`--table` 安全转义构造只读 `SELECT` 并按格式设置 `table_name`；`redis.get`: `decode`→`decode_mode`），保留全部 CLI 命令行参数完全兼容并补充 `parse_table_ref` 防注入单测；
+   - 升级 `cli/tests/cli_e2e.rs`：实跑生产有界 `db export --format json --limit 10 --output ...` 返回退出码 0（强制脱敏且落盘无明文）、`dev-sqlite --table` 导出返回 0、`prod-sqlite --table` 无 WHERE 触发 `desktop_offline` 退出码 3；实跑生产 `db edit-rows` / `db import` 被策略硬拒返回退出码 3 且审计记 `cli:notty`；实跑 `redis`/`ssh`/`sftp` 跨连接类型分别触发生产 `policy_denied`（3）、非生产不可预览升档 `policy_denied`（3）与非生产无桌面 `desktop_offline`（3）并全部落 `cli:notty` 审计；保留非法 Schema 参数（退出码 2）与未知能力 `meta.unknown`（退出码 4）断言。
+
+## 2. 安全红线与依赖核查
+
+- `0 unsafe`、`0 #[allow]`（全量改动文件扫描 0 命中）；
+- 0 新增外部包（`git diff Cargo.lock` 仅在 `opskeel-mcp` 条目增加已锁定的 `"russh"` 与 `"russh-sftp"` 2 行）；
+- 严守依赖方向：`opskeel-mcp` 仅直接依赖内部 crate `opskeel-core` 与 `opskeel-dispatch`；
+- 跨平台兼容 macOS / Linux / Windows（无 Unix 专属路径或权限硬假设）。
+
+## 3. 门禁命令实跑记录
+
+全部命令于 2026-12-22 在仓库根目录（`export PATH="$HOME/.cargo/bin:$PATH"`）实跑通过：
+
+1. `cargo fmt --all --check`
+   - 结果：PASS（exit code 0）
+2. `cargo clippy --locked --workspace --all-targets -- -D warnings`
+   - 结果：PASS（exit code 0，0 warnings，0 errors）
+3. `cargo test --locked --workspace`
+   - 结果：PASS（总计 `449 passed; 0 failed; 3 ignored`，3 个 ignored 为 `opskeel-conn` 既有 Docker 沙箱容器测试）
+   - 重点模块实测明细：
+     - `opskeel-mcp`：`9 unit + 7 e2e = 16 passed; 0 failed; 0 ignored`
+     - `opskeel-cli`：`8 unit + 4 cli_e2e + 1 version = 13 passed; 0 failed; 0 ignored`
+     - `opskeel-dispatch`：`10 unit + 19 contract_acceptance + 16 mvp_sessions_e2e = 45 passed; 0 failed; 0 ignored`
+     - `opskeel-agent`：`12 unit + 14 agent_e2e + 2 doctest = 28 passed; 0 failed; 0 ignored`
+     - `opskeel-app`：`13 unit = 13 passed; 0 failed; 0 ignored`
+     - `xtask`：`5 unit = 5 passed; 0 failed; 0 ignored`
+4. `cargo run --locked -p xtask -- check-deps`
+   - 结果：PASS（`check-deps 通过：15 个 workspace 成员的依赖方向符合契约`）
