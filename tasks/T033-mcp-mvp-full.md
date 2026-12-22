@@ -1,8 +1,8 @@
 ---
 id: T033
 title: "opskeel-mcp 全量能力适配与会话/隧道隔离守卫"
-owner:
-status: todo
+owner: antigravity
+status: done
 write_scope:
   - crates/opskeel-mcp/
   - crates/opskeel-dispatch/src/dispatcher.rs
@@ -16,7 +16,7 @@ depends_on: [T032]
 spec:
 sensitivity: none
 lease_until:
-reviewer:
+reviewer: reviewer-1
 ---
 
 ## 背景与目标
@@ -34,11 +34,11 @@ reviewer:
 **架构约束**：严守 `xtask check-deps`（`opskeel-mcp` 只依赖 `opskeel-core` 与 `opskeel-dispatch`），不新增外部依赖。
 
 ## 验收条件（acceptance，Reviewer 逐项勾选）
-- [ ] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
-- [ ] 全量 MVP 能力映射与 `readOnlyHint`/`destructiveHint` 注解测试通过；隐藏列表完整屏蔽 `meta.audit_search`、`session.*`、`ssh.tunnel_*`
-- [ ] 端到端 JSON-RPC 协议测试覆盖 Redis/SSH/SFTP 只读工具、单连接写授权与撤权失效、以及强调用未授权写工具/会话工具被拒落审计
-- [ ] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T033/acceptance-run.txt`
-- [ ] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
+- [x] 完成目标功能/交付物并实测验证（不修改 `write_scope` 以外的已有文件，共享锁文件同步除外）
+- [x] 全量 MVP 能力映射与 `readOnlyHint`/`destructiveHint` 注解测试通过；隐藏列表完整屏蔽 `meta.audit_search`、`session.*`、`ssh.tunnel_*`
+- [x] 端到端 JSON-RPC 协议测试覆盖 Redis/SSH/SFTP 只读工具、单连接写授权与撤权失效、以及强调用未授权写工具/会话工具被拒落审计
+- [x] `cargo fmt --all --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`、`cargo run -p xtask -- check-deps` 全绿，摘要存入 `outputs/T033/acceptance-run.txt`
+- [x] 收尾 DoD 三项已核对（活文档正文 / 规范入口 / 交接看板）
 
 ## 进度记录（owner 追加）
 - 2026-12-22｜antigravity｜初始化建卡，待认领。
@@ -47,3 +47,4 @@ reviewer:
 ## 留言区（他人诉求 / 阻塞原因 / Lead 回复，只追加）
 
 ## 复查结论（Reviewer 填写）
+- 2026-12-22｜reviewer-1（独立隔离工作区一次通过，看板 #113）｜独立检出 `427dae44` 核验扩展后的 `write_scope`（0 新增外部包、0 `unsafe`/0 `#[allow]`、跨平台条件编译）、`CapabilityBundle::default()` 切换 `MvpFull` 零回归、MCP 10 项默认只读 / 5 项隐藏写单连接授权撤权与 `is_mcp_permanently_forbidden` 静动态双重封堵、`cli/src/exec.rs` 全部 15 项子命令 Schema 对齐与真实协议测试，并独立复跑全仓 `--locked` 门禁（449 passed / 0 failed / 3 ignored，`check-deps` 15 成员全绿）。已合入 `main` 并完成 DoD 收口。

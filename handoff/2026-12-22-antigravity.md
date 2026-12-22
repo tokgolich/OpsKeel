@@ -14,3 +14,10 @@
 ## 2. 下一阶段（Wave D → Wave E）
 - 已将 `T033` 写入范围扩展为含 `crates/opskeel-dispatch/src/dispatcher.rs`（将 `CapabilityBundle::default()` 正式切换为 `MvpFull`）与 `cli/tests/cli_e2e.rs`（升级真实 MVP 能力 CLI 校验），避免跨卡范围重叠；
 - 依次推进 `T033`（MCP 全量适配）→ `T034`（桌面端 9 入口完整联调）→ `T035`（开源合规扫查、推送 `origin/main` 验收 GitHub Actions 四平台打包全绿后更新根目录 `README.md`）。
+
+## 3. Wave D1（T033）独立审查一次通过并合入 main
+- **T033**（`opskeel-mcp` 全量 15 项 MVP 能力适配 + 全入口默认 `MvpFull` 切换 + CLI Schema 对齐，reviewer-1 独立核验一次通过 #113）：
+  - `CapabilityBundle::default()` 正式切换为 `MvpFull`，四入口默认具备全部 15 项 MVP 能力 + `meta.audit_search`；
+  - `opskeel-mcp` 默认精确暴露 10 项只读工具、隐藏 5 项非只读工具按单连接授权与即时撤权，新增 `is_mcp_permanently_forbidden` 静动态双重封堵全部 `meta.*`/`session.*`/`ssh.tunnel_*`/`pty.*`；
+  - 对齐 `cli/src/exec.rs` 全部 15 项子命令 JSON 参数字段至 `opskeel-caps` `deny_unknown_fields` Schema 并升级 `cli/tests/cli_e2e.rs`；
+  - 全仓 `--locked` 门禁 449 passed / 0 failed、`xtask check-deps` 15 成员全绿；已合入本地 `main` 并解锁 `T034`。
