@@ -7,6 +7,8 @@ write_scope:
   - crates/opskeel-mcp/
   - crates/opskeel-dispatch/src/dispatcher.rs
   - crates/opskeel-dispatch/tests/mvp_sessions_e2e.rs
+  - crates/opskeel-agent/src/provider.rs
+  - cli/src/exec.rs
   - cli/tests/cli_e2e.rs
   - outputs/T033/
 workspace: agent/<agent>/T033

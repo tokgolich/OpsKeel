@@ -81,7 +81,7 @@
 | T030-cli-full | done | antigravity（reviewer-2 复审加固） | `cli/`、`outputs/T030/` |
 | T031-caps-mvp-full | done | antigravity（reviewer-2 复审加固） | `crates/opskeel-caps/`、`outputs/T031/` |
 | T032-dispatch-sessions-full | done | antigravity（reviewer-1 复审加固） | `crates/opskeel-dispatch/`、`outputs/T032/` |
-| T033-mcp-mvp-full | todo（Wave D 已解锁） | — | `crates/opskeel-mcp/`、`crates/opskeel-dispatch/{src/dispatcher.rs,tests/mvp_sessions_e2e.rs}`、`cli/tests/cli_e2e.rs`、`outputs/T033/` |
+| T033-mcp-mvp-full | todo（Wave D 已解锁） | — | `crates/opskeel-mcp/`、`crates/opskeel-dispatch/{src/dispatcher.rs,tests/mvp_sessions_e2e.rs}`、`crates/opskeel-agent/src/provider.rs`、`cli/{src/exec.rs,tests/cli_e2e.rs}`、`outputs/T033/` |
 | T034-desktop-mvp-full | todo（Wave D，依赖 T033） | — | `app/`、`crates/xtask/src/main.rs`、`outputs/T034/` |
 | T035-oss-release-pack-readme | todo（Wave E，依赖 T033/T034） | — | `README.md`、`outputs/T035/` |
 
